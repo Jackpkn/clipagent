@@ -1,15 +1,27 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
-from typing import Callable
+from typing import Any, Callable
 
+from clipagent.contacts import ContactResolver, extract_recipient_hint
+from clipagent.integrations import (
+    build_apple_calendar_script,
+    build_gmail_compose_url,
+    build_google_calendar_url,
+    parse_event_window,
+)
 from clipagent.models import ActionResult, IntentType, RouteDecision
 
 CommandRunner = Callable[[list[str]], tuple[int, str]]
 ApprovalPrompt = Callable[[RouteDecision], str]
+
+VALID_EMAIL_TARGETS = frozenset({"apple-mail", "gmail", "both"})
+VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
 
 
 def escape_applescript_string(value: str) -> str:
@@ -68,7 +80,7 @@ def default_macos_hud_approval(
 
 
 class ActionExecutor:
-    """Tiered autonomy action dispatcher with local inbox persistence and macOS HUD gates."""
+    """Tiered autonomy dispatcher with Contacts lookup, Gmail/GCal/Apple integrations, and Undo."""
 
     def __init__(
         self,
@@ -76,6 +88,9 @@ class ActionExecutor:
         state_dir: Path | None = None,
         command_runner: CommandRunner = default_command_runner,
         approval_prompt: ApprovalPrompt | None = None,
+        contact_resolver: ContactResolver | None = None,
+        email_target: str | None = None,
+        calendar_target: str | None = None,
         macos_integrations: bool = True,
         dry_run: bool = False,
     ) -> None:
@@ -86,13 +101,41 @@ class ActionExecutor:
         )
         self._macos_integrations = macos_integrations
         self._dry_run = dry_run
+        self._contacts = contact_resolver or ContactResolver(
+            state_dir=self._state_dir,
+            command_runner=self._runner,
+            macos_contacts=macos_integrations,
+        )
+        raw_email_target = (email_target or os.environ.get("CLIPAGENT_EMAIL_TARGET") or "apple-mail").lower()
+        self._email_target = raw_email_target if raw_email_target in VALID_EMAIL_TARGETS else "apple-mail"
 
-    def _append_jsonl(self, filename: str, record: dict) -> Path:
+        raw_cal_target = (calendar_target or os.environ.get("CLIPAGENT_CALENDAR_TARGET") or "apple-calendar").lower()
+        self._calendar_target = raw_cal_target if raw_cal_target in VALID_CALENDAR_TARGETS else "apple-calendar"
+
+    def set_targets(self, *, email_target: str | None = None, calendar_target: str | None = None) -> None:
+        if email_target and email_target in VALID_EMAIL_TARGETS:
+            self._email_target = email_target
+        if calendar_target and calendar_target in VALID_CALENDAR_TARGETS:
+            self._calendar_target = calendar_target
+
+    def _append_jsonl(self, filename: str, record: dict[str, Any]) -> Path:
         self._state_dir.mkdir(parents=True, exist_ok=True)
         target = self._state_dir / filename
         with target.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         return target
+
+    def _pop_last_jsonl(self, filename: str) -> dict[str, Any] | None:
+        target = self._state_dir / filename
+        if not target.is_file():
+            return None
+        lines = [ln for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        last = json.loads(lines[-1])
+        remaining = "\n".join(lines[:-1]) + ("\n" if len(lines) > 1 else "")
+        target.write_text(remaining, encoding="utf-8")
+        return last
 
     def _notify(self, title: str, subtitle: str) -> None:
         if not self._macos_integrations or self._dry_run:
@@ -107,41 +150,73 @@ class ActionExecutor:
             ]
         )
 
+    def _resolve_email_decision(self, decision: RouteDecision) -> RouteDecision:
+        candidate = decision.recipient.strip()
+        if not candidate:
+            candidate = extract_recipient_hint(f"{decision.summary}\n{decision.body}")
+        if not candidate:
+            return decision
+        resolved = self._contacts.resolve(candidate)
+        if resolved:
+            return replace(decision, recipient=resolved)
+        return decision
+
     def _stage_email_draft(self, decision: RouteDecision, *, send_immediately: bool = False) -> ActionResult:
         now = datetime.now(timezone.utc).isoformat()
+        use_apple_mail = self._email_target in {"apple-mail", "both"}
+        use_gmail = self._email_target in {"gmail", "both"}
+
         draft_record = {
             "created_at": now,
             "recipient": decision.recipient,
             "subject": decision.subject,
             "body": decision.body,
-            "sent": send_immediately,
+            "target": self._email_target,
+            "sent": bool(send_immediately and use_apple_mail),
         }
         drafts_path = self._append_jsonl("drafts.jsonl", draft_record)
 
+        gmail_url = ""
         if self._macos_integrations:
-            subj = escape_applescript_string(decision.subject or "Follow-up")
-            body = escape_applescript_string(decision.body or "")
-            recip = escape_applescript_string(decision.recipient or "")
-            recipient_clause = (
-                f'make new to recipient at end of to recipients with properties {{address:"{recip}"}}'
-                if recip and "@" in recip
-                else ""
-            )
-            send_clause = "send msg" if send_immediately else ""
-            visible = "false" if send_immediately else "true"
-            script = (
-                'tell application "Mail"\n'
-                f'  set msg to make new outgoing message with properties {{subject:"{subj}", content:"{body}", visible:{visible}}}\n'
-                "  tell msg\n"
-                f"    {recipient_clause}\n"
-                "  end tell\n"
-                f"  {send_clause}\n"
-                "end tell"
-            )
-            self._runner(["/usr/bin/osascript", "-e", script])
+            if use_apple_mail:
+                subj = escape_applescript_string(decision.subject or "Follow-up")
+                body = escape_applescript_string(decision.body or "")
+                recip = escape_applescript_string(decision.recipient or "")
+                recipient_clause = (
+                    f'make new to recipient at end of to recipients with properties {{address:"{recip}"}}'
+                    if recip and "@" in recip
+                    else ""
+                )
+                send_clause = "send msg" if send_immediately else ""
+                visible = "false" if send_immediately else "true"
+                script = (
+                    'tell application "Mail"\n'
+                    f'  set msg to make new outgoing message with properties {{subject:"{subj}", content:"{body}", visible:{visible}}}\n'
+                    "  tell msg\n"
+                    f"    {recipient_clause}\n"
+                    "  end tell\n"
+                    f"  {send_clause}\n"
+                    "end tell"
+                )
+                self._runner(["/usr/bin/osascript", "-e", script])
 
-        status = "sent_email" if send_immediately else "staged_email_draft"
-        label = "Email sent" if send_immediately else "Email draft staged"
+            if use_gmail:
+                gmail_url = build_gmail_compose_url(
+                    recipient=decision.recipient,
+                    subject=decision.subject or "Follow-up",
+                    body=decision.body or "",
+                )
+                self._runner(["/usr/bin/open", gmail_url])
+
+        actually_sent = bool(send_immediately and use_apple_mail and not use_gmail)
+        status = "sent_email" if actually_sent else "staged_email_draft"
+        if use_gmail and not use_apple_mail:
+            label = "Gmail compose opened"
+        elif actually_sent:
+            label = "Email sent"
+        else:
+            label = "Email draft staged"
+
         self._notify(f"ClipAgent: {label}", f"{decision.recipient or 'Draft'} — {decision.subject}")
         return ActionResult(
             executed=True,
@@ -149,11 +224,17 @@ class ActionExecutor:
             intent=decision.intent,
             detail=f"{label}: {decision.subject} ({drafts_path})",
             requires_approval=send_immediately,
-            metadata={"drafts_file": str(drafts_path)},
+            metadata={
+                "drafts_file": str(drafts_path),
+                "recipient": decision.recipient,
+                "target": self._email_target,
+                "gmail_url": gmail_url,
+            },
         )
 
     def execute(self, decision: RouteDecision, *, source_app: str = "Unknown") -> ActionResult:
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
 
         if decision.intent == IntentType.IGNORE:
             return ActionResult(
@@ -162,6 +243,9 @@ class ActionExecutor:
                 intent=IntentType.IGNORE,
                 detail=decision.reasoning or "Non-actionable clipboard snippet",
             )
+
+        if decision.intent in {IntentType.EMAIL_DRAFT, IntentType.EMAIL_SEND} and not self._dry_run:
+            decision = self._resolve_email_decision(decision)
 
         requires_gate = decision.intent in {IntentType.EMAIL_SEND, IntentType.CALENDAR_EVENT}
 
@@ -202,7 +286,13 @@ class ActionExecutor:
                 )
             self._append_jsonl(
                 "audit.jsonl",
-                {"timestamp": now, "source_app": source_app, "intent": decision.intent.value, "status": result.status},
+                {
+                    "timestamp": now,
+                    "source_app": source_app,
+                    "intent": decision.intent.value,
+                    "status": result.status,
+                    "label": decision.subject or decision.recipient,
+                },
             )
             return result
 
@@ -217,29 +307,66 @@ class ActionExecutor:
                     requires_approval=True,
                 )
             else:
+                title = decision.title or decision.summary or "Scheduled Event"
                 path = self._append_jsonl(
                     "calendar_inbox.jsonl",
-                    {"created_at": now, "title": decision.title, "due_date": decision.due_date, "summary": decision.summary},
+                    {
+                        "created_at": now,
+                        "title": title,
+                        "due_date": decision.due_date,
+                        "summary": decision.summary,
+                        "target": self._calendar_target,
+                    },
                 )
-                self._notify("ClipAgent: Event Queued", decision.title or decision.summary)
+                gcal_url = ""
+                if self._macos_integrations:
+                    if self._calendar_target in {"apple-calendar", "both"}:
+                        start, end = parse_event_window(decision.due_date, now=now_dt)
+                        cal_script = build_apple_calendar_script(
+                            title=title,
+                            details=decision.summary or decision.body,
+                            start=start,
+                            end=end,
+                            now=now_dt,
+                        )
+                        self._runner(["/usr/bin/osascript", "-e", cal_script])
+                    if self._calendar_target in {"gcal", "both"}:
+                        gcal_url = build_google_calendar_url(
+                            title=title,
+                            details=decision.summary or decision.body,
+                            due_date=decision.due_date,
+                            now=now_dt,
+                        )
+                        self._runner(["/usr/bin/open", gcal_url])
+
+                self._notify("ClipAgent: Event Scheduled", title)
                 result = ActionResult(
                     executed=True,
                     status="scheduled_calendar_item",
                     intent=decision.intent,
-                    detail=f"Saved approved event '{decision.title}' ({path})",
+                    detail=f"Scheduled event '{title}' via {self._calendar_target} ({path})",
                     requires_approval=True,
+                    metadata={"calendar_file": str(path), "target": self._calendar_target, "gcal_url": gcal_url},
                 )
             self._append_jsonl(
                 "audit.jsonl",
-                {"timestamp": now, "source_app": source_app, "intent": decision.intent.value, "status": result.status},
+                {
+                    "timestamp": now,
+                    "source_app": source_app,
+                    "intent": decision.intent.value,
+                    "status": result.status,
+                    "label": decision.title or decision.summary,
+                },
             )
             return result
 
         # Tier 1: Low-blast-radius actions auto-stage silently + toast
         if decision.intent == IntentType.EMAIL_DRAFT:
             result = self._stage_email_draft(decision, send_immediately=False)
+            label = decision.subject or decision.recipient
         elif decision.intent == IntentType.TODO_TASK:
             title = decision.title or decision.summary or "Clipboard Task"
+            label = title
             todos_path = self._append_jsonl(
                 "todos.jsonl",
                 {
@@ -270,12 +397,12 @@ class ActionExecutor:
                 metadata={"todos_file": str(todos_path)},
             )
         else:
-            # NOTE intent
+            label = decision.title or "Clipped note"
             self._state_dir.mkdir(parents=True, exist_ok=True)
             notes_path = self._state_dir / "notes.md"
             with notes_path.open("a", encoding="utf-8") as fh:
                 fh.write(f"\n## {now} ({source_app})\n{decision.body or decision.summary}\n")
-            self._notify("ClipAgent: Saved Note", decision.title or "Clipped note saved")
+            self._notify("ClipAgent: Saved Note", label)
             result = ActionResult(
                 executed=True,
                 status="saved_note",
@@ -285,7 +412,75 @@ class ActionExecutor:
 
         self._append_jsonl(
             "audit.jsonl",
-            {"timestamp": now, "source_app": source_app, "intent": decision.intent.value, "status": result.status},
+            {
+                "timestamp": now,
+                "source_app": source_app,
+                "intent": decision.intent.value,
+                "status": result.status,
+                "label": label,
+            },
         )
         return result
 
+    def undo_last_action(self) -> ActionResult:
+        """Reverts the most recent executed ClipAgent action in local storage and Apple Reminders/Calendar."""
+        audit_entry = self._pop_last_jsonl("audit.jsonl")
+        if audit_entry is None:
+            return ActionResult(
+                executed=False,
+                status="nothing_to_undo",
+                intent=IntentType.IGNORE,
+                detail="No recorded ClipAgent actions to undo.",
+            )
+
+        status = str(audit_entry.get("status") or "")
+        label = str(audit_entry.get("label") or status)
+
+        if status == "created_todo":
+            popped = self._pop_last_jsonl("todos.jsonl")
+            todo_title = str((popped or {}).get("title") or label)
+            if self._macos_integrations and todo_title:
+                esc_title = escape_applescript_string(todo_title)
+                script = (
+                    'tell application "Reminders"\n'
+                    "  tell default list\n"
+                    f'    delete (every reminder whose name is "{esc_title}")\n'
+                    "  end tell\n"
+                    "end tell"
+                )
+                self._runner(["/usr/bin/osascript", "-e", script])
+            label = todo_title
+        elif status == "staged_email_draft":
+            popped = self._pop_last_jsonl("drafts.jsonl")
+            label = str((popped or {}).get("subject") or label)
+        elif status == "scheduled_calendar_item":
+            popped = self._pop_last_jsonl("calendar_inbox.jsonl")
+            cal_title = str((popped or {}).get("title") or label)
+            if self._macos_integrations and cal_title:
+                esc_title = escape_applescript_string(cal_title)
+                script = (
+                    'tell application "Calendar"\n'
+                    "  if (count of calendars) > 0 then\n"
+                    "    tell item 1 of calendars\n"
+                    f'      delete (every event whose summary is "{esc_title}")\n'
+                    "    end tell\n"
+                    "  end if\n"
+                    "end tell"
+                )
+                self._runner(["/usr/bin/osascript", "-e", script])
+            label = cal_title
+        elif status == "saved_note":
+            notes_path = self._state_dir / "notes.md"
+            if notes_path.is_file():
+                raw = notes_path.read_text(encoding="utf-8")
+                idx = raw.rfind("\n## ")
+                if idx != -1:
+                    notes_path.write_text(raw[:idx], encoding="utf-8")
+
+        self._notify("ClipAgent: Undid Action", label)
+        return ActionResult(
+            executed=True,
+            status="undone",
+            intent=IntentType.IGNORE,
+            detail=f"Undid {status}: {label}",
+        )
