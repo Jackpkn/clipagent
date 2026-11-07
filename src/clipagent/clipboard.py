@@ -97,7 +97,7 @@ class ClipboardTracker:
         *,
         probe: ClipboardProbe,
         double_copy: bool = False,
-        double_copy_window: float = 0.55,
+        double_copy_window: float = 1.25,
         image_single_copy: bool = True,
     ) -> None:
         self._probe = probe

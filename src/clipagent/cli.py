@@ -11,6 +11,7 @@ from typing import Any
 import urllib.request
 
 from clipagent.actions import ActionExecutor
+from clipagent.appbundle import build_macos_app_bundle, default_app_bundle_path
 from clipagent.antigravity_harness import (
     is_antigravity_sdk_installed,
     run_antigravity_daemon,
@@ -22,7 +23,7 @@ from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.env import load_project_env
 from clipagent.gatekeeper import Gatekeeper
-from clipagent.hud import default_hud_binary_path
+from clipagent.hud import default_hud_binary_path, spawn_floating_toast
 from clipagent.menubar import (
     default_menubar_binary_path,
     launch_menubar_app,
@@ -174,8 +175,12 @@ def _process_snapshot(
     stitcher: ScreenpipeContextStitcher,
     router: IntentRouter,
     executor: ActionExecutor,
+    show_thinking_toast: bool = False,
 ) -> dict[str, Any]:
-    verdict = gatekeeper.evaluate(snapshot)
+    verdict = gatekeeper.evaluate(
+        snapshot,
+        allow_duplicate=(trigger_mode in {"double_copy", "simulate"}),
+    )
     if not verdict.allowed:
         return {
             "source_app": snapshot.frontmost_app,
@@ -184,6 +189,14 @@ def _process_snapshot(
             "decision": None,
             "action": None,
         }
+
+    if show_thinking_toast:
+        is_image = bool(snapshot.image_path and not snapshot.text.strip())
+        spawn_floating_toast(
+            "ClipAgent Thinking…",
+            "Reading screenshot with Gemini…" if is_image else "Routing copied text…",
+            duration=1.3,
+        )
 
     enriched = stitcher.enrich(snapshot, trigger_mode=trigger_mode)
     decision = router.route(enriched)
@@ -309,6 +322,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     stitcher=stitcher,
                     router=router,
                     executor=executor,
+                    show_thinking_toast=(not args.no_macos and not args.dry_run),
                 )
                 _print_pipeline_summary(res, as_json=args.json)
             except Exception as exc:
@@ -383,7 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--screenpipe-mcp", action="store_true")
     watch.add_argument("--dry-run", action="store_true")
     watch.add_argument("--no-macos", action="store_true")
-    watch.add_argument("--interval", type=float, default=0.35)
+    watch.add_argument("--interval", type=float, default=0.08)
     watch.add_argument("--state-dir", default="~/.clipagent")
     watch.add_argument("--json", action="store_true")
 
@@ -453,6 +467,9 @@ def build_parser() -> argparse.ArgumentParser:
     mb.add_argument("--foreground", action="store_true")
     mb.add_argument("--no-spawn", action="store_true")
     mb.add_argument("--state-dir", default="~/.clipagent")
+
+    bapp = sub.add_parser("build-app", help="Package double-clickable ClipAgent.app bundle")
+    bapp.add_argument("--output", default=None, help="Output .app path (defaults to ./ClipAgent.app)")
 
     return parser
 
@@ -689,6 +706,12 @@ def main(argv: list[str] | None = None) -> int:
             foreground=args.foreground,
             no_spawn=args.no_spawn,
         )
+
+    if args.command == "build-app":
+        out = Path(args.output).expanduser() if args.output else default_app_bundle_path()
+        built = build_macos_app_bundle(out)
+        print(f"Built double-clickable macOS app bundle: {built}")
+        return 0
 
     if args.command == "watch":
         try:

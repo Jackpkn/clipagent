@@ -69,7 +69,12 @@ class Gatekeeper:
         if normalized:
             self._self_write_hashes.add(_digest(normalized))
 
-    def evaluate(self, snapshot: ClipboardSnapshot) -> GateVerdict:
+    def evaluate(
+        self,
+        snapshot: ClipboardSnapshot,
+        *,
+        allow_duplicate: bool = False,
+    ) -> GateVerdict:
         if CONCEALED_PASTEBOARD_TYPES.intersection(snapshot.types):
             return GateVerdict(allowed=False, reason="concealed_type")
 
@@ -80,7 +85,7 @@ class Gatekeeper:
         if not text:
             if snapshot.image_path:
                 img_hash = _image_digest(snapshot.image_path)
-                if img_hash == self._last_allowed_hash:
+                if not allow_duplicate and img_hash == self._last_allowed_hash:
                     return GateVerdict(allowed=False, reason="duplicate")
                 self._last_allowed_hash = img_hash
                 return GateVerdict(allowed=True, reason="passed_image")
@@ -104,7 +109,7 @@ class Gatekeeper:
         if _BARE_URL_PATTERN.match(text):
             return GateVerdict(allowed=False, reason="bare_url")
 
-        if text_hash == self._last_allowed_hash:
+        if not allow_duplicate and text_hash == self._last_allowed_hash:
             return GateVerdict(allowed=False, reason="duplicate")
 
         self._last_allowed_hash = text_hash
