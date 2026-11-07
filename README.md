@@ -1,11 +1,25 @@
-# ClipAgent — Core Clipboard AI Engine
+# ClipAgent — Floating 3D Owl Companion & macOS Glass Capsule
 
-Core clipboard + multimodal vision engine for macOS (UI layer removed for redesign).
+Native macOS floating AI companion (`ClipAgent.app`) pairing an animated 3D royal-blue owl mascot with a ChatGPT-style dark frosted-glass capsule (`SwiftUI` + `AppKit` `NSPanel`) connected over a local Unix socket (`~/.clipagent/companion.sock`) to ClipAgent's multimodal clipboard engine.
 
-## Core Engine Modules (`src/clipagent/`)
+## Quick Launch
 
-- `clipboard.py` & `native/clipprobe.swift` — Reads `NSPasteboard` text, concealed types, active app, and `.png`/`.tiff` clipboard screenshots.
-- `gatekeeper.py` — Local privacy filter blocking API keys, OTPs, password managers, bare URLs, and self-write loops.
-- `context.py` & `profile.py` & `contacts.py` — Stitches optional Screenpipe OCR context, personal style memory (`~/.clipagent/profile.md`), and Contacts resolution.
-- `router.py` — Multimodal intent router (`Vertex AI gemini-4-argon`, Ollama, Gemini API, and offline rules).
-- `actions.py` & `integrations.py` — Gmail / Apple Mail drafts, Google / Apple Calendar scheduling, instant `Cmd+V` chat replies, GitHub / Linear issue URLs, Reminders, and Undo.
+```bash
+./bin/clipagent build-app
+open ClipAgent.app
+```
+
+## Floating Companion Controls
+
+- **`✎` (`square.and.pencil`) or `⌥Space`**: Expands the dark glass capsule into an inline prompt bar (*"Ask ClipAgent…"*), routing your instruction alongside safe clipboard text or screenshots to `gemini-4-argon`.
+- **`waveform` / `waveform.slash`**: Toggles live clipboard watching (`Cmd+C, Cmd+C` for text, `Cmd+Ctrl+Shift+4` single-copy for screenshots).
+- **Drag anywhere**: Drag either the 3D owl or the glass capsule anywhere on screen; position is saved to `~/.clipagent/ui_state.json`.
+- **Right-click menu**: `Undo Last Action`, `Hide Owl` / `Show Owl`, and `Quit ClipAgent`.
+- **Custom mascot override**: Drop any transparent GIF into `~/.clipagent/companion.gif` (or APNG into `~/.clipagent/companion.apng`) to customize the companion.
+
+## Architecture
+
+- `native/companion.swift` → `bin/clipagent-companion` (`ClipAgent.app`): Borderless non-activating `NSPanel`, `CGAnimateImageAtURLWithBlock` 3D owl animation, `.hudWindow` frosted glass `Capsule`, global `⌥Space` hotkey, and Unix socket client.
+- `src/clipagent/companion_ipc.py`: Bidirectional newline-delimited JSON Unix socket bridge (`CompanionIPCServer`) and inline prompt runner (`run_inline_prompt`).
+- `src/clipagent/appbundle.py`: Packages `ClipAgent.app` (`LSUIElement = true`) with bundled `companion.apng` and `companion.gif`.
+- `src/clipagent/` (`clipboard.py`, `gatekeeper.py`, `context.py`, `router.py`, `actions.py`, `integrations.py`): Privacy-filtered clipboard + vision engine (`gemini-4-argon` on Vertex AI, Gmail/Mail, Google/Apple Calendar, Reminders, instant `Cmd+V` chat replies, GitHub/Linear issues, and Undo).

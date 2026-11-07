@@ -5,23 +5,26 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.request
 
 from clipagent.actions import ActionExecutor
+from clipagent.appbundle import build_companion_app_bundle
 from clipagent.antigravity_harness import (
     is_antigravity_sdk_installed,
     run_antigravity_daemon,
     validate_antigravity_readiness,
 )
 from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
+from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_inline_prompt
 from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.env import load_project_env
 from clipagent.gatekeeper import Gatekeeper
-from clipagent.models import ClipboardSnapshot
+from clipagent.models import ActionResult, ClipboardSnapshot, RouteDecision
 from clipagent.profile import load_profile_context, profile_file_path, save_user_profile
 from clipagent.router import (
     DEFAULT_GEMINI_MODEL,
@@ -159,6 +162,8 @@ def _process_snapshot(
     stitcher: ScreenpipeContextStitcher,
     router: IntentRouter,
     executor: ActionExecutor,
+    on_thinking: Callable[[str], None] | None = None,
+    on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
 ) -> dict[str, Any]:
     verdict = gatekeeper.evaluate(
         snapshot,
@@ -173,9 +178,14 @@ def _process_snapshot(
             "action": None,
         }
 
+    if on_thinking is not None:
+        on_thinking("Reading screenshot…" if snapshot.has_image else "Thinking…")
+
     enriched = stitcher.enrich(snapshot, trigger_mode=trigger_mode)
     decision = router.route(enriched)
     action = executor.execute(decision, source_app=snapshot.frontmost_app)
+    if on_result is not None:
+        on_result(decision, action)
     return {
         "source_app": snapshot.frontmost_app,
         "screen_context_attached": bool(enriched.screen_context),
@@ -226,12 +236,23 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         args.github_repo,
         args.linear_team,
     )
+    cmd_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+    ipc: CompanionIPCServer | None = None
+    if getattr(args, "companion_sock", None):
+        ipc = CompanionIPCServer(
+            Path(args.companion_sock).expanduser(),
+            on_command=cmd_queue.put,
+        )
+        ipc.start()
+        ipc.broadcast({"type": "status", "paused": rt["paused"]})
+
     probe = MacOSPasteboardProbe()
     tracker = ClipboardTracker(probe=probe, double_copy=args.double_copy, image_single_copy=True)
     gatekeeper = Gatekeeper()
     stitcher = ScreenpipeContextStitcher(state_dir=state_dir)
     executor = ActionExecutor(
         state_dir=state_dir,
+        approval_prompt=ipc.request_approval if ipc is not None else None,
         on_self_write=gatekeeper.mark_self_write,
         email_target=rt["email_target"],
         calendar_target=rt["calendar_target"],
@@ -242,66 +263,151 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
     )
 
-    if args.backend == "antigravity":
-        print(f"Starting ClipAgent on Google Antigravity SDK (mode={args.ag_mode})...")
-        await run_antigravity_daemon(
-            tracker=tracker,
-            gatekeeper=gatekeeper,
-            stitcher=stitcher,
-            executor=executor,
-            mode=args.ag_mode,
-            ollama_model=args.ollama_model,
-            enable_screenpipe_mcp=args.screenpipe_mcp,
-            todoist_token=os.environ.get("TODOIST_API_TOKEN", ""),
-            poll_interval=args.interval,
-        )
-        return 0
+    def _emit_thinking(subtitle: str) -> None:
+        if ipc is not None:
+            ipc.broadcast({"type": "thinking", "subtitle": subtitle})
 
-    router = IntentRouter(
-        backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
-    )
-    mode_desc = "double Cmd+C + screenshots" if args.double_copy else "every Cmd+C + screenshots"
-    print(
-        f"ClipAgent watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
-        f"model={args.model or os.environ.get('GEMINI_MODEL') or DEFAULT_GEMINI_MODEL}, "
-        f"email={rt['email_target']}, calendar={rt['calendar_target']}, issues={rt['issue_target']}, "
-        f"dry_run={args.dry_run}). Press Ctrl+C to stop."
-    )
-    while True:
-        polled = tracker.poll()
-        if polled is not None:
-            dyn = _resolve_runtime_settings(
-                state_dir,
-                args.email_target,
-                args.calendar_target,
-                args.issue_target,
-                args.github_repo,
-                args.linear_team,
+    def _emit_result(decision: RouteDecision, action: ActionResult) -> None:
+        if ipc is not None:
+            ipc.broadcast(format_done_event(decision, action))
+
+    try:
+        if args.backend == "antigravity":
+            print(f"Starting ClipAgent on Google Antigravity SDK (mode={args.ag_mode})...")
+            await run_antigravity_daemon(
+                tracker=tracker,
+                gatekeeper=gatekeeper,
+                stitcher=stitcher,
+                executor=executor,
+                mode=args.ag_mode,
+                ollama_model=args.ollama_model,
+                enable_screenpipe_mcp=args.screenpipe_mcp,
+                todoist_token=os.environ.get("TODOIST_API_TOKEN", ""),
+                poll_interval=args.interval,
             )
-            if dyn["paused"]:
-                await asyncio.sleep(args.interval)
-                continue
-            executor.set_targets(
-                email_target=dyn["email_target"],
-                calendar_target=dyn["calendar_target"],
-                issue_target=dyn["issue_target"],
-                github_repo=dyn["github_repo"],
-                linear_team=dyn["linear_team"],
-            )
-            snap, trig_mode = polled
-            try:
-                res = _process_snapshot(
-                    snap,
-                    trigger_mode=trig_mode,
-                    gatekeeper=gatekeeper,
-                    stitcher=stitcher,
-                    router=router,
-                    executor=executor,
+            return 0
+
+        router = IntentRouter(
+            backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
+        )
+        mode_desc = "double Cmd+C + screenshots" if args.double_copy else "every Cmd+C + screenshots"
+        print(
+            f"ClipAgent watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
+            f"model={args.model or os.environ.get('GEMINI_MODEL') or DEFAULT_GEMINI_MODEL}, "
+            f"email={rt['email_target']}, calendar={rt['calendar_target']}, issues={rt['issue_target']}, "
+            f"dry_run={args.dry_run}). Press Ctrl+C to stop."
+        )
+        while True:
+            while not cmd_queue.empty():
+                try:
+                    cmd = cmd_queue.get_nowait()
+                except queue.Empty:
+                    break
+                cmd_type = str(cmd.get("type") or "")
+                if cmd_type == "toggle_pause":
+                    cur = load_user_settings(state_dir)
+                    updated = save_user_settings(state_dir, paused=not bool(cur["paused"]))
+                    if ipc is not None:
+                        ipc.broadcast({"type": "status", "paused": bool(updated["paused"])})
+                elif cmd_type == "undo":
+                    undo_res = await asyncio.to_thread(executor.undo_last_action)
+                    if ipc is not None:
+                        ipc.broadcast(format_done_event(None, undo_res))
+                elif cmd_type == "prompt_submit":
+                    instruction = str(cmd.get("instruction") or "").strip()
+                    if not instruction:
+                        continue
+                    dyn = _resolve_runtime_settings(
+                        state_dir,
+                        args.email_target,
+                        args.calendar_target,
+                        args.issue_target,
+                        args.github_repo,
+                        args.linear_team,
+                    )
+                    executor.set_targets(
+                        email_target=dyn["email_target"],
+                        calendar_target=dyn["calendar_target"],
+                        issue_target=dyn["issue_target"],
+                        github_repo=dyn["github_repo"],
+                        linear_team=dyn["linear_team"],
+                    )
+                    try:
+                        res = await asyncio.to_thread(
+                            run_inline_prompt,
+                            instruction,
+                            probe=probe,
+                            gatekeeper=gatekeeper,
+                            stitcher=stitcher,
+                            router=router,
+                            executor=executor,
+                            on_thinking=_emit_thinking,
+                            on_result=_emit_result,
+                        )
+                        _print_pipeline_summary(res, as_json=args.json)
+                    except Exception as exc:
+                        print(f"[ClipAgent Warning] Failed to run inline prompt: {exc}")
+                        if ipc is not None:
+                            ipc.broadcast(
+                                {
+                                    "type": "done",
+                                    "status": "error",
+                                    "title": "Action failed",
+                                    "subtitle": str(exc)[:68],
+                                    "can_undo": False,
+                                }
+                            )
+
+            polled = tracker.poll()
+            if polled is not None:
+                dyn = _resolve_runtime_settings(
+                    state_dir,
+                    args.email_target,
+                    args.calendar_target,
+                    args.issue_target,
+                    args.github_repo,
+                    args.linear_team,
                 )
-                _print_pipeline_summary(res, as_json=args.json)
-            except Exception as exc:
-                print(f"[ClipAgent Warning] Failed to process clipboard event: {exc}")
-        await asyncio.sleep(args.interval)
+                if dyn["paused"]:
+                    await asyncio.sleep(args.interval)
+                    continue
+                executor.set_targets(
+                    email_target=dyn["email_target"],
+                    calendar_target=dyn["calendar_target"],
+                    issue_target=dyn["issue_target"],
+                    github_repo=dyn["github_repo"],
+                    linear_team=dyn["linear_team"],
+                )
+                snap, trig_mode = polled
+                try:
+                    res = await asyncio.to_thread(
+                        _process_snapshot,
+                        snap,
+                        trigger_mode=trig_mode,
+                        gatekeeper=gatekeeper,
+                        stitcher=stitcher,
+                        router=router,
+                        executor=executor,
+                        on_thinking=_emit_thinking,
+                        on_result=_emit_result,
+                    )
+                    _print_pipeline_summary(res, as_json=args.json)
+                except Exception as exc:
+                    print(f"[ClipAgent Warning] Failed to process clipboard event: {exc}")
+                    if ipc is not None:
+                        ipc.broadcast(
+                            {
+                                "type": "done",
+                                "status": "error",
+                                "title": "Action failed",
+                                "subtitle": str(exc)[:68],
+                                "can_undo": False,
+                            }
+                        )
+            await asyncio.sleep(args.interval)
+    finally:
+        if ipc is not None:
+            ipc.close()
 
 
 def _add_target_flags(p: argparse.ArgumentParser) -> None:
@@ -372,6 +478,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--dry-run", action="store_true")
     watch.add_argument("--no-macos", action="store_true")
     watch.add_argument("--interval", type=float, default=0.08)
+    watch.add_argument("--companion-sock", default=None, help="Unix domain socket path for floating companion UI")
     watch.add_argument("--state-dir", default="~/.clipagent")
     watch.add_argument("--json", action="store_true")
 
@@ -421,6 +528,9 @@ def build_parser() -> argparse.ArgumentParser:
     pause_grp.add_argument("--pause", action="store_true")
     pause_grp.add_argument("--resume", action="store_true")
     settings.add_argument("--state-dir", default="~/.clipagent")
+
+    build_app = sub.add_parser("build-app", help="Package ClipAgent.app floating companion bundle")
+    build_app.add_argument("--output", default=None, help="Destination path for ClipAgent.app")
 
     return parser
 
@@ -619,6 +729,12 @@ def main(argv: list[str] | None = None) -> int:
             linear_team=args.linear_team,
         )
         print(json.dumps(updated, indent=2))
+        return 0
+
+    if args.command == "build-app":
+        dest = Path(args.output).expanduser() if args.output else None
+        built = build_companion_app_bundle(dest)
+        print(f"Built {built}")
         return 0
 
     if args.command == "watch":

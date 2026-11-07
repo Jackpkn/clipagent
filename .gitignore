@@ -7,3 +7,5 @@ __pycache__/
 dist/
 build/
 bin/clipprobe
+bin/clipagent-companion
+ClipAgent.app
