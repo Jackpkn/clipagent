@@ -277,14 +277,17 @@ class CompanionIPCTests(unittest.TestCase):
         self.assertFalse(empty_res['gate']['allowed'])
         self.assertEqual(events[-1]['title'], 'No action needed')
 
+        thinking_seen: list[str] = []
         note_res = run_clipboard_now(
             probe=_StaticProbe(ClipboardSnapshot(change_count=2, text='Quick architecture note for v4', frontmost_app='Notes')),
             gatekeeper=gate,
             stitcher=stitcher,
             router=router,
             executor=executor,
+            on_thinking=thinking_seen.append,
             on_result=lambda d, a: events.append(format_done_event(d, a)),
         )
+        self.assertEqual(thinking_seen, ['Thinking…'])
         self.assertTrue(note_res['gate']['allowed'])
         self.assertEqual(note_res['action']['status'], 'saved_note')
 

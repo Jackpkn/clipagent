@@ -330,7 +330,7 @@ def run_inline_prompt(
 
     # Attach clipboard content as context whenever it isn't sensitive (even if short or bare URL!).
     safe_clip_text = raw_snap.text.strip() if not is_sensitive else ""
-    safe_image_path = raw_snap.image_path if not is_sensitive else None
+    safe_image_path = raw_snap.image_path if not is_sensitive else ""
 
     if safe_clip_text and safe_clip_text != clean_instruction:
         merged_text = f"User instruction: {clean_instruction}\n\nClipboard content:\n{safe_clip_text}"
@@ -347,7 +347,7 @@ def run_inline_prompt(
         frontmost_app=raw_snap.frontmost_app or "ClipAgent",
         timestamp=time.time(),
         image_path=safe_image_path,
-        image_mime_type=raw_snap.image_mime_type if safe_image_path else None,
+        image_mime_type=raw_snap.image_mime_type if safe_image_path else "",
     )
     enriched = stitcher.enrich(synthetic, trigger_mode="inline_prompt")
     decision = router.route(enriched)

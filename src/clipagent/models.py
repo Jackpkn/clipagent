@@ -27,6 +27,10 @@ class ClipboardSnapshot:
     image_path: str = ""
     image_mime_type: str = ""
 
+    @property
+    def has_image(self) -> bool:
+        return bool(self.image_path)
+
 
 @dataclass(frozen=True)
 class GateVerdict:
