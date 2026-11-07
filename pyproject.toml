@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipagent"
-version = "0.3.0"
+version = "0.3.1"
 description = "macOS Clipboard AI Agent Harness (Screenshots + Chat Reply + Floating Pill HUD + Gmail/GCal + Issues + Style Memory + Menu Bar)"
 readme = "README.md"
 requires-python = ">=3.11"

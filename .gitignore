@@ -9,3 +9,4 @@ build/
 bin/clipprobe
 bin/clipagent-menubar
 bin/clipagent-hud
+ClipAgent.app

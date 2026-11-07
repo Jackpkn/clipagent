@@ -1,3 +1,3 @@
-"""ClipAgent: macOS Clipboard AI Agent Harness."""
+"""ClipAgent — macOS Clipboard AI Agent Harness."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
