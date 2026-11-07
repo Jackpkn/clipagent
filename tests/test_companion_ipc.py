@@ -7,7 +7,7 @@ import unittest
 import uuid
 
 from clipagent.actions import ActionExecutor
-from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_inline_prompt
+from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_clipboard_now, run_inline_prompt
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import ClipboardSnapshot, IntentType, RouteDecision
@@ -259,6 +259,34 @@ class CompanionIPCTests(unittest.TestCase):
                     )
         finally:
             server.close()
+
+    def test_run_clipboard_now_handles_empty_and_general_clipboard_text(self) -> None:
+        gate = Gatekeeper()
+        stitcher = ScreenpipeContextStitcher(state_dir=self.state_dir)
+        router = IntentRouter(backend=RuleBasedRouterBackend())
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, dry_run=False)
+        events: list[dict[str, object]] = []
+        empty_res = run_clipboard_now(
+            probe=_StaticProbe(ClipboardSnapshot(change_count=1, text='', frontmost_app='Finder')),
+            gatekeeper=gate,
+            stitcher=stitcher,
+            router=router,
+            executor=executor,
+            on_result=lambda d, a: events.append(format_done_event(d, a)),
+        )
+        self.assertFalse(empty_res['gate']['allowed'])
+        self.assertEqual(events[-1]['title'], 'No action needed')
+
+        note_res = run_clipboard_now(
+            probe=_StaticProbe(ClipboardSnapshot(change_count=2, text='Quick architecture note for v4', frontmost_app='Notes')),
+            gatekeeper=gate,
+            stitcher=stitcher,
+            router=router,
+            executor=executor,
+            on_result=lambda d, a: events.append(format_done_event(d, a)),
+        )
+        self.assertTrue(note_res['gate']['allowed'])
+        self.assertEqual(note_res['action']['status'], 'saved_note')
 
 
 if __name__ == "__main__":

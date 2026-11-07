@@ -151,7 +151,7 @@ final class CompanionViewModel: ObservableObject {
     func openPrompt() {
         autoCollapseTask?.cancel()
         onPromptEntered?()
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
             mode = .prompt
         }
         promptFocusTrigger &+= 1
@@ -159,7 +159,7 @@ final class CompanionViewModel: ObservableObject {
 
     func closePrompt() {
         promptText = ""
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             if case .prompt = mode {
                 mode = .idle
             }
@@ -183,13 +183,21 @@ final class CompanionViewModel: ObservableObject {
         }
         promptText = ""
         onPromptExited?()
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
             mode = .thinking("Thinking…")
         }
         sendCommand?([
             "type": "prompt_submit",
             "instruction": trimmed,
         ])
+    }
+
+    func runClipboardNow() {
+        autoCollapseTask?.cancel()
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+            mode = .thinking("Reading clipboard…")
+        }
+        sendCommand?(["type": "act_now"])
     }
 
     func togglePause() {
@@ -239,7 +247,7 @@ final class CompanionViewModel: ObservableObject {
         case "thinking":
             autoCollapseTask?.cancel()
             let sub = (msg["subtitle"] as? String) ?? "Thinking…"
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
                 mode = .thinking(sub)
             }
         case "approval_request":
@@ -268,7 +276,7 @@ final class CompanionViewModel: ObservableObject {
             }
             let currentID = item.id
             autoCollapseTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 3_300_000_000)
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
                 guard !Task.isCancelled, let self = self else { return }
                 if case .done(let active) = self.mode, active.id == currentID {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
@@ -291,7 +299,7 @@ final class CompanionViewModel: ObservableObject {
     }
 }
 
-// MARK: - Native AppKit Frosted Glass & Animated GIF/APNG Views
+// MARK: - Native AppKit Frosted Glass, Prompt NSTextField & Animated Views
 
 struct FrostedCapsuleGlass: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
@@ -305,6 +313,93 @@ struct FrostedCapsuleGlass: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.state = .active
+    }
+}
+
+final class FirstMouseTextField: NSTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
+struct PromptNSTextField: NSViewRepresentable {
+    @Binding var text: String
+    let focusTrigger: Int
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: PromptNSTextField
+        var lastFocusTrigger: Int = -1
+
+        init(_ parent: PromptNSTextField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            parent.text = tf.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                parent.onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onCancel()
+                return true
+            }
+            return false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> FirstMouseTextField {
+        let tf = FirstMouseTextField()
+        tf.isBordered = false
+        tf.drawsBackground = false
+        tf.focusRingType = .none
+        tf.isEditable = true
+        tf.isSelectable = true
+        tf.font = .systemFont(ofSize: 13.5, weight: .regular)
+        tf.textColor = NSColor.white.withAlphaComponent(0.96)
+        tf.cell?.usesSingleLineMode = true
+        tf.cell?.wraps = false
+        tf.cell?.isScrollable = true
+        tf.placeholderAttributedString = NSAttributedString(
+            string: "Ask ClipAgent or describe what to do…",
+            attributes: [
+                .foregroundColor: NSColor.white.withAlphaComponent(0.42),
+                .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+            ]
+        )
+        tf.delegate = context.coordinator
+        DispatchQueue.main.async {
+            if let win = tf.window {
+                win.makeKeyAndOrderFront(nil)
+                win.makeFirstResponder(tf)
+            }
+        }
+        return tf
+    }
+
+    func updateNSView(_ nsView: FirstMouseTextField, context: Context) {
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+        if context.coordinator.lastFocusTrigger != focusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            DispatchQueue.main.async {
+                if let win = nsView.window {
+                    win.makeKeyAndOrderFront(nil)
+                    win.makeFirstResponder(nsView)
+                }
+            }
+        }
     }
 }
 
@@ -323,6 +418,10 @@ final class CGAnimatedImageNSView: NSView {
 
     required init?(coder: NSCoder) {
         nil
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
     func configure(url: URL?) {
@@ -397,12 +496,12 @@ struct CapsuleIconButton: View {
         Button(action: action) {
             ZStack {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.white.opacity(hoverModel.hovered ? 0.09 : 0.001))
+                    .fill(Color.white.opacity(hoverModel.hovered ? 0.11 : 0.001))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 5)
                 Image(systemName: systemName)
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(dimmed ? 0.40 : 0.95))
+                    .foregroundStyle(Color.white.opacity(dimmed ? 0.42 : 0.96))
             }
             .frame(width: 56, height: 46)
             .contentShape(Rectangle())
@@ -419,7 +518,6 @@ struct CapsuleIconButton: View {
 
 struct PromptInputRow: View {
     @ObservedObject var viewModel: CompanionViewModel
-    @FocusState private var isFocused: Bool
 
     var body: some View {
         HStack(spacing: 9) {
@@ -428,14 +526,13 @@ struct PromptInputRow: View {
                 .foregroundStyle(Color(red: 0.64, green: 0.70, blue: 1.0))
                 .padding(.leading, 4)
 
-            TextField("Ask ClipAgent…", text: $viewModel.promptText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.96))
-                .focused($isFocused)
-                .onSubmit {
-                    viewModel.submitPrompt()
-                }
+            PromptNSTextField(
+                text: $viewModel.promptText,
+                focusTrigger: viewModel.promptFocusTrigger,
+                onSubmit: { viewModel.submitPrompt() },
+                onCancel: { viewModel.closePrompt() }
+            )
+            .frame(height: 22)
 
             if !viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button(action: { viewModel.submitPrompt() }) {
@@ -454,20 +551,9 @@ struct PromptInputRow: View {
                     .background(Circle().fill(Color.white.opacity(0.10)))
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 12)
         .frame(width: 344, height: 48)
-        .onAppear {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                isFocused = true
-            }
-        }
-        .onChange(of: viewModel.promptFocusTrigger) { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                isFocused = true
-            }
-        }
     }
 }
 
@@ -496,6 +582,9 @@ struct FloatingCompanionView: View {
                         y: 5
                     )
                     .transition(.scale(scale: 0.75).combined(with: .opacity))
+                    .onTapGesture {
+                        viewModel.openPrompt()
+                    }
                     .contextMenu { companionContextMenu }
             }
 
@@ -577,10 +666,10 @@ struct FloatingCompanionView: View {
                     .fill(Color.white.opacity(0.15))
                     .frame(width: 1, height: 22)
                 CapsuleIconButton(
-                    systemName: viewModel.isPaused ? "waveform.slash" : "waveform",
-                    dimmed: viewModel.isPaused,
-                    helpText: viewModel.isPaused ? "Resume Clipboard Watching" : "Live Clipboard Watching (Click to Pause)",
-                    action: { viewModel.togglePause() }
+                    systemName: "sparkles",
+                    dimmed: false,
+                    helpText: "Act on Current Clipboard Now",
+                    action: { viewModel.runClipboardNow() }
                 )
             }
             .frame(width: 115, height: 48)
@@ -658,13 +747,19 @@ struct FloatingCompanionView: View {
 
         case .done(let info):
             HStack(spacing: 10) {
-                Image(systemName: info.status == "error" ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(
-                        info.status == "error"
-                            ? Color(red: 1.0, green: 0.45, blue: 0.45)
-                            : Color(red: 0.40, green: 0.88, blue: 0.64)
-                    )
+                Image(
+                    systemName: info.status == "error"
+                        ? "exclamationmark.circle.fill"
+                        : (info.status == "info" ? "sparkles" : "checkmark.circle.fill")
+                )
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(
+                    info.status == "error"
+                        ? Color(red: 1.0, green: 0.45, blue: 0.45)
+                        : (info.status == "info"
+                            ? Color(red: 0.64, green: 0.72, blue: 1.0)
+                            : Color(red: 0.40, green: 0.88, blue: 0.64))
+                )
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(info.title)
@@ -712,7 +807,13 @@ struct FloatingCompanionView: View {
     }
 }
 
-// MARK: - Draggable Transparent Non-Activating NSPanel
+// MARK: - First-Mouse Hosting View & Draggable Transparent NSPanel
+
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
 
 final class KeyableFloatingPanel: NSPanel {
     var onOriginChanged: ((NSPoint) -> Void)?
@@ -730,6 +831,9 @@ final class KeyableFloatingPanel: NSPanel {
             dragStartMouse = NSEvent.mouseLocation
             dragStartOrigin = frame.origin
             isDraggingPanel = false
+            if !isKeyWindow {
+                makeKey()
+            }
             super.sendEvent(event)
 
         case .leftMouseDragged:
@@ -740,7 +844,7 @@ final class KeyableFloatingPanel: NSPanel {
             let cur = NSEvent.mouseLocation
             let dx = cur.x - dragStartMouse.x
             let dy = cur.y - dragStartMouse.y
-            if !isDraggingPanel && hypot(dx, dy) > 5.0 {
+            if !isDraggingPanel && hypot(dx, dy) > 6.0 {
                 isDraggingPanel = true
             }
             if isDraggingPanel {
@@ -753,7 +857,6 @@ final class KeyableFloatingPanel: NSPanel {
         case .leftMouseUp:
             if isDraggingPanel {
                 isDraggingPanel = false
-                // Release any button highlight outside hit bounds without triggering click action
                 if let cancelUp = NSEvent.mouseEvent(
                     with: .leftMouseUp,
                     location: NSPoint(x: -500, y: -500),
@@ -829,7 +932,7 @@ final class CompanionSocketClient: @unchecked Sendable {
     func send(_ payload: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
         var packet = data
-        packet.append(0x0A) // newline
+        packet.append(0x0A)
 
         writeLock.lock()
         let fd = activeFD
@@ -979,17 +1082,19 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             self?.ipcClient?.send(payload)
         }
         viewModel.onPromptEntered = { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, let p = self.panel else { return }
             if let front = NSWorkspace.shared.frontmostApplication,
                front.bundleIdentifier != Bundle.main.bundleIdentifier {
                 self.savedPreviousApp = front
             }
-            self.panel?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            p.styleMask.remove(.nonactivatingPanel)
+            NSApp.activate()
+            p.makeKeyAndOrderFront(nil)
         }
         viewModel.onPromptExited = { [weak self] in
-            guard let self = self else { return }
-            self.panel?.makeFirstResponder(nil)
+            guard let self = self, let p = self.panel else { return }
+            p.makeFirstResponder(nil)
+            p.styleMask.insert(.nonactivatingPanel)
             if let prev = self.savedPreviousApp, !prev.isTerminated {
                 prev.activate()
             }
@@ -1030,7 +1135,6 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         let panelSize = NSSize(width: 372, height: 192)
         let defaultOrigin: NSPoint = {
             let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            // Center the 115pt capsule 28pt from right screen edge -> panel right inset adjusted for centered layout
             let capsuleHalf = 58.0
             let panelHalf = panelSize.width * 0.5
             let rightEdgeX = vf.maxX - 28.0 - capsuleHalf - panelHalf
@@ -1049,6 +1153,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         p.hasShadow = false
         p.level = .floating
         p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
 
         if let sx = persisted.x, let sy = persisted.y {
@@ -1067,7 +1172,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
 
         let animURL = resolveCompanionAnimationURL(stateDir: stateDir)
         let rootView = FloatingCompanionView(viewModel: viewModel, animationURL: animURL)
-        let hosting = NSHostingView(rootView: rootView)
+        let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: panelSize)
         p.contentView = hosting
         p.orderFrontRegardless()
@@ -1092,7 +1197,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             nil,
             nil
         )
-        let hotKeyID = EventHotKeyID(signature: OSType(0x434C_4147), id: 1) // 'CLAG'
+        let hotKeyID = EventHotKeyID(signature: OSType(0x434C_4147), id: 1)
         RegisterEventHotKey(
             UInt32(kVK_Space),
             UInt32(optionKey),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -22,8 +23,18 @@ def format_done_event(
 ) -> dict[str, Any]:
     """Build a concise, human-readable UI event payload for the floating glass capsule."""
     status = action.status
-    if status in {"ignored", "cancelled_by_user"}:
+    if status == "cancelled_by_user":
         return {"type": "idle"}
+
+    if status == "ignored":
+        reason = (decision.reasoning if decision else "") or action.detail or "Click ✎ to tell ClipAgent what to do"
+        return {
+            "type": "done",
+            "status": "info",
+            "title": "No action needed",
+            "subtitle": reason.strip()[:72],
+            "can_undo": False,
+        }
 
     dec_title = (decision.title if decision else "") or ""
     dec_subj = (decision.subject if decision else "") or ""
@@ -315,10 +326,11 @@ def run_inline_prompt(
 
     raw_snap = probe.read()
     verdict = gatekeeper.evaluate(raw_snap, allow_duplicate=True)
+    is_sensitive = verdict.reason in {"concealed_type", "blocked_app", "secret_detected", "otp_code"}
 
-    # Attach clipboard content as context ONLY when Gatekeeper deems it safe (not concealed/secret/empty).
-    safe_clip_text = raw_snap.text.strip() if verdict.allowed else ""
-    safe_image_path = raw_snap.image_path if verdict.allowed else None
+    # Attach clipboard content as context whenever it isn't sensitive (even if short or bare URL!).
+    safe_clip_text = raw_snap.text.strip() if not is_sensitive else ""
+    safe_image_path = raw_snap.image_path if not is_sensitive else None
 
     if safe_clip_text and safe_clip_text != clean_instruction:
         merged_text = f"User instruction: {clean_instruction}\n\nClipboard content:\n{safe_clip_text}"
@@ -339,6 +351,14 @@ def run_inline_prompt(
     )
     enriched = stitcher.enrich(synthetic, trigger_mode="inline_prompt")
     decision = router.route(enriched)
+    if decision.intent == IntentType.IGNORE:
+        decision = replace(
+            decision,
+            intent=IntentType.CHAT_REPLY if (decision.body or decision.summary) else IntentType.TODO_TASK,
+            title=decision.title or clean_instruction[:60],
+            summary=decision.summary or clean_instruction,
+            body=decision.body or decision.summary or clean_instruction,
+        )
     action = executor.execute(decision, source_app=synthetic.frontmost_app)
     if on_result is not None:
         on_result(decision, action)
@@ -346,6 +366,98 @@ def run_inline_prompt(
         "source_app": synthetic.frontmost_app,
         "screen_context_attached": bool(enriched.screen_context),
         "gate": {"allowed": True, "reason": "inline_prompt"},
+        "backend": router.backend_name,
+        "decision": decision.to_dict(),
+        "action": {
+            "executed": action.executed,
+            "status": action.status,
+            "requires_approval": action.requires_approval,
+            "detail": action.detail,
+        },
+    }
+
+
+def run_clipboard_now(
+    *,
+    probe: Any,
+    gatekeeper: Gatekeeper,
+    stitcher: ScreenpipeContextStitcher,
+    router: IntentRouter,
+    executor: ActionExecutor,
+    on_thinking: Callable[[str], None] | None = None,
+    on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
+) -> dict[str, Any]:
+    """Act immediately on whatever is currently in the clipboard when the user clicks the capsule button."""
+    raw_snap = probe.read()
+    text = raw_snap.text.strip()
+    if not text and not raw_snap.image_path:
+        empty_act = ActionResult(
+            executed=False,
+            status="ignored",
+            intent=IntentType.IGNORE,
+            detail="Clipboard is empty — copy text or a screenshot first",
+        )
+        if on_result is not None:
+            on_result(
+                RouteDecision(
+                    intent=IntentType.IGNORE,
+                    confidence=1.0,
+                    reasoning="Copy text or a screenshot first",
+                ),
+                empty_act,
+            )
+        return {
+            "source_app": raw_snap.frontmost_app,
+            "gate": {"allowed": False, "reason": "empty"},
+            "backend": router.backend_name,
+            "decision": None,
+            "action": None,
+        }
+
+    verdict = gatekeeper.evaluate(raw_snap, allow_duplicate=True)
+    if verdict.reason in {"concealed_type", "blocked_app", "secret_detected", "otp_code"}:
+        sec_dec = RouteDecision(
+            intent=IntentType.IGNORE,
+            confidence=1.0,
+            reasoning="Protected password/secret skipped",
+        )
+        sec_act = ActionResult(
+            executed=False,
+            status="ignored",
+            intent=IntentType.IGNORE,
+            detail="Protected password/secret skipped",
+        )
+        if on_result is not None:
+            on_result(sec_dec, sec_act)
+        return {
+            "source_app": raw_snap.frontmost_app,
+            "gate": {"allowed": False, "reason": verdict.reason},
+            "backend": router.backend_name,
+            "decision": None,
+            "action": None,
+        }
+
+    if on_thinking is not None:
+        on_thinking("Reading screenshot…" if raw_snap.has_image else "Thinking…")
+
+    enriched = stitcher.enrich(raw_snap, trigger_mode="manual_click")
+    decision = router.route(enriched)
+    if decision.intent == IntentType.IGNORE and text:
+        # User explicitly clicked "Act on Clipboard" -> save as clean note or copy summary
+        decision = replace(
+            decision,
+            intent=IntentType.NOTE,
+            title=decision.title or text.splitlines()[0][:52],
+            summary=decision.summary or text[:180],
+            body=decision.body or decision.summary or text,
+        )
+    action = executor.execute(decision, source_app=raw_snap.frontmost_app or "ClipAgent")
+    if on_result is not None:
+        on_result(decision, action)
+    return {
+        "source_app": raw_snap.frontmost_app,
+        "screen_context_attached": bool(enriched.screen_context),
+        "gate": {"allowed": True, "reason": "manual_click"},
         "backend": router.backend_name,
         "decision": decision.to_dict(),
         "action": {

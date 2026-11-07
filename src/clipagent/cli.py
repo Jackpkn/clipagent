@@ -19,7 +19,8 @@ from clipagent.antigravity_harness import (
     validate_antigravity_readiness,
 )
 from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
-from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_inline_prompt
+import sys
+from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_clipboard_now, run_inline_prompt
 from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.env import load_project_env
@@ -227,6 +228,10 @@ def _print_pipeline_summary(result: dict[str, Any], *, as_json: bool = False) ->
 
 
 async def _watch_loop(args: argparse.Namespace) -> int:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, 'reconfigure'):
+        sys.stderr.reconfigure(line_buffering=True)
     state_dir = Path(args.state_dir).expanduser()
     rt = _resolve_runtime_settings(
         state_dir,
@@ -313,6 +318,46 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     undo_res = await asyncio.to_thread(executor.undo_last_action)
                     if ipc is not None:
                         ipc.broadcast(format_done_event(None, undo_res))
+                elif cmd_type == "act_now":
+                    dyn = _resolve_runtime_settings(
+                        state_dir,
+                        args.email_target,
+                        args.calendar_target,
+                        args.issue_target,
+                        args.github_repo,
+                        args.linear_team,
+                    )
+                    executor.set_targets(
+                        email_target=dyn["email_target"],
+                        calendar_target=dyn["calendar_target"],
+                        issue_target=dyn["issue_target"],
+                        github_repo=dyn["github_repo"],
+                        linear_team=dyn["linear_team"],
+                    )
+                    try:
+                        res = await asyncio.to_thread(
+                            run_clipboard_now,
+                            probe=probe,
+                            gatekeeper=gatekeeper,
+                            stitcher=stitcher,
+                            router=router,
+                            executor=executor,
+                            on_thinking=_emit_thinking,
+                            on_result=_emit_result,
+                        )
+                        _print_pipeline_summary(res, as_json=args.json)
+                    except Exception as exc:
+                        print(f"[ClipAgent Warning] Failed to act on clipboard: {exc}")
+                        if ipc is not None:
+                            ipc.broadcast(
+                                {
+                                    "type": "done",
+                                    "status": "error",
+                                    "title": "Action failed",
+                                    "subtitle": str(exc)[:68],
+                                    "can_undo": False,
+                                }
+                            )
                 elif cmd_type == "prompt_submit":
                     instruction = str(cmd.get("instruction") or "").strip()
                     if not instruction:
