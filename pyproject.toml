@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipagent"
-version = "0.1.0"
-description = "macOS Clipboard AI Agent Harness (Privacy Gatekeeper + Screenpipe Context + Antigravity SDK / MCP + Tiered Autonomy HUD)"
+version = "0.2.0"
+description = "macOS Clipboard AI Agent Harness (Privacy Gatekeeper + Screenpipe + Vertex Argon 4 + Gmail/GCal + Contacts + Native Menu Bar)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
@@ -24,4 +24,3 @@ clipagent = "clipagent.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
