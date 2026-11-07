@@ -5,12 +5,19 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
-from clipagent.actions import VALID_CALENDAR_TARGETS, VALID_EMAIL_TARGETS
+from clipagent.actions import (
+    VALID_CALENDAR_TARGETS,
+    VALID_EMAIL_TARGETS,
+    VALID_ISSUE_TARGETS,
+)
 
 DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "paused": False,
     "email_target": "apple-mail",
     "calendar_target": "apple-calendar",
+    "issue_target": "github",
+    "github_repo": "",
+    "linear_team": "",
 }
 
 
@@ -39,6 +46,13 @@ def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
             cal_t = str(raw.get("calendar_target") or "").lower()
             if cal_t in VALID_CALENDAR_TARGETS:
                 base["calendar_target"] = cal_t
+            issue_t = str(raw.get("issue_target") or "").lower()
+            if issue_t in VALID_ISSUE_TARGETS:
+                base["issue_target"] = issue_t
+            if "github_repo" in raw:
+                base["github_repo"] = str(raw.get("github_repo") or "")
+            if "linear_team" in raw:
+                base["linear_team"] = str(raw.get("linear_team") or "")
     except Exception:
         pass
     return base
@@ -50,6 +64,9 @@ def save_user_settings(
     paused: bool | None = None,
     email_target: str | None = None,
     calendar_target: str | None = None,
+    issue_target: str | None = None,
+    github_repo: str | None = None,
+    linear_team: str | None = None,
 ) -> dict[str, Any]:
     root = state_dir or (Path.home() / ".clipagent")
     current = load_user_settings(root)
@@ -59,6 +76,12 @@ def save_user_settings(
         current["email_target"] = email_target.lower()
     if calendar_target and calendar_target.lower() in VALID_CALENDAR_TARGETS:
         current["calendar_target"] = calendar_target.lower()
+    if issue_target and issue_target.lower() in VALID_ISSUE_TARGETS:
+        current["issue_target"] = issue_target.lower()
+    if github_repo is not None:
+        current["github_repo"] = github_repo.strip()
+    if linear_team is not None:
+        current["linear_team"] = linear_team.strip()
 
     root.mkdir(parents=True, exist_ok=True)
     settings_file_path(root).write_text(

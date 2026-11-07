@@ -5,9 +5,45 @@ struct UserSettings: Codable {
     var paused: Bool
     var email_target: String
     var calendar_target: String
+    var issue_target: String
+    var github_repo: String
+    var linear_team: String
 
     static var defaults: UserSettings {
-        UserSettings(paused: false, email_target: "apple-mail", calendar_target: "apple-calendar")
+        UserSettings(
+            paused: false,
+            email_target: "apple-mail",
+            calendar_target: "apple-calendar",
+            issue_target: "github",
+            github_repo: "",
+            linear_team: ""
+        )
+    }
+
+    init(
+        paused: Bool,
+        email_target: String,
+        calendar_target: String,
+        issue_target: String = "github",
+        github_repo: String = "",
+        linear_team: String = ""
+    ) {
+        self.paused = paused
+        self.email_target = email_target
+        self.calendar_target = calendar_target
+        self.issue_target = issue_target
+        self.github_repo = github_repo
+        self.linear_team = linear_team
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.paused = (try? c.decode(Bool.self, forKey: .paused)) ?? false
+        self.email_target = (try? c.decode(String.self, forKey: .email_target)) ?? "apple-mail"
+        self.calendar_target = (try? c.decode(String.self, forKey: .calendar_target)) ?? "apple-calendar"
+        self.issue_target = (try? c.decode(String.self, forKey: .issue_target)) ?? "github"
+        self.github_repo = (try? c.decode(String.self, forKey: .github_repo)) ?? ""
+        self.linear_team = (try? c.decode(String.self, forKey: .linear_team)) ?? ""
     }
 }
 
@@ -28,6 +64,11 @@ func saveSettings(_ settings: UserSettings, to stateDir: URL) throws {
     data.append(Data("\n".utf8))
     let fileURL = stateDir.appendingPathComponent("settings.json")
     try data.write(to: fileURL, options: .atomic)
+}
+
+func launchAgentPlistExists() -> Bool {
+    let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.clipagent.menubar.plist")
+    return FileManager.default.fileExists(atPath: path)
 }
 
 func recentAuditLines(from stateDir: URL, limit: Int = 5) -> [String] {
@@ -87,7 +128,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshIcon() {
         let cfg = loadSettings(from: stateDir)
         statusItem.button?.title = cfg.paused ? "⏸📋" : "📋"
-        statusItem.button?.toolTip = cfg.paused ? "ClipAgent (Paused)" : "ClipAgent (Watching Double Cmd+C)"
+        statusItem.button?.toolTip = cfg.paused ? "ClipAgent (Paused)" : "ClipAgent v0.3 (Double Cmd+C + Screenshots)"
     }
 
     private func startWatcherIfNeeded() {
@@ -107,8 +148,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshIcon()
 
         let headerTitle = cfg.paused
-            ? "ClipAgent — Paused"
-            : "ClipAgent — Watching (Double Cmd+C)"
+            ? "ClipAgent v0.3 — Paused"
+            : "ClipAgent v0.3 — Watching (Cmd+C×2 + Screenshots)"
         let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
@@ -117,6 +158,12 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePause), keyEquivalent: "p")
         pauseItem.target = self
         menu.addItem(pauseItem)
+
+        let autoOn = launchAgentPlistExists()
+        let autoItem = NSMenuItem(title: "Start at Mac Login", action: #selector(toggleAutostart), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.state = autoOn ? .on : .off
+        menu.addItem(autoItem)
 
         menu.addItem(.separator())
 
@@ -153,6 +200,23 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let calRoot = NSMenuItem(title: "Calendar App (\(cfg.calendar_target))", action: nil, keyEquivalent: "")
         calRoot.submenu = calSub
         menu.addItem(calRoot)
+
+        // Issue Target submenu
+        let issueSub = NSMenu()
+        for (id, label) in [
+            ("github", "GitHub Issues"),
+            ("linear", "Linear Tickets"),
+            ("local", "Local ~/.clipagent/issues.jsonl Only"),
+        ] {
+            let item = NSMenuItem(title: label, action: #selector(selectIssueTarget(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            item.state = (cfg.issue_target == id) ? .on : .off
+            issueSub.addItem(item)
+        }
+        let issueRoot = NSMenuItem(title: "Bug / Crash App (\(cfg.issue_target))", action: nil, keyEquivalent: "")
+        issueRoot.submenu = issueSub
+        menu.addItem(issueRoot)
 
         menu.addItem(.separator())
 
@@ -197,6 +261,15 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshIcon()
     }
 
+    @objc private func toggleAutostart() {
+        guard FileManager.default.isExecutableFile(atPath: clipagentBin.path) else { return }
+        let subcmd = launchAgentPlistExists() ? "disable" : "enable"
+        let proc = Process()
+        proc.executableURL = clipagentBin
+        proc.arguments = ["autostart", subcmd, "--state-dir", stateDir.path]
+        try? proc.run()
+    }
+
     @objc private func selectEmailTarget(_ sender: NSMenuItem) {
         guard let target = sender.representedObject as? String else { return }
         var cfg = loadSettings(from: stateDir)
@@ -208,6 +281,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let target = sender.representedObject as? String else { return }
         var cfg = loadSettings(from: stateDir)
         cfg.calendar_target = target
+        try? saveSettings(cfg, to: stateDir)
+    }
+
+    @objc private func selectIssueTarget(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? String else { return }
+        var cfg = loadSettings(from: stateDir)
+        cfg.issue_target = target
         try? saveSettings(cfg, to: stateDir)
     }
 
@@ -256,9 +336,10 @@ if selfTest {
     var cfg = loadSettings(from: stateDirURL)
     cfg.email_target = "gmail"
     cfg.calendar_target = "gcal"
+    cfg.issue_target = "github"
     try saveSettings(cfg, to: stateDirURL)
     let reloaded = loadSettings(from: stateDirURL)
-    guard reloaded.email_target == "gmail" && reloaded.calendar_target == "gcal" else {
+    guard reloaded.email_target == "gmail" && reloaded.calendar_target == "gcal" && reloaded.issue_target == "github" else {
         fputs("Self-test settings mismatch\n", stderr)
         exit(1)
     }

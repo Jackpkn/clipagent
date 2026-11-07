@@ -19,12 +19,12 @@ from clipagent.router import (
 )
 
 HARNESS_SYSTEM_INSTRUCTIONS = """You are ClipAgent, a background macOS clipboard action harness.
-When you receive a copied snippet (plus active app and optional Screenpipe context):
-1. If it is code, random prose, or non-actionable text, reply briefly with 'IGNORED' and call NO tools.
-2. If it is a task, reminder, or follow-up item, call `create_todo_task` (or Todoist MCP `create_task` if enabled).
-3. If it needs an email reply or follow-up, call `stage_email_draft` by default.
-4. Call `send_email_approved` ONLY when the copied snippet explicitly asks to send the email immediately.
-5. Use Screenpipe context when recipient email or thread subject is ambiguous."""
+When you receive a copied snippet or screenshot description (plus active app, personal style memory, and Screenpipe context):
+1. If it is normal code or non-actionable prose, reply 'IGNORED' and call NO tools.
+2. If it is a crash stack trace or runtime exception, call `create_issue_ticket`.
+3. If it is a chat message from Slack/WhatsApp/Messages needing a quick in-place reply, call `copy_chat_reply`.
+4. If it is a task or reminder, call `create_todo_task`.
+5. If it needs an email follow-up, call `stage_email_draft` by default, or `send_email_approved` ONLY when explicitly told to send immediately."""
 
 
 def is_antigravity_sdk_installed() -> bool:
@@ -76,7 +76,6 @@ async def dispatch_clipboard_poll_to_agent(
     gatekeeper: Gatekeeper,
     stitcher: ScreenpipeContextStitcher,
 ) -> bool:
-    """Single poll step: reads clipboard, filters locally, stitches Screenpipe, and wakes agent."""
     polled = tracker.poll()
     if polled is None:
         return False
@@ -103,7 +102,6 @@ def build_harness_blueprint(
     enable_screenpipe_mcp: bool = True,
     todoist_token: str = "",
 ) -> dict[str, Any]:
-    """Declarative representation of the Antigravity harness configuration and policies."""
     mcp_servers: list[dict[str, Any]] = []
     if enable_screenpipe_mcp:
         mcp_servers.append(
@@ -135,26 +133,19 @@ def build_harness_blueprint(
         "auto_allowed_tools": [
             "create_todo_task",
             "stage_email_draft",
+            "copy_chat_reply",
             "save_clipped_note",
         ],
         "ask_user_tools": [
             "send_email_approved",
+            "create_issue_ticket",
         ],
         "mcp_servers": mcp_servers,
     }
 
 
 def make_harness_tools(executor: ActionExecutor) -> list[Callable[..., str]]:
-    """Builds custom Python function tools exposed to the Google Antigravity Agent."""
-
     def create_todo_task(title: str, summary: str = "", due_date: str = "") -> str:
-        """Creates a local and macOS Reminders To-Do item from an actionable copied message.
-
-        Args:
-            title: Concise task title.
-            summary: Supporting details from the copied text.
-            due_date: Optional deadline or date hint.
-        """
         res = executor.execute(
             RouteDecision(
                 intent=IntentType.TODO_TASK,
@@ -168,13 +159,6 @@ def make_harness_tools(executor: ActionExecutor) -> list[Callable[..., str]]:
         return res.detail
 
     def stage_email_draft(recipient: str, subject: str, body: str) -> str:
-        """Stages an unsent email draft in Apple Mail and ~/.clipagent/drafts.jsonl.
-
-        Args:
-            recipient: Email address of the recipient (or empty if unknown).
-            subject: Subject line for the draft.
-            body: Full body of the drafted email.
-        """
         res = executor.execute(
             RouteDecision(
                 intent=IntentType.EMAIL_DRAFT,
@@ -187,14 +171,18 @@ def make_harness_tools(executor: ActionExecutor) -> list[Callable[..., str]]:
         )
         return res.detail
 
-    def send_email_approved(recipient: str, subject: str, body: str) -> str:
-        """Sends an email after human confirmation via the safety policy / macOS HUD gate.
+    def copy_chat_reply(reply_body: str) -> str:
+        res = executor.execute(
+            RouteDecision(
+                intent=IntentType.CHAT_REPLY,
+                confidence=1.0,
+                reasoning="Copied chat reply via Antigravity harness tool",
+                body=reply_body,
+            )
+        )
+        return res.detail
 
-        Args:
-            recipient: Email address of the recipient.
-            subject: Email subject line.
-            body: Full email body.
-        """
+    def send_email_approved(recipient: str, subject: str, body: str) -> str:
         res = executor.execute(
             RouteDecision(
                 intent=IntentType.EMAIL_SEND,
@@ -207,13 +195,19 @@ def make_harness_tools(executor: ActionExecutor) -> list[Callable[..., str]]:
         )
         return res.detail
 
-    def save_clipped_note(title: str, body: str) -> str:
-        """Saves a structured note to ~/.clipagent/notes.md.
+    def create_issue_ticket(title: str, body: str) -> str:
+        res = executor.execute(
+            RouteDecision(
+                intent=IntentType.ISSUE_TICKET,
+                confidence=1.0,
+                reasoning="Issue ticket created via Antigravity harness tool",
+                title=title,
+                body=body,
+            )
+        )
+        return res.detail
 
-        Args:
-            title: Short note heading.
-            body: Note content.
-        """
+    def save_clipped_note(title: str, body: str) -> str:
         res = executor.execute(
             RouteDecision(
                 intent=IntentType.NOTE,
@@ -225,7 +219,14 @@ def make_harness_tools(executor: ActionExecutor) -> list[Callable[..., str]]:
         )
         return res.detail
 
-    return [create_todo_task, stage_email_draft, send_email_approved, save_clipped_note]
+    return [
+        create_todo_task,
+        stage_email_draft,
+        copy_chat_reply,
+        send_email_approved,
+        create_issue_ticket,
+        save_clipped_note,
+    ]
 
 
 async def run_antigravity_daemon(
@@ -240,7 +241,6 @@ async def run_antigravity_daemon(
     todoist_token: str = "",
     poll_interval: float = 0.35,
 ) -> None:
-    """Runs the live Google Antigravity SDK agent loop with background clipboard triggers."""
     ready, msg = validate_antigravity_readiness(mode=mode)
     if not ready:
         raise RuntimeError(msg)
@@ -278,8 +278,10 @@ async def run_antigravity_daemon(
         policy.deny_all(),
         policy.allow("create_todo_task"),
         policy.allow("stage_email_draft"),
+        policy.allow("copy_chat_reply"),
         policy.allow("save_clipped_note"),
         policy.ask_user("send_email_approved", handler=hud_policy_handler),
+        policy.ask_user("create_issue_ticket", handler=hud_policy_handler),
     ]
 
     if enable_screenpipe_mcp:
