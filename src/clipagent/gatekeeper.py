@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import re
 
 from clipagent.models import ClipboardSnapshot, GateVerdict
@@ -42,6 +43,13 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _image_digest(image_path: str) -> str:
+    p = Path(image_path)
+    if p.is_file():
+        return "img:" + hashlib.sha256(p.read_bytes()).hexdigest()
+    return f"img:{image_path}"
+
+
 class Gatekeeper:
     """Local privacy and noise filter running before any LLM or MCP call."""
 
@@ -70,6 +78,12 @@ class Gatekeeper:
 
         text = snapshot.text.strip()
         if not text:
+            if snapshot.image_path:
+                img_hash = _image_digest(snapshot.image_path)
+                if img_hash == self._last_allowed_hash:
+                    return GateVerdict(allowed=False, reason="duplicate")
+                self._last_allowed_hash = img_hash
+                return GateVerdict(allowed=True, reason="passed_image")
             return GateVerdict(allowed=False, reason="empty")
 
         text_hash = _digest(text)
@@ -95,4 +109,3 @@ class Gatekeeper:
 
         self._last_allowed_hash = text_hash
         return GateVerdict(allowed=True, reason="passed")
-

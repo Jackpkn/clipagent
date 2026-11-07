@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Callable
 import urllib.parse
 import urllib.request
 
 from clipagent.models import ClipboardSnapshot, EnrichedEvent
+from clipagent.profile import load_profile_context
 
 ScreenpipeFetcher = Callable[[int], dict[str, Any]]
 
@@ -24,16 +26,18 @@ def default_screenpipe_fetcher(
 
 
 class ScreenpipeContextStitcher:
-    """Attaches recent Screenpipe OCR/window context around a clipboard event."""
+    """Attaches recent Screenpipe OCR/window context and user style memory around a clipboard event."""
 
     def __init__(
         self,
         *,
         fetcher: ScreenpipeFetcher = default_screenpipe_fetcher,
+        state_dir: Path | None = None,
         limit: int = 3,
         max_chars: int = 600,
     ) -> None:
         self._fetcher = fetcher
+        self._state_dir = state_dir
         self._limit = limit
         self._max_chars = max_chars
 
@@ -43,6 +47,7 @@ class ScreenpipeContextStitcher:
         *,
         trigger_mode: str = "single_copy",
     ) -> EnrichedEvent:
+        profile_ctx = load_profile_context(self._state_dir)
         try:
             payload = self._fetcher(self._limit)
         except Exception:
@@ -50,6 +55,7 @@ class ScreenpipeContextStitcher:
                 snapshot=snapshot,
                 screen_context="",
                 trigger_mode=trigger_mode,
+                profile_context=profile_ctx,
             )
 
         seen: set[str] = set()
@@ -77,5 +83,5 @@ class ScreenpipeContextStitcher:
             snapshot=snapshot,
             screen_context=combined,
             trigger_mode=trigger_mode,
+            profile_context=profile_ctx,
         )
-

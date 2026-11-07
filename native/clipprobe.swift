@@ -13,8 +13,42 @@ let rawTypes = (pb.types ?? []).map { $0.rawValue }
 let isConcealed = !concealedTypes.isDisjoint(with: rawTypes)
 
 // Security by design: if a password manager marked the pasteboard concealed,
-// do not even read or serialize the plaintext secret out of NSPasteboard.
+// do not read or serialize plaintext secrets or images out of NSPasteboard.
 let text = isConcealed ? "" : (pb.string(forType: .string) ?? "")
+
+var imagePath = ""
+var imageMime = ""
+
+if !isConcealed && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    let hasImage = rawTypes.contains("public.png") || rawTypes.contains("public.tiff")
+    if hasImage {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let targetName = "clipagent-img-\(changeCount).png"
+        let targetURL = tmpDir.appendingPathComponent(targetName)
+
+        if !FileManager.default.fileExists(atPath: targetURL.path) {
+            // Clean up older cached pasteboard screenshots
+            if let existing = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                for url in existing where url.lastPathComponent.hasPrefix("clipagent-img-") && url.lastPathComponent != targetName {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+
+            if let pngData = pb.data(forType: .png) {
+                try? pngData.write(to: targetURL, options: .atomic)
+            } else if let tiffData = pb.data(forType: .tiff),
+                      let rep = NSBitmapImageRep(data: tiffData),
+                      let pngData = rep.representation(using: .png, properties: [:]) {
+                try? pngData.write(to: targetURL, options: .atomic)
+            }
+        }
+
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            imagePath = targetURL.path
+            imageMime = "image/png"
+        }
+    }
+}
 
 let frontApp = NSWorkspace.shared.frontmostApplication
 let appName = frontApp?.localizedName ?? "Unknown"
@@ -27,9 +61,10 @@ let payload: [String: Any] = [
     "frontmost_app": appName,
     "bundle_id": bundleId,
     "timestamp": Date().timeIntervalSince1970,
+    "image_path": imagePath,
+    "image_mime_type": imageMime,
 ]
 
 let data = try JSONSerialization.data(withJSONObject: payload, options: [])
 FileHandle.standardOutput.write(data)
 FileHandle.standardOutput.write(Data("\n".utf8))
-

@@ -23,6 +23,8 @@ def parse_probe_payload(raw_json: str) -> ClipboardSnapshot:
         frontmost_app=str(data.get("frontmost_app") or "Unknown"),
         bundle_id=str(data.get("bundle_id") or ""),
         timestamp=float(data.get("timestamp") or time.time()),
+        image_path=str(data.get("image_path") or ""),
+        image_mime_type=str(data.get("image_mime_type") or ""),
     )
 
 
@@ -31,7 +33,7 @@ def default_probe_binary_path() -> Path:
 
 
 class MacOSPasteboardProbe:
-    """Reads macOS NSPasteboard metadata via native Swift probe (with pbpaste fallback)."""
+    """Reads macOS NSPasteboard metadata & screenshots via native Swift probe (with pbpaste fallback)."""
 
     def __init__(self, probe_bin: Path | None = None) -> None:
         self._probe_bin = probe_bin or default_probe_binary_path()
@@ -47,12 +49,11 @@ class MacOSPasteboardProbe:
                 [str(self._probe_bin)],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=3.0,
                 check=True,
             )
             return parse_probe_payload(proc.stdout)
 
-        # Fallback using built-in macOS pbpaste + System Events frontmost app
         text_proc = subprocess.run(
             ["/usr/bin/pbpaste"],
             capture_output=True,
@@ -89,7 +90,7 @@ class MacOSPasteboardProbe:
 
 
 class ClipboardTracker:
-    """Tracks pasteboard changeCount transitions and optional Cmd+C double-copy gestures."""
+    """Tracks pasteboard changeCount transitions, Cmd+C double-copy gestures, and screenshot copies."""
 
     def __init__(
         self,
@@ -97,10 +98,12 @@ class ClipboardTracker:
         probe: ClipboardProbe,
         double_copy: bool = False,
         double_copy_window: float = 0.55,
+        image_single_copy: bool = True,
     ) -> None:
         self._probe = probe
         self._double_copy = double_copy
         self._double_copy_window = double_copy_window
+        self._image_single_copy = image_single_copy
         self._last_change_count: int | None = None
         self._armed_text: str | None = None
         self._armed_at: float | None = None
@@ -108,7 +111,6 @@ class ClipboardTracker:
     def poll(self) -> tuple[ClipboardSnapshot, str] | None:
         snap = self._probe.read()
 
-        # Capture baseline on startup so stale clipboard items don't fire immediately
         if self._last_change_count is None:
             self._last_change_count = snap.change_count
             return None
@@ -117,6 +119,12 @@ class ClipboardTracker:
             return None
 
         self._last_change_count = snap.change_count
+
+        # Screenshots (Cmd+Ctrl+Shift+4) are intentional single-shot actions
+        if snap.image_path and not snap.text.strip() and self._image_single_copy:
+            self._armed_text = None
+            self._armed_at = None
+            return (snap, "image_copy")
 
         if not self._double_copy:
             return (snap, "single_copy")
@@ -135,4 +143,3 @@ class ClipboardTracker:
         self._armed_text = snap.text
         self._armed_at = now
         return None
-

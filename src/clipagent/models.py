@@ -8,8 +8,10 @@ from typing import Any
 class IntentType(str, Enum):
     EMAIL_DRAFT = "email_draft"
     EMAIL_SEND = "email_send"
+    CHAT_REPLY = "chat_reply"
     TODO_TASK = "todo_task"
     CALENDAR_EVENT = "calendar_event"
+    ISSUE_TICKET = "issue_ticket"
     NOTE = "note"
     IGNORE = "ignore"
 
@@ -22,6 +24,8 @@ class ClipboardSnapshot:
     frontmost_app: str = "Unknown"
     bundle_id: str = ""
     timestamp: float = 0.0
+    image_path: str = ""
+    image_mime_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,7 @@ class EnrichedEvent:
     snapshot: ClipboardSnapshot
     screen_context: str = ""
     trigger_mode: str = "single_copy"
+    profile_context: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,4 +76,3 @@ class ActionResult:
     detail: str
     requires_approval: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
-
