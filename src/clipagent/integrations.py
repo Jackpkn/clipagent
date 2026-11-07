@@ -32,7 +32,6 @@ def build_gmail_compose_url(
     subject: str = "",
     body: str = "",
 ) -> str:
-    """Builds a browser-ready Gmail compose URL (works immediately in logged-in Chrome/Safari/Arc)."""
     query: dict[str, str] = {"view": "cm", "fs": "1"}
     if recipient.strip():
         query["to"] = recipient.strip()
@@ -44,8 +43,41 @@ def build_gmail_compose_url(
     return f"https://mail.google.com/mail/?{encoded}"
 
 
+def build_github_issue_url(
+    *,
+    repo: str = "",
+    title: str,
+    body: str = "",
+) -> str:
+    """Builds a browser-ready GitHub new-issue URL (supports owner/repo or global fallback)."""
+    query: dict[str, str] = {"title": (title or "Bug Report").strip()}
+    if body.strip():
+        query["body"] = body.strip()
+    encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
+    clean_repo = repo.strip().strip("/")
+    if clean_repo and "/" in clean_repo:
+        return f"https://github.com/{clean_repo}/issues/new?{encoded}"
+    return f"https://github.com/issues?{encoded}"
+
+
+def build_linear_issue_url(
+    *,
+    team: str = "",
+    title: str,
+    description: str = "",
+) -> str:
+    """Builds a browser-ready Linear new-issue URL."""
+    query: dict[str, str] = {"title": (title or "Bug Report").strip()}
+    if description.strip():
+        query["description"] = description.strip()
+    encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
+    clean_team = team.strip().strip("/")
+    if clean_team:
+        return f"https://linear.app/{clean_team}/issue/new?{encoded}"
+    return f"https://linear.app/new?{encoded}"
+
+
 def _extract_clock_hm(text: str) -> tuple[int, int] | None:
-    # Prefer explicit am/pm or HH:MM patterns (avoid matching day/year numbers)
     for match in _CLOCK_TIME_RE.finditer(text):
         raw_h, raw_m, meridiem = match.group(1), match.group(2), match.group(3)
         if raw_m is None and meridiem is None:
@@ -80,7 +112,6 @@ def parse_event_window(
     now: datetime | None = None,
     duration_minutes: int = 30,
 ) -> tuple[datetime, datetime]:
-    """Parses ISO or natural-language date/time hints into (start, end) timezone-aware datetimes."""
     anchor = now or datetime.now(timezone.utc)
     if anchor.tzinfo is None:
         anchor = anchor.replace(tzinfo=timezone.utc)
@@ -120,7 +151,6 @@ def parse_event_window(
             start += timedelta(days=1)
         return (start, start + duration)
 
-    # Default: next whole hour
     next_hour = (anchor + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     return (next_hour, next_hour + duration)
 
@@ -134,7 +164,6 @@ def build_google_calendar_url(
     now: datetime | None = None,
     duration_minutes: int = 30,
 ) -> str:
-    """Builds a browser-ready Google Calendar event template URL."""
     start, end = parse_event_window(due_date, now=now, duration_minutes=duration_minutes)
     start_utc = start.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     end_utc = end.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -161,7 +190,6 @@ def build_apple_calendar_script(
     end: datetime,
     now: datetime | None = None,
 ) -> str:
-    """Builds a locale-independent AppleScript creating an event in macOS Calendar.app."""
     anchor = now or datetime.now(timezone.utc)
     if anchor.tzinfo is None:
         anchor = anchor.replace(tzinfo=timezone.utc)

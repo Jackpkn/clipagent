@@ -9,19 +9,25 @@ import subprocess
 from typing import Any, Callable
 
 from clipagent.contacts import ContactResolver, extract_recipient_hint
+from clipagent.hud import prompt_floating_pill, spawn_floating_toast
 from clipagent.integrations import (
     build_apple_calendar_script,
+    build_github_issue_url,
     build_gmail_compose_url,
     build_google_calendar_url,
+    build_linear_issue_url,
     parse_event_window,
 )
 from clipagent.models import ActionResult, IntentType, RouteDecision
 
 CommandRunner = Callable[[list[str]], tuple[int, str]]
 ApprovalPrompt = Callable[[RouteDecision], str]
+ClipboardWriter = Callable[[str], None]
+SelfWriteHook = Callable[[str], None]
 
 VALID_EMAIL_TARGETS = frozenset({"apple-mail", "gmail", "both"})
 VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
+VALID_ISSUE_TARGETS = frozenset({"github", "linear", "local"})
 
 
 def escape_applescript_string(value: str) -> str:
@@ -40,12 +46,44 @@ def default_command_runner(cmd: list[str]) -> tuple[int, str]:
     return (proc.returncode, output.strip())
 
 
+def default_clipboard_writer(text: str) -> None:
+    subprocess.run(
+        ["/usr/bin/pbcopy"],
+        input=text,
+        text=True,
+        timeout=3.0,
+        check=False,
+    )
+
+
 def default_macos_hud_approval(
     decision: RouteDecision,
     *,
     runner: CommandRunner = default_command_runner,
 ) -> str:
-    """Shows a native macOS approval HUD card for high-blast-radius actions."""
+    """Shows the Raycast-style Swift floating cursor pill (or osascript fallback) for Tier 2 gates."""
+    if runner is default_command_runner:
+        if decision.intent == IntentType.EMAIL_SEND:
+            pill_choice = prompt_floating_pill(
+                mode="email",
+                title=f"Send Email to {decision.recipient or '(unspecified)'}?",
+                subtitle=f"{decision.subject} — {decision.body[:140]}",
+            )
+        elif decision.intent == IntentType.ISSUE_TICKET:
+            pill_choice = prompt_floating_pill(
+                mode="issue",
+                title="Create Bug / Issue Ticket?",
+                subtitle=decision.title or decision.summary,
+            )
+        else:
+            pill_choice = prompt_floating_pill(
+                mode="calendar",
+                title="Schedule Calendar Event?",
+                subtitle=f"{decision.title or decision.summary} ({decision.due_date or 'TBD'})",
+            )
+        if pill_choice is not None:
+            return pill_choice
+
     if decision.intent == IntentType.EMAIL_SEND:
         preview = (
             f"To: {decision.recipient or '(unspecified)'}\n"
@@ -58,6 +96,15 @@ def default_macos_hud_approval(
             'with title "ClipAgent — Approve Sending Email?" '
             'buttons {"Cancel", "Save Draft Only", "Approve & Send"} '
             'default button "Save Draft Only" giving up after 30'
+        )
+    elif decision.intent == IntentType.ISSUE_TICKET:
+        preview = f"Issue: {decision.title or decision.summary}"
+        escaped = escape_applescript_string(preview)
+        script = (
+            f'display dialog "{escaped}" '
+            'with title "ClipAgent — Create Issue Ticket?" '
+            'buttons {"Cancel", "Approve"} '
+            'default button "Approve" giving up after 30'
         )
     else:
         preview = f"Event: {decision.title or decision.summary}\nWhen: {decision.due_date or 'TBD'}"
@@ -80,7 +127,7 @@ def default_macos_hud_approval(
 
 
 class ActionExecutor:
-    """Tiered autonomy dispatcher with Contacts lookup, Gmail/GCal/Apple integrations, and Undo."""
+    """Tiered autonomy dispatcher with Contacts, Gmail/GCal, Chat Reply, Issue Tickets, Floating HUD, and Undo."""
 
     def __init__(
         self,
@@ -88,9 +135,14 @@ class ActionExecutor:
         state_dir: Path | None = None,
         command_runner: CommandRunner = default_command_runner,
         approval_prompt: ApprovalPrompt | None = None,
+        clipboard_writer: ClipboardWriter | None = None,
+        on_self_write: SelfWriteHook | None = None,
         contact_resolver: ContactResolver | None = None,
         email_target: str | None = None,
         calendar_target: str | None = None,
+        issue_target: str | None = None,
+        github_repo: str | None = None,
+        linear_team: str | None = None,
         macos_integrations: bool = True,
         dry_run: bool = False,
     ) -> None:
@@ -99,6 +151,8 @@ class ActionExecutor:
         self._approval_prompt = approval_prompt or (
             lambda dec: default_macos_hud_approval(dec, runner=self._runner)
         )
+        self._clipboard_writer = clipboard_writer or default_clipboard_writer
+        self._on_self_write = on_self_write
         self._macos_integrations = macos_integrations
         self._dry_run = dry_run
         self._contacts = contact_resolver or ContactResolver(
@@ -106,17 +160,36 @@ class ActionExecutor:
             command_runner=self._runner,
             macos_contacts=macos_integrations,
         )
-        raw_email_target = (email_target or os.environ.get("CLIPAGENT_EMAIL_TARGET") or "apple-mail").lower()
-        self._email_target = raw_email_target if raw_email_target in VALID_EMAIL_TARGETS else "apple-mail"
+        raw_email = (email_target or os.environ.get("CLIPAGENT_EMAIL_TARGET") or "apple-mail").lower()
+        self._email_target = raw_email if raw_email in VALID_EMAIL_TARGETS else "apple-mail"
 
-        raw_cal_target = (calendar_target or os.environ.get("CLIPAGENT_CALENDAR_TARGET") or "apple-calendar").lower()
-        self._calendar_target = raw_cal_target if raw_cal_target in VALID_CALENDAR_TARGETS else "apple-calendar"
+        raw_cal = (calendar_target or os.environ.get("CLIPAGENT_CALENDAR_TARGET") or "apple-calendar").lower()
+        self._calendar_target = raw_cal if raw_cal in VALID_CALENDAR_TARGETS else "apple-calendar"
 
-    def set_targets(self, *, email_target: str | None = None, calendar_target: str | None = None) -> None:
+        raw_issue = (issue_target or os.environ.get("CLIPAGENT_ISSUE_TARGET") or "github").lower()
+        self._issue_target = raw_issue if raw_issue in VALID_ISSUE_TARGETS else "github"
+        self._github_repo = github_repo if github_repo is not None else os.environ.get("CLIPAGENT_GITHUB_REPO", "")
+        self._linear_team = linear_team if linear_team is not None else os.environ.get("CLIPAGENT_LINEAR_TEAM", "")
+
+    def set_targets(
+        self,
+        *,
+        email_target: str | None = None,
+        calendar_target: str | None = None,
+        issue_target: str | None = None,
+        github_repo: str | None = None,
+        linear_team: str | None = None,
+    ) -> None:
         if email_target and email_target in VALID_EMAIL_TARGETS:
             self._email_target = email_target
         if calendar_target and calendar_target in VALID_CALENDAR_TARGETS:
             self._calendar_target = calendar_target
+        if issue_target and issue_target in VALID_ISSUE_TARGETS:
+            self._issue_target = issue_target
+        if github_repo is not None:
+            self._github_repo = github_repo
+        if linear_team is not None:
+            self._linear_team = linear_team
 
     def _append_jsonl(self, filename: str, record: dict[str, Any]) -> Path:
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -139,6 +212,8 @@ class ActionExecutor:
 
     def _notify(self, title: str, subtitle: str) -> None:
         if not self._macos_integrations or self._dry_run:
+            return
+        if self._runner is default_command_runner and spawn_floating_toast(title, subtitle):
             return
         t = escape_applescript_string(title[:80])
         s = escape_applescript_string(subtitle[:140])
@@ -247,7 +322,11 @@ class ActionExecutor:
         if decision.intent in {IntentType.EMAIL_DRAFT, IntentType.EMAIL_SEND} and not self._dry_run:
             decision = self._resolve_email_decision(decision)
 
-        requires_gate = decision.intent in {IntentType.EMAIL_SEND, IntentType.CALENDAR_EVENT}
+        requires_gate = decision.intent in {
+            IntentType.EMAIL_SEND,
+            IntentType.CALENDAR_EVENT,
+            IntentType.ISSUE_TICKET,
+        }
 
         if self._dry_run:
             return ActionResult(
@@ -256,12 +335,12 @@ class ActionExecutor:
                 intent=decision.intent,
                 detail=(
                     f"[DRY RUN] Would handle {decision.intent.value}: "
-                    f"{decision.title or decision.subject or decision.summary}"
+                    f"{decision.title or decision.subject or decision.summary or decision.body[:60]}"
                 ),
                 requires_approval=requires_gate,
             )
 
-        # Tier 2: High-blast-radius actions require explicit human confirmation via HUD
+        # Tier 2: Human-gated actions (Email Send, Calendar Event, Issue Ticket)
         if decision.intent == IntentType.EMAIL_SEND:
             choice = self._approval_prompt(decision)
             if choice == "approve":
@@ -360,8 +439,91 @@ class ActionExecutor:
             )
             return result
 
-        # Tier 1: Low-blast-radius actions auto-stage silently + toast
-        if decision.intent == IntentType.EMAIL_DRAFT:
+        if decision.intent == IntentType.ISSUE_TICKET:
+            choice = self._approval_prompt(decision)
+            title = decision.title or decision.summary or "Bug Report"
+            if choice != "approve":
+                result = ActionResult(
+                    executed=False,
+                    status="cancelled_by_user",
+                    intent=decision.intent,
+                    detail="User cancelled issue creation in approval HUD",
+                    requires_approval=True,
+                )
+            else:
+                issue_url = ""
+                if self._issue_target == "github":
+                    issue_url = build_github_issue_url(
+                        repo=self._github_repo,
+                        title=title,
+                        body=decision.body or decision.summary,
+                    )
+                elif self._issue_target == "linear":
+                    issue_url = build_linear_issue_url(
+                        team=self._linear_team,
+                        title=title,
+                        description=decision.body or decision.summary,
+                    )
+                issues_path = self._append_jsonl(
+                    "issues.jsonl",
+                    {
+                        "created_at": now,
+                        "title": title,
+                        "body": decision.body or decision.summary,
+                        "target": self._issue_target,
+                        "url": issue_url,
+                        "source_app": source_app,
+                    },
+                )
+                if self._macos_integrations and issue_url:
+                    self._runner(["/usr/bin/open", issue_url])
+                self._notify("ClipAgent: Issue Draft Opened", title)
+                result = ActionResult(
+                    executed=True,
+                    status="created_issue_ticket",
+                    intent=decision.intent,
+                    detail=f"Created {self._issue_target} issue '{title}' ({issues_path})",
+                    requires_approval=True,
+                    metadata={"issues_file": str(issues_path), "issue_url": issue_url},
+                )
+            self._append_jsonl(
+                "audit.jsonl",
+                {
+                    "timestamp": now,
+                    "source_app": source_app,
+                    "intent": decision.intent.value,
+                    "status": result.status,
+                    "label": title,
+                },
+            )
+            return result
+
+        # Tier 1: Auto-executed safe actions
+        if decision.intent == IntentType.CHAT_REPLY:
+            reply_text = (decision.body or decision.summary or "").strip()
+            label = reply_text[:60] or "Chat reply"
+            replies_path = self._append_jsonl(
+                "replies.jsonl",
+                {
+                    "created_at": now,
+                    "reply": reply_text,
+                    "source_app": source_app,
+                },
+            )
+            if reply_text:
+                if self._on_self_write is not None:
+                    self._on_self_write(reply_text)
+                if self._macos_integrations or self._clipboard_writer is not default_clipboard_writer:
+                    self._clipboard_writer(reply_text)
+            self._notify("ClipAgent: Reply Copied — Press Cmd+V", reply_text[:100])
+            result = ActionResult(
+                executed=True,
+                status="copied_chat_reply",
+                intent=decision.intent,
+                detail=f"Copied chat reply to clipboard — press Cmd+V ({replies_path})",
+                metadata={"replies_file": str(replies_path), "reply": reply_text},
+            )
+        elif decision.intent == IntentType.EMAIL_DRAFT:
             result = self._stage_email_draft(decision, send_immediately=False)
             label = decision.subject or decision.recipient
         elif decision.intent == IntentType.TODO_TASK:
@@ -423,7 +585,6 @@ class ActionExecutor:
         return result
 
     def undo_last_action(self) -> ActionResult:
-        """Reverts the most recent executed ClipAgent action in local storage and Apple Reminders/Calendar."""
         audit_entry = self._pop_last_jsonl("audit.jsonl")
         if audit_entry is None:
             return ActionResult(
@@ -453,6 +614,12 @@ class ActionExecutor:
         elif status == "staged_email_draft":
             popped = self._pop_last_jsonl("drafts.jsonl")
             label = str((popped or {}).get("subject") or label)
+        elif status == "copied_chat_reply":
+            popped = self._pop_last_jsonl("replies.jsonl")
+            label = str((popped or {}).get("reply") or label)[:50]
+        elif status == "created_issue_ticket":
+            popped = self._pop_last_jsonl("issues.jsonl")
+            label = str((popped or {}).get("title") or label)
         elif status == "scheduled_calendar_item":
             popped = self._pop_last_jsonl("calendar_inbox.jsonl")
             cal_title = str((popped or {}).get("title") or label)
