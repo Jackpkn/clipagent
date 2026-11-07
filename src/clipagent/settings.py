@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import subprocess
 from typing import Any
 
 from clipagent.actions import (
@@ -19,10 +18,6 @@ DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "github_repo": "",
     "linear_team": "",
 }
-
-
-def default_menubar_binary_path() -> Path:
-    return Path(__file__).resolve().parents[2] / "bin" / "clipagent-menubar"
 
 
 def settings_file_path(state_dir: Path) -> Path:
@@ -89,34 +84,3 @@ def save_user_settings(
         encoding="utf-8",
     )
     return current
-
-
-def launch_menubar_app(
-    *,
-    state_dir: Path,
-    foreground: bool = False,
-    no_spawn: bool = False,
-    binary_path: Path | None = None,
-) -> int:
-    target = binary_path or default_menubar_binary_path()
-    if not target.is_file():
-        raise RuntimeError(
-            f"Menu bar binary not found at {target}. Compile with: "
-            "/usr/bin/swiftc -O native/menubar.swift -o bin/clipagent-menubar"
-        )
-
-    cmd = [str(target), "--state-dir", str(state_dir)]
-    if no_spawn:
-        cmd.append("--no-spawn")
-
-    if foreground:
-        return subprocess.call(cmd)
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    print(f"ClipAgent Menu Bar launched (pid={proc.pid}). Look for 📋 in your macOS top bar.")
-    return 0

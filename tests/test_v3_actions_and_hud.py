@@ -1,17 +1,15 @@
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 
 from clipagent.actions import ActionExecutor
 from clipagent.gatekeeper import Gatekeeper
-from clipagent.hud import default_hud_binary_path
 from clipagent.integrations import build_github_issue_url, build_linear_issue_url
 from clipagent.models import ClipboardSnapshot, EnrichedEvent, IntentType, RouteDecision
 from clipagent.router import RuleBasedRouterBackend
 
 
-class V3ActionsAndHudTests(unittest.TestCase):
+class V3ActionsTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self._tmp.name)
@@ -48,7 +46,6 @@ class V3ActionsAndHudTests(unittest.TestCase):
         self.assertEqual(res.status, "copied_chat_reply")
         self.assertEqual(self.copied_texts, ["Yes, tests are green — shipping v0.3 now!"])
 
-        # Verify Gatekeeper suppresses ClipAgent's own clipboard write so it never infinite-loops!
         loop_snap = ClipboardSnapshot(
             change_count=99,
             text="Yes, tests are green — shipping v0.3 now!",
@@ -92,19 +89,6 @@ class V3ActionsAndHudTests(unittest.TestCase):
         self.assertTrue(
             any(c[0] == "/usr/bin/open" and "github.com/pawan/clipagent/issues/new" in c[1] for c in self.os_calls)
         )
-
-    def test_compiled_swift_floating_hud_binary_passes_self_test(self) -> None:
-        hud_bin = default_hud_binary_path()
-        self.assertTrue(hud_bin.is_file(), f"Expected compiled HUD binary at {hud_bin}")
-        proc = subprocess.run(
-            [str(hud_bin), "--self-test"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("HUD_SELF_TEST_OK", proc.stdout)
 
 
 if __name__ == "__main__":

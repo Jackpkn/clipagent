@@ -13,7 +13,10 @@ def load_profile_context(state_dir: Path | None = None, *, max_chars: int = 800)
     path = profile_file_path(state_dir)
     if not path.is_file():
         return ""
-    content = path.read_text(encoding="utf-8", errors="ignore").strip()
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
     if len(content) > max_chars:
         return content[: max_chars - 3].rstrip() + "..."
     return content

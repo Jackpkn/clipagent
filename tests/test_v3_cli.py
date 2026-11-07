@@ -14,7 +14,6 @@ class V3CliTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.state_dir = self.root / "state"
-        self.agents_dir = self.root / "LaunchAgents"
         self.png_path = self.root / "flyer.png"
         self.png_path.write_bytes(
             base64.b64decode(
@@ -31,7 +30,7 @@ class V3CliTests(unittest.TestCase):
             code = main(argv)
         return (code, buf.getvalue())
 
-    def test_profile_and_autostart_cli_subcommands(self) -> None:
+    def test_profile_cli_subcommands(self) -> None:
         code, _ = self._run_cli(
             [
                 "profile",
@@ -56,30 +55,6 @@ class V3CliTests(unittest.TestCase):
         self.assertEqual(show_code, 0)
         self.assertIn("Pawan Kumar", show_out)
         self.assertIn("Cheers, Pawan", show_out)
-
-        en_code, _ = self._run_cli(
-            [
-                "autostart",
-                "enable",
-                "--agents-dir",
-                str(self.agents_dir),
-                "--no-launchctl",
-                "--state-dir",
-                str(self.state_dir),
-            ]
-        )
-        self.assertEqual(en_code, 0)
-
-        st_code, st_out = self._run_cli(
-            ["autostart", "status", "--agents-dir", str(self.agents_dir), "--json"]
-        )
-        self.assertEqual(st_code, 0)
-        self.assertTrue(json.loads(st_out)["enabled"])
-
-        dis_code, _ = self._run_cli(
-            ["autostart", "disable", "--agents-dir", str(self.agents_dir), "--no-launchctl"]
-        )
-        self.assertEqual(dis_code, 0)
 
     def test_simulate_image_and_chat_reply_and_issue_settings(self) -> None:
         img_code, img_out = self._run_cli(
@@ -147,7 +122,6 @@ class V3CliTests(unittest.TestCase):
         )
         self.assertEqual(doc_code, 0)
         doc = json.loads(doc_out)
-        self.assertIn("native_hud", doc)
         self.assertIn("profile_configured", doc)
         self.assertFalse(doc["profile_configured"])
 

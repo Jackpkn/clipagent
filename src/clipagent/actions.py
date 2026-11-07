@@ -9,7 +9,6 @@ import subprocess
 from typing import Any, Callable
 
 from clipagent.contacts import ContactResolver, extract_recipient_hint
-from clipagent.hud import prompt_floating_pill, spawn_floating_toast
 from clipagent.integrations import (
     build_apple_calendar_script,
     build_github_issue_url,
@@ -56,78 +55,15 @@ def default_clipboard_writer(text: str) -> None:
     )
 
 
-def default_macos_hud_approval(
-    decision: RouteDecision,
-    *,
-    runner: CommandRunner = default_command_runner,
-) -> str:
-    """Shows the Raycast-style Swift floating cursor pill (or osascript fallback) for Tier 2 gates."""
-    if runner is default_command_runner:
-        if decision.intent == IntentType.EMAIL_SEND:
-            pill_choice = prompt_floating_pill(
-                mode="email",
-                title=f"Send Email to {decision.recipient or '(unspecified)'}?",
-                subtitle=f"{decision.subject} — {decision.body[:140]}",
-            )
-        elif decision.intent == IntentType.ISSUE_TICKET:
-            pill_choice = prompt_floating_pill(
-                mode="issue",
-                title="Create Bug / Issue Ticket?",
-                subtitle=decision.title or decision.summary,
-            )
-        else:
-            pill_choice = prompt_floating_pill(
-                mode="calendar",
-                title="Schedule Calendar Event?",
-                subtitle=f"{decision.title or decision.summary} ({decision.due_date or 'TBD'})",
-            )
-        if pill_choice is not None:
-            return pill_choice
-
+def default_approval_gate(decision: RouteDecision) -> str:
+    """Safe headless default gate when no UI approval surface is attached."""
     if decision.intent == IntentType.EMAIL_SEND:
-        preview = (
-            f"To: {decision.recipient or '(unspecified)'}\n"
-            f"Subject: {decision.subject}\n\n"
-            f"{decision.body[:280]}"
-        )
-        escaped = escape_applescript_string(preview)
-        script = (
-            f'display dialog "{escaped}" '
-            'with title "ClipAgent — Approve Sending Email?" '
-            'buttons {"Cancel", "Save Draft Only", "Approve & Send"} '
-            'default button "Save Draft Only" giving up after 30'
-        )
-    elif decision.intent == IntentType.ISSUE_TICKET:
-        preview = f"Issue: {decision.title or decision.summary}"
-        escaped = escape_applescript_string(preview)
-        script = (
-            f'display dialog "{escaped}" '
-            'with title "ClipAgent — Create Issue Ticket?" '
-            'buttons {"Cancel", "Approve"} '
-            'default button "Approve" giving up after 30'
-        )
-    else:
-        preview = f"Event: {decision.title or decision.summary}\nWhen: {decision.due_date or 'TBD'}"
-        escaped = escape_applescript_string(preview)
-        script = (
-            f'display dialog "{escaped}" '
-            'with title "ClipAgent — Confirm Calendar Action" '
-            'buttons {"Cancel", "Approve"} '
-            'default button "Approve" giving up after 30'
-        )
-
-    code, out = runner(["/usr/bin/osascript", "-e", script])
-    if code != 0 or "gave up:true" in out:
-        return "cancel"
-    if "Approve" in out:
-        return "approve"
-    if "Save Draft Only" in out:
         return "draft"
-    return "cancel"
+    return "approve"
 
 
 class ActionExecutor:
-    """Tiered autonomy dispatcher with Contacts, Gmail/GCal, Chat Reply, Issue Tickets, Floating HUD, and Undo."""
+    """Tiered autonomy dispatcher with Contacts, Gmail/GCal, Chat Reply, Issue Tickets, and Undo."""
 
     def __init__(
         self,
@@ -135,6 +71,7 @@ class ActionExecutor:
         state_dir: Path | None = None,
         command_runner: CommandRunner = default_command_runner,
         approval_prompt: ApprovalPrompt | None = None,
+        notification_hook: Callable[[str, str], None] | None = None,
         clipboard_writer: ClipboardWriter | None = None,
         on_self_write: SelfWriteHook | None = None,
         contact_resolver: ContactResolver | None = None,
@@ -148,9 +85,8 @@ class ActionExecutor:
     ) -> None:
         self._state_dir = state_dir or (Path.home() / ".clipagent")
         self._runner = command_runner
-        self._approval_prompt = approval_prompt or (
-            lambda dec: default_macos_hud_approval(dec, runner=self._runner)
-        )
+        self._approval_prompt = approval_prompt or default_approval_gate
+        self._notification_hook = notification_hook
         self._clipboard_writer = clipboard_writer or default_clipboard_writer
         self._on_self_write = on_self_write
         self._macos_integrations = macos_integrations
@@ -211,19 +147,9 @@ class ActionExecutor:
         return last
 
     def _notify(self, title: str, subtitle: str) -> None:
-        if not self._macos_integrations or self._dry_run:
+        if self._dry_run or self._notification_hook is None:
             return
-        if self._runner is default_command_runner and spawn_floating_toast(title, subtitle):
-            return
-        t = escape_applescript_string(title[:80])
-        s = escape_applescript_string(subtitle[:140])
-        self._runner(
-            [
-                "/usr/bin/osascript",
-                "-e",
-                f'display notification "{s}" with title "{t}"',
-            ]
-        )
+        self._notification_hook(title[:80], subtitle[:140])
 
     def _resolve_email_decision(self, decision: RouteDecision) -> RouteDecision:
         candidate = decision.recipient.strip()

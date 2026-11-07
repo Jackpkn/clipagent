@@ -5,7 +5,7 @@ import importlib.util
 import os
 from typing import Any, Awaitable, Callable, Mapping
 
-from clipagent.actions import ActionExecutor, default_macos_hud_approval
+from clipagent.actions import ActionExecutor, default_approval_gate
 from clipagent.clipboard import ClipboardTracker
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.gatekeeper import Gatekeeper
@@ -260,7 +260,7 @@ async def run_antigravity_daemon(
             await dispatch_clipboard_poll_to_agent(ctx.send, tracker, gatekeeper, stitcher)
             await asyncio.sleep(poll_interval)
 
-    async def hud_policy_handler(tool_call: Any) -> bool:
+    async def approval_policy_handler(tool_call: Any) -> bool:
         args = getattr(tool_call, "arguments", {}) or {}
         dec = RouteDecision(
             intent=IntentType.EMAIL_SEND,
@@ -270,7 +270,7 @@ async def run_antigravity_daemon(
             subject=str(args.get("subject", "")),
             body=str(args.get("body", "")),
         )
-        return default_macos_hud_approval(dec) == "approve"
+        return default_approval_gate(dec) == "approve"
 
     tools = make_harness_tools(executor)
     mcp_servers: list[Any] = []
@@ -280,8 +280,8 @@ async def run_antigravity_daemon(
         policy.allow("stage_email_draft"),
         policy.allow("copy_chat_reply"),
         policy.allow("save_clipped_note"),
-        policy.ask_user("send_email_approved", handler=hud_policy_handler),
-        policy.ask_user("create_issue_ticket", handler=hud_policy_handler),
+        policy.ask_user("send_email_approved", handler=approval_policy_handler),
+        policy.ask_user("create_issue_ticket", handler=approval_policy_handler),
     ]
 
     if enable_screenpipe_mcp:

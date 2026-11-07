@@ -75,7 +75,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertIn("native_clipprobe", report)
-        self.assertIn("native_menubar", report)
         self.assertIn("antigravity_sdk", report)
         self.assertIn("gemini_api_key_set", report)
         self.assertEqual(report["default_model"], "gemini-4-argon")

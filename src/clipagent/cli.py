@@ -11,25 +11,16 @@ from typing import Any
 import urllib.request
 
 from clipagent.actions import ActionExecutor
-from clipagent.appbundle import build_macos_app_bundle, default_app_bundle_path
 from clipagent.antigravity_harness import (
     is_antigravity_sdk_installed,
     run_antigravity_daemon,
     validate_antigravity_readiness,
 )
-from clipagent.autostart import autostart_status, disable_autostart, enable_autostart
 from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
 from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.env import load_project_env
 from clipagent.gatekeeper import Gatekeeper
-from clipagent.hud import default_hud_binary_path, spawn_floating_toast
-from clipagent.menubar import (
-    default_menubar_binary_path,
-    launch_menubar_app,
-    load_user_settings,
-    save_user_settings,
-)
 from clipagent.models import ClipboardSnapshot
 from clipagent.profile import load_profile_context, profile_file_path, save_user_profile
 from clipagent.router import (
@@ -43,6 +34,7 @@ from clipagent.router import (
     VertexRouterBackend,
     has_vertex_adc_file,
 )
+from clipagent.settings import load_user_settings, save_user_settings
 
 
 def _probe_http(url: str, timeout: float = 0.4) -> bool:
@@ -127,8 +119,6 @@ def _resolve_runtime_settings(
 def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
     root = state_dir or (Path.home() / ".clipagent")
     probe_bin = default_probe_binary_path()
-    menubar_bin = default_menubar_binary_path()
-    hud_bin = default_hud_binary_path()
     api_key = os.environ.get("GEMINI_API_KEY", "")
     vertex_adc = has_vertex_adc_file()
     vertex_ready = bool(vertex_adc or api_key.startswith("AQ."))
@@ -136,14 +126,9 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
     ag_ok, ag_msg = validate_antigravity_readiness(mode="vertex" if vertex_ready else "gemini")
     rt = _resolve_runtime_settings(root)
     aliases = ContactResolver(state_dir=root, macos_contacts=False).list_aliases()
-    auto_info = autostart_status()
     return {
         "native_clipprobe": probe_bin.is_file(),
         "native_clipprobe_path": str(probe_bin),
-        "native_menubar": menubar_bin.is_file(),
-        "native_menubar_path": str(menubar_bin),
-        "native_hud": hud_bin.is_file(),
-        "native_hud_path": str(hud_bin),
         "default_model": active_model,
         "vertex_ready": vertex_ready,
         "vertex_adc_present": vertex_adc,
@@ -154,7 +139,6 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
         "issue_target": rt["issue_target"],
         "paused": rt["paused"],
         "profile_configured": profile_file_path(root).is_file(),
-        "autostart_enabled": auto_info["enabled"],
         "contacts_aliases_count": len(aliases),
         "antigravity_sdk": is_antigravity_sdk_installed(),
         "antigravity_status": ag_msg,
@@ -175,7 +159,6 @@ def _process_snapshot(
     stitcher: ScreenpipeContextStitcher,
     router: IntentRouter,
     executor: ActionExecutor,
-    show_thinking_toast: bool = False,
 ) -> dict[str, Any]:
     verdict = gatekeeper.evaluate(
         snapshot,
@@ -189,14 +172,6 @@ def _process_snapshot(
             "decision": None,
             "action": None,
         }
-
-    if show_thinking_toast:
-        is_image = bool(snapshot.image_path and not snapshot.text.strip())
-        spawn_floating_toast(
-            "ClipAgent Thinking…",
-            "Reading screenshot with Gemini…" if is_image else "Routing copied text…",
-            duration=1.3,
-        )
 
     enriched = stitcher.enrich(snapshot, trigger_mode=trigger_mode)
     decision = router.route(enriched)
@@ -287,7 +262,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     )
     mode_desc = "double Cmd+C + screenshots" if args.double_copy else "every Cmd+C + screenshots"
     print(
-        f"ClipAgent v0.3 watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
+        f"ClipAgent watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
         f"model={args.model or os.environ.get('GEMINI_MODEL') or DEFAULT_GEMINI_MODEL}, "
         f"email={rt['email_target']}, calendar={rt['calendar_target']}, issues={rt['issue_target']}, "
         f"dry_run={args.dry_run}). Press Ctrl+C to stop."
@@ -322,7 +297,6 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     stitcher=stitcher,
                     router=router,
                     executor=executor,
-                    show_thinking_toast=(not args.no_macos and not args.dry_run),
                 )
                 _print_pipeline_summary(res, as_json=args.json)
             except Exception as exc:
@@ -341,15 +315,15 @@ def _add_target_flags(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clipagent",
-        description="macOS Clipboard AI Agent Harness v0.3 (Screenshots + Chat Reply + Floating Pill HUD + Gmail/GCal + Issues)",
+        description="macOS Clipboard AI Agent Core Engine (UI decoupled)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    doc = sub.add_parser("doctor", help="Check native Swift binaries, Vertex Argon 4, Profile, and Auto-Start")
+    doc = sub.add_parser("doctor", help="Check native Swift clipprobe, Vertex Argon 4, and core configuration")
     doc.add_argument("--state-dir", default="~/.clipagent")
     doc.add_argument("--json", action="store_true", help="Output JSON report")
 
-    sim = sub.add_parser("simulate", help="Test a sample copied string through the full harness")
+    sim = sub.add_parser("simulate", help="Test a sample copied string through the core harness")
     sim.add_argument("text", help="Sample clipboard text to classify and route")
     sim.add_argument("--app", default="Slack", help="Simulated source macOS application name")
     sim.add_argument("--backend", choices=["auto", "vertex", "gemini", "ollama", "rules"], default="auto")
@@ -383,8 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     once.add_argument("--state-dir", default="~/.clipagent")
     once.add_argument("--json", action="store_true")
 
-    watch = sub.add_parser("watch", help="Watch macOS clipboard in the background and act on copies & screenshots")
-    watch.add_argument("--double-copy", action="store_true", help="Trigger text on Cmd+C, Cmd+C (screenshots fire immediately)")
+    watch = sub.add_parser("watch", help="Watch macOS clipboard and act on copies & screenshots")
+    watch.add_argument("--double-copy", action="store_true", help="Trigger text on Cmd+C, Cmd+C")
     watch.add_argument(
         "--backend",
         choices=["auto", "vertex", "antigravity", "ollama", "gemini", "rules"],
@@ -437,21 +411,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_show = prof_sub.add_parser("show", help="Display current personal style memory")
     p_show.add_argument("--state-dir", default="~/.clipagent")
 
-    auto = sub.add_parser("autostart", help="Manage macOS LaunchAgent login auto-start for ClipAgent Menu Bar")
-    auto_sub = auto.add_subparsers(dest="autostart_action", required=True)
-    a_en = auto_sub.add_parser("enable", help="Install ~/Library/LaunchAgents/com.clipagent.menubar.plist")
-    a_en.add_argument("--agents-dir", default=None)
-    a_en.add_argument("--no-launchctl", action="store_true")
-    a_en.add_argument("--state-dir", default="~/.clipagent")
-
-    a_dis = auto_sub.add_parser("disable", help="Remove macOS LaunchAgent auto-start")
-    a_dis.add_argument("--agents-dir", default=None)
-    a_dis.add_argument("--no-launchctl", action="store_true")
-
-    a_st = auto_sub.add_parser("status", help="Check LaunchAgent auto-start status")
-    a_st.add_argument("--agents-dir", default=None)
-    a_st.add_argument("--json", action="store_true")
-
     settings = sub.add_parser("settings", help="Configure default Email/Calendar/Issue apps and Pause state")
     settings.add_argument("--email-target", choices=["apple-mail", "gmail", "both"], default=None)
     settings.add_argument("--calendar-target", choices=["apple-calendar", "gcal", "both"], default=None)
@@ -462,14 +421,6 @@ def build_parser() -> argparse.ArgumentParser:
     pause_grp.add_argument("--pause", action="store_true")
     pause_grp.add_argument("--resume", action="store_true")
     settings.add_argument("--state-dir", default="~/.clipagent")
-
-    mb = sub.add_parser("menubar", help="Launch the native macOS Menu Bar app (📋 icon)")
-    mb.add_argument("--foreground", action="store_true")
-    mb.add_argument("--no-spawn", action="store_true")
-    mb.add_argument("--state-dir", default="~/.clipagent")
-
-    bapp = sub.add_parser("build-app", help="Package double-clickable ClipAgent.app bundle")
-    bapp.add_argument("--output", default=None, help="Output .app path (defaults to ./ClipAgent.app)")
 
     return parser
 
@@ -485,16 +436,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            print("ClipAgent v0.3 Environment Doctor")
-            print("---------------------------------")
+            print("ClipAgent Core Engine Doctor")
+            print("----------------------------")
             print(f"Native Swift clipprobe : {'OK' if report['native_clipprobe'] else 'MISSING'} ({report['native_clipprobe_path']})")
-            print(f"Native Menu Bar app    : {'OK' if report['native_menubar'] else 'MISSING'} ({report['native_menubar_path']})")
-            print(f"Native Floating HUD    : {'OK' if report['native_hud'] else 'MISSING'} ({report['native_hud_path']})")
             print(f"Default LLM Model      : {report['default_model']}")
             print(f"Vertex AI (Argon 4)    : {'READY' if report['vertex_ready'] else 'UNCONFIGURED'} (project={report['vertex_project']}, adc={report['vertex_adc_present']})")
             print(f"GEMINI_API_KEY (.env)  : {'SET' if report['gemini_api_key_set'] else 'UNSET'}")
             print(f"Targets (Mail/Cal/Bug) : {report['email_target']} / {report['calendar_target']} / {report['issue_target']} (paused={report['paused']})")
-            print(f"Style Memory / Login   : profile={'SET' if report['profile_configured'] else 'DEFAULT'}, autostart={report['autostart_enabled']}")
+            print(f"Style Memory           : {'SET' if report['profile_configured'] else 'DEFAULT'}")
             print(f"Saved Contact Aliases  : {report['contacts_aliases_count']}")
             print(f"Ollama binary / server : {report['ollama_binary'] or 'not found'} (running={report['ollama_server_reachable']})")
             print(f"Screenpipe server      : {'RUNNING' if report['screenpipe_server_reachable'] else 'OFFLINE (optional context)'}")
@@ -654,34 +603,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.profile_action == "show":
             ctx = load_profile_context(state_dir)
-            print(ctx or "No profile configured yet. Run `clipagent profile set --name ...`")
-            return 0
-
-    if args.command == "autostart":
-        agents_dir = Path(args.agents_dir).expanduser() if args.agents_dir else None
-        if args.autostart_action == "enable":
-            state_dir = Path(args.state_dir).expanduser()
-            plist = enable_autostart(
-                menubar_bin=default_menubar_binary_path(),
-                state_dir=state_dir,
-                agents_dir=agents_dir,
-                run_launchctl=not args.no_launchctl,
-            )
-            print(f"Enabled macOS login auto-start: {plist}")
-            return 0
-        if args.autostart_action == "disable":
-            removed = disable_autostart(
-                agents_dir=agents_dir,
-                run_launchctl=not args.no_launchctl,
-            )
-            print("Disabled macOS login auto-start." if removed else "Auto-start was not enabled.")
-            return 0
-        if args.autostart_action == "status":
-            st = autostart_status(agents_dir=agents_dir)
-            if args.json:
-                print(json.dumps(st, indent=2))
-            else:
-                print(f"Auto-start: {'ENABLED' if st['enabled'] else 'DISABLED'} ({st['plist_path']})")
+            print(ctx or "No profile configured yet.")
             return 0
 
     if args.command == "settings":
@@ -697,20 +619,6 @@ def main(argv: list[str] | None = None) -> int:
             linear_team=args.linear_team,
         )
         print(json.dumps(updated, indent=2))
-        return 0
-
-    if args.command == "menubar":
-        state_dir = Path(args.state_dir).expanduser()
-        return launch_menubar_app(
-            state_dir=state_dir,
-            foreground=args.foreground,
-            no_spawn=args.no_spawn,
-        )
-
-    if args.command == "build-app":
-        out = Path(args.output).expanduser() if args.output else default_app_bundle_path()
-        built = build_macos_app_bundle(out)
-        print(f"Built double-clickable macOS app bundle: {built}")
         return 0
 
     if args.command == "watch":
