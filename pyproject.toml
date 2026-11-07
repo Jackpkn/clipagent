@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clipagent"
+version = "0.1.0"
+description = "macOS Clipboard AI Agent Harness (Privacy Gatekeeper + Screenpipe Context + Antigravity SDK / MCP + Tiered Autonomy HUD)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+antigravity = [
+    "google-antigravity>=0.1.0",
+    "pydantic>=2.7.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+clipagent = "clipagent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
