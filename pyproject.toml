@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipagent"
-version = "0.2.0"
-description = "macOS Clipboard AI Agent Harness (Privacy Gatekeeper + Screenpipe + Vertex Argon 4 + Gmail/GCal + Contacts + Native Menu Bar)"
+version = "0.3.0"
+description = "macOS Clipboard AI Agent Harness (Screenshots + Chat Reply + Floating Pill HUD + Gmail/GCal + Issues + Style Memory + Menu Bar)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

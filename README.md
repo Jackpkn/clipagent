@@ -1,77 +1,55 @@
-# ClipAgent — macOS Clipboard AI Agent Harness (v0.2.0)
+# ClipAgent — macOS Multimodal Clipboard AI Agent Harness (v0.3.0)
 
-**LLM + Harness = Agent.** ClipAgent watches your macOS clipboard (`Cmd+C` or rapid `Cmd+C, Cmd+C`), blocks passwords/API keys locally, attaches optional [Screenpipe](https://github.com/screenpipe/screenpipe) OCR screen context, resolves names via **Contacts**, classifies intent (`email_draft`, `email_send`, `todo_task`, `calendar_event`, `note`, `ignore`) using **Vertex AI `gemini-4-argon`**, and dispatches actions to **Gmail / Apple Mail**, **Google Calendar / Apple Calendar**, and **Apple Reminders** with a **native macOS Menu Bar app (`📋`)** and **1-click Undo**.
+**LLM + Harness = Agent.** ClipAgent watches your macOS clipboard (`Cmd+C, Cmd+C` for text and `Cmd+Ctrl+Shift+4` for screenshots), blocks passwords/API keys locally, attaches optional [Screenpipe](https://github.com/screenpipe/screenpipe) OCR context + your **Personal Style Memory**, classifies intent via **Vertex AI `gemini-4-argon`**, and dispatches actions with a **Raycast-style floating cursor pill HUD**, **native Menu Bar app (`📋`)**, and **1-click Undo**.
 
-## Architecture
+## What ClipAgent Handles
 
-```text
-[Cmd+C, Cmd+C anywhere on macOS]  ◄── Managed by Native Menu Bar App (bin/clipagent-menubar)
-       │
-       ▼
-1. Native Swift Probe (bin/clipprobe)
-   Reads NSPasteboard changeCount, ConcealedType flags, and NSWorkspace frontmost app
-       │
-       ▼
-2. Local Gatekeeper (src/clipagent/gatekeeper.py)
-   Drops 1Password/Keychain ConcealedType, Mail self-loops, API keys/JWTs/OTPs, & short noise
-       │
-       ▼
-3. Context Stitcher + Contacts Resolver (context.py & contacts.py)
-   • Attaches recent Screenpipe OCR frames (localhost:3030) to resolve pronouns
-   • Resolves names ("Rahul") -> email addresses via ~/.clipagent/contacts.json & macOS Contacts.app
-       │
-       ▼
-4. Pluggable Brain / Harness (router.py & antigravity_harness.py)
-   • Vertex AI (`gemini-4-argon` via ADC or Vertex Express API key)
-   • Google Antigravity SDK (triggers + MCP servers + policy.allow / policy.ask_user)
-   • Local Ollama (OpenAI-compatible JSON mode) + Offline Smart Rules fallback
-       │
-       ▼
-5. Tiered Action Executor + Undo (actions.py & integrations.py)
-   • Tier 1 (Auto): Apple Reminders To-Do, Notes, Gmail Web Compose / Apple Mail Draft
-   • Tier 2 (Human Gate): Native macOS Approval HUD before sending emails or creating Google/Apple Calendar events
-   • 1-Click Undo (`./bin/clipagent undo` or `⌘Z` in Menu Bar)
-```
+1. **Screenshot Clipboard (`Cmd+Ctrl+Shift+4`)** -> `gemini-4-argon` vision reads flyers, invites, invoices, or whiteboards -> schedules Google/Apple Calendar events or Reminders.
+2. **Instant `Cmd+V` Chat Reply (`chat_reply`)** -> Double-copy a Slack/WhatsApp/Discord ping -> ready-to-paste reply copied back onto your clipboard (loop-safe via `Gatekeeper.mark_self_write`).
+3. **Email Draft / Send (`email_draft`, `email_send`)** -> Resolves names (`"Rahul"`) via `~/.clipagent/contacts.json` & macOS **Contacts.app** -> opens **Gmail** compose or **Apple Mail** draft.
+4. **Calendar Scheduling (`calendar_event`)** -> Parses natural dates (*"tomorrow at 3:30pm"*) -> opens **Google Calendar** or **Apple Calendar**.
+5. **Stack Trace -> Bug Ticket (`issue_ticket`)** -> Double-copy a crash traceback from Terminal/Cursor -> opens a pre-filled **GitHub Issue** or **Linear Ticket** after HUD confirmation.
+6. **Raycast-Style Floating Cursor Pill (`bin/clipagent-hud`)** -> Non-activating translucent pill right next to your mouse cursor.
+7. **Personal Style Memory (`~/.clipagent/profile.md`) & Login Auto-Start (`LaunchAgent`)** -> Drafts sound like *you*, and `📋` launches automatically when your Mac logs in.
 
 ## Quick Start
 
 ```bash
 cd /Users/pawankumar/Downloads/clipagent
 
-# 1. Check environment readiness
+# 1. Check all 3 native Swift binaries + Vertex gemini-4-argon readiness
 ./bin/clipagent doctor
 
-# 2. Launch the native macOS Menu Bar app (📋 icon in your top bar — starts watching Double Cmd+C!)
+# 2. Save your personal writing tone & preferred apps
+./bin/clipagent profile set --name "Pawan" --tone "concise, friendly, direct" --signoff "Best, Pawan"
+./bin/clipagent settings --email-target gmail --calendar-target gcal --issue-target github --github-repo owner/repo
+
+# 3. Launch the 📋 macOS Menu Bar app (and optionally enable auto-start at login)
 ./bin/clipagent menubar
-
-# 3. Switch default apps to Gmail + Google Calendar (or pick them inside the 📋 Menu Bar dropdown)
-./bin/clipagent settings --email-target gmail --calendar-target gcal
-
-# 4. Save quick contact aliases (also auto-searches macOS Contacts.app!)
-./bin/clipagent contacts add "Rahul Verma" "rahul@acme.io"
-
-# 5. Test end-to-end or undo the last action anytime
-./bin/clipagent simulate "Please email Rahul the signed NDA by Friday" --email-target gmail --execute
-./bin/clipagent undo
+./bin/clipagent autostart enable
 ```
 
-## CLI Reference
+## Testing Every Feature
 
 ```bash
-./bin/clipagent menubar                                   # Launch native macOS 📋 Menu Bar app
-./bin/clipagent watch --double-copy                       # Run clipboard watcher in terminal
-./bin/clipagent settings --email-target gmail --calendar-target gcal
-./bin/clipagent contacts add "Priya Sharma" "priya@acme.io"
-./bin/clipagent contacts list
-./bin/clipagent contacts resolve "Priya"
-./bin/clipagent undo                                      # Revert most recent To-Do / Calendar / Draft / Note
-./bin/clipagent history                                   # Inspect recent ~/.clipagent/audit.jsonl records
+# Instant Slack/WhatsApp Cmd+V chat reply
+./bin/clipagent simulate "Hey are you free for a quick sync at 4pm?" --app Slack --execute
+
+# Stack trace -> GitHub Issue draft
+./bin/clipagent simulate $'Traceback (most recent call last):\n  File "api.py", line 19\nValueError: bad token' --app Terminal --execute
+
+# Multimodal screenshot routing
+./bin/clipagent simulate-image /path/to/screenshot.png --execute
+
+# Undo last action anytime
+./bin/clipagent undo
 ```
 
 ## Rebuilding Native Swift Binaries
 
 ```bash
 /usr/bin/swiftc -O native/clipprobe.swift -o bin/clipprobe
+/usr/bin/swiftc -O native/hud.swift -o bin/clipagent-hud
 /usr/bin/swiftc -O native/menubar.swift -o bin/clipagent-menubar
 ```
 
