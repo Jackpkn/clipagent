@@ -17,9 +17,16 @@ from clipagent.antigravity_harness import (
     validate_antigravity_readiness,
 )
 from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
+from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.env import load_project_env
 from clipagent.gatekeeper import Gatekeeper
+from clipagent.menubar import (
+    default_menubar_binary_path,
+    launch_menubar_app,
+    load_user_settings,
+    save_user_settings,
+)
 from clipagent.models import ClipboardSnapshot
 from clipagent.router import (
     DEFAULT_GEMINI_MODEL,
@@ -58,7 +65,6 @@ def select_backend(
     if name == "ollama":
         return OllamaRouterBackend(model=ollama_model)
 
-    # auto selection: Vertex AI (gemini-4-argon) -> AI Studio Gemini -> Ollama -> offline rules
     api_key = os.environ.get("GEMINI_API_KEY", "")
     use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in {"1", "true", "yes"}
     if use_vertex or api_key.startswith("AQ.") or has_vertex_adc_file():
@@ -70,21 +76,50 @@ def select_backend(
     return RuleBasedRouterBackend()
 
 
-def collect_doctor_report() -> dict[str, Any]:
+def _resolve_targets(
+    state_dir: Path,
+    email_flag: str | None,
+    calendar_flag: str | None,
+) -> tuple[str, str, bool]:
+    cfg = load_user_settings(state_dir)
+    email_t = (
+        email_flag
+        if email_flag and email_flag != "auto"
+        else (os.environ.get("CLIPAGENT_EMAIL_TARGET") or cfg["email_target"])
+    )
+    cal_t = (
+        calendar_flag
+        if calendar_flag and calendar_flag != "auto"
+        else (os.environ.get("CLIPAGENT_CALENDAR_TARGET") or cfg["calendar_target"])
+    )
+    return (email_t, cal_t, bool(cfg["paused"]))
+
+
+def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
+    root = state_dir or (Path.home() / ".clipagent")
     probe_bin = default_probe_binary_path()
+    menubar_bin = default_menubar_binary_path()
     api_key = os.environ.get("GEMINI_API_KEY", "")
     vertex_adc = has_vertex_adc_file()
     vertex_ready = bool(vertex_adc or api_key.startswith("AQ."))
     active_model = os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
     ag_ok, ag_msg = validate_antigravity_readiness(mode="vertex" if vertex_ready else "gemini")
+    email_t, cal_t, paused = _resolve_targets(root, None, None)
+    aliases = ContactResolver(state_dir=root, macos_contacts=False).list_aliases()
     return {
         "native_clipprobe": probe_bin.is_file(),
         "native_clipprobe_path": str(probe_bin),
+        "native_menubar": menubar_bin.is_file(),
+        "native_menubar_path": str(menubar_bin),
         "default_model": active_model,
         "vertex_ready": vertex_ready,
         "vertex_adc_present": vertex_adc,
         "vertex_project": os.environ.get("GOOGLE_CLOUD_PROJECT") or DEFAULT_VERTEX_PROJECT,
         "gemini_api_key_set": bool(api_key),
+        "email_target": email_t,
+        "calendar_target": cal_t,
+        "paused": paused,
+        "contacts_aliases_count": len(aliases),
         "antigravity_sdk": is_antigravity_sdk_installed(),
         "antigravity_status": ag_msg,
         "ollama_binary": shutil.which("ollama") or ("/opt/homebrew/bin/ollama" if Path("/opt/homebrew/bin/ollama").is_file() else None),
@@ -160,12 +195,15 @@ def _print_pipeline_summary(result: dict[str, Any], *, as_json: bool = False) ->
 
 async def _watch_loop(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser()
+    email_t, cal_t, _ = _resolve_targets(state_dir, args.email_target, args.calendar_target)
     probe = MacOSPasteboardProbe()
     tracker = ClipboardTracker(probe=probe, double_copy=args.double_copy)
     gatekeeper = Gatekeeper()
     stitcher = ScreenpipeContextStitcher()
     executor = ActionExecutor(
         state_dir=state_dir,
+        email_target=email_t,
+        calendar_target=cal_t,
         macos_integrations=not args.no_macos,
         dry_run=args.dry_run,
     )
@@ -192,11 +230,18 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     print(
         f"ClipAgent watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
         f"model={args.model or os.environ.get('GEMINI_MODEL') or DEFAULT_GEMINI_MODEL}, "
-        f"dry_run={args.dry_run}). Press Ctrl+C to stop."
+        f"email={email_t}, calendar={cal_t}, dry_run={args.dry_run}). Press Ctrl+C to stop."
     )
     while True:
         polled = tracker.poll()
         if polled is not None:
+            dyn_email, dyn_cal, is_paused = _resolve_targets(
+                state_dir, args.email_target, args.calendar_target
+            )
+            if is_paused:
+                await asyncio.sleep(args.interval)
+                continue
+            executor.set_targets(email_target=dyn_email, calendar_target=dyn_cal)
             snap, trig_mode = polled
             try:
                 res = _process_snapshot(
@@ -216,11 +261,12 @@ async def _watch_loop(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clipagent",
-        description="macOS Clipboard AI Agent Harness (Gatekeeper + Screenpipe + Vertex Argon 4 + Approval HUD)",
+        description="macOS Clipboard AI Agent Harness (Gatekeeper + Screenpipe + Vertex Argon 4 + Gmail/GCal + Menu Bar)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    doc = sub.add_parser("doctor", help="Check macOS clipboard probe, Vertex/Argon 4, and MCP readiness")
+    doc = sub.add_parser("doctor", help="Check macOS clipboard probe, Menu Bar app, Vertex/Argon 4, and targets")
+    doc.add_argument("--state-dir", default="~/.clipagent")
     doc.add_argument("--json", action="store_true", help="Output JSON report")
 
     sim = sub.add_parser("simulate", help="Test a sample copied string through the full harness")
@@ -229,8 +275,10 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument("--backend", choices=["auto", "vertex", "gemini", "ollama", "rules"], default="auto")
     sim.add_argument("--model", default=None, help="Model override (defaults to gemini-4-argon)")
     sim.add_argument("--ollama-model", default="gemma4:26b")
+    sim.add_argument("--email-target", choices=["auto", "apple-mail", "gmail", "both"], default="auto")
+    sim.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     sim.add_argument("--execute", action="store_true", help="Execute action (default is safe dry-run)")
-    sim.add_argument("--no-macos", action="store_true", help="Skip AppleScript Mail/Reminders calls")
+    sim.add_argument("--no-macos", action="store_true", help="Skip AppleScript/browser calls")
     sim.add_argument("--state-dir", default="~/.clipagent")
     sim.add_argument("--json", action="store_true")
 
@@ -238,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
     once.add_argument("--backend", choices=["auto", "vertex", "gemini", "ollama", "rules"], default="auto")
     once.add_argument("--model", default=None, help="Model override (defaults to gemini-4-argon)")
     once.add_argument("--ollama-model", default="gemma4:26b")
+    once.add_argument("--email-target", choices=["auto", "apple-mail", "gmail", "both"], default="auto")
+    once.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     once.add_argument("--dry-run", action="store_true", help="Preview without creating drafts/tasks")
     once.add_argument("--no-macos", action="store_true")
     once.add_argument("--state-dir", default="~/.clipagent")
@@ -253,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--ag-mode", choices=["vertex", "gemini", "ollama", "litert"], default="vertex")
     watch.add_argument("--model", default=None, help="Model override (defaults to gemini-4-argon)")
     watch.add_argument("--ollama-model", default="gemma4:26b")
+    watch.add_argument("--email-target", choices=["auto", "apple-mail", "gmail", "both"], default="auto")
+    watch.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     watch.add_argument("--screenpipe-mcp", action="store_true", help="Attach Screenpipe stdio MCP in Antigravity mode")
     watch.add_argument("--dry-run", action="store_true")
     watch.add_argument("--no-macos", action="store_true")
@@ -264,6 +316,38 @@ def build_parser() -> argparse.ArgumentParser:
     hist.add_argument("--state-dir", default="~/.clipagent")
     hist.add_argument("--limit", type=int, default=10)
 
+    undo = sub.add_parser("undo", help="Undo the most recent ClipAgent action")
+    undo.add_argument("--no-macos", action="store_true")
+    undo.add_argument("--state-dir", default="~/.clipagent")
+
+    contacts = sub.add_parser("contacts", help="Manage and test contact name -> email resolution")
+    contacts_sub = contacts.add_subparsers(dest="contacts_action", required=True)
+    c_add = contacts_sub.add_parser("add", help="Save a contact alias in ~/.clipagent/contacts.json")
+    c_add.add_argument("name")
+    c_add.add_argument("email")
+    c_add.add_argument("--state-dir", default="~/.clipagent")
+
+    c_list = contacts_sub.add_parser("list", help="List saved contact aliases")
+    c_list.add_argument("--state-dir", default="~/.clipagent")
+
+    c_res = contacts_sub.add_parser("resolve", help="Resolve a person name via aliases + macOS Contacts.app")
+    c_res.add_argument("query")
+    c_res.add_argument("--no-macos", action="store_true")
+    c_res.add_argument("--state-dir", default="~/.clipagent")
+
+    settings = sub.add_parser("settings", help="Configure default Email/Calendar apps and Pause state")
+    settings.add_argument("--email-target", choices=["apple-mail", "gmail", "both"], default=None)
+    settings.add_argument("--calendar-target", choices=["apple-calendar", "gcal", "both"], default=None)
+    pause_grp = settings.add_mutually_exclusive_group()
+    pause_grp.add_argument("--pause", action="store_true")
+    pause_grp.add_argument("--resume", action="store_true")
+    settings.add_argument("--state-dir", default="~/.clipagent")
+
+    mb = sub.add_parser("menubar", help="Launch the native macOS Menu Bar app (📋 icon)")
+    mb.add_argument("--foreground", action="store_true", help="Run in foreground instead of background")
+    mb.add_argument("--no-spawn", action="store_true", help="Do not auto-spawn background clipboard watcher")
+    mb.add_argument("--state-dir", default="~/.clipagent")
+
     return parser
 
 
@@ -273,16 +357,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "doctor":
-        report = collect_doctor_report()
+        state_dir = Path(args.state_dir).expanduser()
+        report = collect_doctor_report(state_dir)
         if args.json:
             print(json.dumps(report, indent=2))
         else:
             print("ClipAgent Environment Doctor")
             print("----------------------------")
             print(f"Native Swift clipprobe : {'OK' if report['native_clipprobe'] else 'MISSING'} ({report['native_clipprobe_path']})")
+            print(f"Native Menu Bar app    : {'OK' if report['native_menubar'] else 'MISSING'} ({report['native_menubar_path']})")
             print(f"Default LLM Model      : {report['default_model']}")
             print(f"Vertex AI (Argon 4)    : {'READY' if report['vertex_ready'] else 'UNCONFIGURED'} (project={report['vertex_project']}, adc={report['vertex_adc_present']})")
             print(f"GEMINI_API_KEY (.env)  : {'SET' if report['gemini_api_key_set'] else 'UNSET'}")
+            print(f"Email / Calendar App   : {report['email_target']} / {report['calendar_target']} (paused={report['paused']})")
+            print(f"Saved Contact Aliases  : {report['contacts_aliases_count']}")
             print(f"macOS AppleScript HUD  : {'OK' if report['osascript_available'] else 'MISSING'}")
             print(f"Ollama binary / server : {report['ollama_binary'] or 'not found'} (running={report['ollama_server_reachable']})")
             print(f"Screenpipe server      : {'RUNNING' if report['screenpipe_server_reachable'] else 'OFFLINE (optional context)'}")
@@ -290,6 +378,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "simulate":
+        state_dir = Path(args.state_dir).expanduser()
+        email_t, cal_t, _ = _resolve_targets(state_dir, args.email_target, args.calendar_target)
         snap = ClipboardSnapshot(
             change_count=1,
             text=args.text,
@@ -301,7 +391,9 @@ def main(argv: list[str] | None = None) -> int:
             backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
         )
         executor = ActionExecutor(
-            state_dir=Path(args.state_dir).expanduser(),
+            state_dir=state_dir,
+            email_target=email_t,
+            calendar_target=cal_t,
             macos_integrations=not args.no_macos,
             dry_run=not args.execute,
         )
@@ -317,13 +409,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "once":
+        state_dir = Path(args.state_dir).expanduser()
+        email_t, cal_t, _ = _resolve_targets(state_dir, args.email_target, args.calendar_target)
         probe = MacOSPasteboardProbe()
         snap = probe.read()
         router = IntentRouter(
             backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
         )
         executor = ActionExecutor(
-            state_dir=Path(args.state_dir).expanduser(),
+            state_dir=state_dir,
+            email_target=email_t,
+            calendar_target=cal_t,
             macos_integrations=not args.no_macos,
             dry_run=args.dry_run,
         )
@@ -348,6 +444,54 @@ def main(argv: list[str] | None = None) -> int:
             rec = json.loads(line)
             print(f"{rec['timestamp']} | app={rec['source_app']} | intent={rec['intent']} | status={rec['status']}")
         return 0
+
+    if args.command == "undo":
+        state_dir = Path(args.state_dir).expanduser()
+        executor = ActionExecutor(state_dir=state_dir, macos_integrations=not args.no_macos)
+        res = executor.undo_last_action()
+        print(res.detail)
+        return 0
+
+    if args.command == "contacts":
+        state_dir = Path(args.state_dir).expanduser()
+        macos_ok = not getattr(args, "no_macos", False)
+        resolver = ContactResolver(state_dir=state_dir, macos_contacts=macos_ok)
+        if args.contacts_action == "add":
+            resolver.add_alias(args.name, args.email)
+            print(f"Saved contact: {args.name} -> {args.email}")
+            return 0
+        if args.contacts_action == "list":
+            aliases = resolver.list_aliases()
+            if not aliases:
+                print("No saved contact aliases.")
+            else:
+                for name, addr in aliases.items():
+                    print(f"{name} -> {addr}")
+            return 0
+        if args.contacts_action == "resolve":
+            found = resolver.resolve(args.query)
+            print(found or "(not found)")
+            return 0 if found else 1
+
+    if args.command == "settings":
+        state_dir = Path(args.state_dir).expanduser()
+        paused_val: bool | None = True if args.pause else (False if args.resume else None)
+        updated = save_user_settings(
+            state_dir,
+            paused=paused_val,
+            email_target=args.email_target,
+            calendar_target=args.calendar_target,
+        )
+        print(json.dumps(updated, indent=2))
+        return 0
+
+    if args.command == "menubar":
+        state_dir = Path(args.state_dir).expanduser()
+        return launch_menubar_app(
+            state_dir=state_dir,
+            foreground=args.foreground,
+            no_spawn=args.no_spawn,
+        )
 
     if args.command == "watch":
         try:
