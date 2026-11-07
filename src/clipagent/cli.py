@@ -1,0 +1,363 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import time
+from typing import Any
+import urllib.request
+
+from clipagent.actions import ActionExecutor
+from clipagent.antigravity_harness import (
+    is_antigravity_sdk_installed,
+    run_antigravity_daemon,
+    validate_antigravity_readiness,
+)
+from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
+from clipagent.context import ScreenpipeContextStitcher
+from clipagent.env import load_project_env
+from clipagent.gatekeeper import Gatekeeper
+from clipagent.models import ClipboardSnapshot
+from clipagent.router import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_VERTEX_PROJECT,
+    GeminiRouterBackend,
+    IntentRouter,
+    OllamaRouterBackend,
+    RouterBackend,
+    RuleBasedRouterBackend,
+    VertexRouterBackend,
+    has_vertex_adc_file,
+)
+
+
+def _probe_http(url: str, timeout: float = 0.4) -> bool:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 500
+    except Exception:
+        return False
+
+
+def select_backend(
+    name: str,
+    *,
+    model: str | None = None,
+    ollama_model: str = "gemma4:26b",
+) -> RouterBackend:
+    if name == "rules":
+        return RuleBasedRouterBackend()
+    if name == "vertex":
+        return VertexRouterBackend(model=model)
+    if name == "gemini":
+        return GeminiRouterBackend(model=model)
+    if name == "ollama":
+        return OllamaRouterBackend(model=ollama_model)
+
+    # auto selection: Vertex AI (gemini-4-argon) -> AI Studio Gemini -> Ollama -> offline rules
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+    use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in {"1", "true", "yes"}
+    if use_vertex or api_key.startswith("AQ.") or has_vertex_adc_file():
+        return VertexRouterBackend(model=model)
+    if api_key:
+        return GeminiRouterBackend(model=model)
+    if _probe_http("http://127.0.0.1:11434/api/tags"):
+        return OllamaRouterBackend(model=ollama_model)
+    return RuleBasedRouterBackend()
+
+
+def collect_doctor_report() -> dict[str, Any]:
+    probe_bin = default_probe_binary_path()
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+    vertex_adc = has_vertex_adc_file()
+    vertex_ready = bool(vertex_adc or api_key.startswith("AQ."))
+    active_model = os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+    ag_ok, ag_msg = validate_antigravity_readiness(mode="vertex" if vertex_ready else "gemini")
+    return {
+        "native_clipprobe": probe_bin.is_file(),
+        "native_clipprobe_path": str(probe_bin),
+        "default_model": active_model,
+        "vertex_ready": vertex_ready,
+        "vertex_adc_present": vertex_adc,
+        "vertex_project": os.environ.get("GOOGLE_CLOUD_PROJECT") or DEFAULT_VERTEX_PROJECT,
+        "gemini_api_key_set": bool(api_key),
+        "antigravity_sdk": is_antigravity_sdk_installed(),
+        "antigravity_status": ag_msg,
+        "ollama_binary": shutil.which("ollama") or ("/opt/homebrew/bin/ollama" if Path("/opt/homebrew/bin/ollama").is_file() else None),
+        "ollama_server_reachable": _probe_http("http://127.0.0.1:11434/api/tags"),
+        "screenpipe_server_reachable": _probe_http("http://127.0.0.1:3030/health"),
+        "osascript_available": Path("/usr/bin/osascript").is_file(),
+        "ready_for_zero_setup": True,
+        "ag_ready": ag_ok,
+    }
+
+
+def _process_snapshot(
+    snapshot: ClipboardSnapshot,
+    *,
+    trigger_mode: str,
+    gatekeeper: Gatekeeper,
+    stitcher: ScreenpipeContextStitcher,
+    router: IntentRouter,
+    executor: ActionExecutor,
+) -> dict[str, Any]:
+    verdict = gatekeeper.evaluate(snapshot)
+    if not verdict.allowed:
+        return {
+            "source_app": snapshot.frontmost_app,
+            "gate": {"allowed": False, "reason": verdict.reason},
+            "backend": router.backend_name,
+            "decision": None,
+            "action": None,
+        }
+
+    enriched = stitcher.enrich(snapshot, trigger_mode=trigger_mode)
+    decision = router.route(enriched)
+    action = executor.execute(decision, source_app=snapshot.frontmost_app)
+    return {
+        "source_app": snapshot.frontmost_app,
+        "screen_context_attached": bool(enriched.screen_context),
+        "gate": {"allowed": True, "reason": verdict.reason},
+        "backend": router.backend_name,
+        "decision": decision.to_dict(),
+        "action": {
+            "executed": action.executed,
+            "status": action.status,
+            "requires_approval": action.requires_approval,
+            "detail": action.detail,
+        },
+    }
+
+
+def _print_pipeline_summary(result: dict[str, Any], *, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2))
+        return
+
+    gate = result["gate"]
+    if not gate["allowed"]:
+        print(f"[Gatekeeper BLOCKED] reason={gate['reason']} (app={result['source_app']})")
+        return
+
+    dec = result["decision"]
+    act = result["action"]
+    print(
+        f"[{result['backend']}] intent={dec['intent']} "
+        f"(confidence={dec['confidence']:.2f}, app={result['source_app']})"
+    )
+    if dec.get("reasoning"):
+        print(f"  why: {dec['reasoning']}")
+    if dec.get("recipient"):
+        print(f"  to:  {dec['recipient']} | subject: {dec.get('subject', '')}")
+    elif dec.get("title"):
+        print(f"  item: {dec['title']}")
+    print(f"  -> {act['status']}: {act['detail']}")
+
+
+async def _watch_loop(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser()
+    probe = MacOSPasteboardProbe()
+    tracker = ClipboardTracker(probe=probe, double_copy=args.double_copy)
+    gatekeeper = Gatekeeper()
+    stitcher = ScreenpipeContextStitcher()
+    executor = ActionExecutor(
+        state_dir=state_dir,
+        macos_integrations=not args.no_macos,
+        dry_run=args.dry_run,
+    )
+
+    if args.backend == "antigravity":
+        print(f"Starting ClipAgent on Google Antigravity SDK (mode={args.ag_mode})...")
+        await run_antigravity_daemon(
+            tracker=tracker,
+            gatekeeper=gatekeeper,
+            stitcher=stitcher,
+            executor=executor,
+            mode=args.ag_mode,
+            ollama_model=args.ollama_model,
+            enable_screenpipe_mcp=args.screenpipe_mcp,
+            todoist_token=os.environ.get("TODOIST_API_TOKEN", ""),
+            poll_interval=args.interval,
+        )
+        return 0
+
+    router = IntentRouter(
+        backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
+    )
+    mode_desc = "double Cmd+C" if args.double_copy else "every Cmd+C"
+    print(
+        f"ClipAgent watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
+        f"model={args.model or os.environ.get('GEMINI_MODEL') or DEFAULT_GEMINI_MODEL}, "
+        f"dry_run={args.dry_run}). Press Ctrl+C to stop."
+    )
+    while True:
+        polled = tracker.poll()
+        if polled is not None:
+            snap, trig_mode = polled
+            try:
+                res = _process_snapshot(
+                    snap,
+                    trigger_mode=trig_mode,
+                    gatekeeper=gatekeeper,
+                    stitcher=stitcher,
+                    router=router,
+                    executor=executor,
+                )
+                _print_pipeline_summary(res, as_json=args.json)
+            except Exception as exc:
+                print(f"[ClipAgent Warning] Failed to process clipboard event: {exc}")
+        await asyncio.sleep(args.interval)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clipagent",
+        description="macOS Clipboard AI Agent Harness (Gatekeeper + Screenpipe + Vertex Argon 4 + Approval HUD)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doc = sub.add_parser("doctor", help="Check macOS clipboard probe, Vertex/Argon 4, and MCP readiness")
+    doc.add_argument("--json", action="store_true", help="Output JSON report")
+
+    sim = sub.add_parser("simulate", help="Test a sample copied string through the full harness")
+    sim.add_argument("text", help="Sample clipboard text to classify and route")
+    sim.add_argument("--app", default="Slack", help="Simulated source macOS application name")
+    sim.add_argument("--backend", choices=["auto", "vertex", "gemini", "ollama", "rules"], default="auto")
+    sim.add_argument("--model", default=None, help="Model override (defaults to gemini-4-argon)")
+    sim.add_argument("--ollama-model", default="gemma4:26b")
+    sim.add_argument("--execute", action="store_true", help="Execute action (default is safe dry-run)")
+    sim.add_argument("--no-macos", action="store_true", help="Skip AppleScript Mail/Reminders calls")
+    sim.add_argument("--state-dir", default="~/.clipagent")
+    sim.add_argument("--json", action="store_true")
+
+    once = sub.add_parser("once", help="Read the live macOS clipboard once and run the harness")
+    once.add_argument("--backend", choices=["auto", "vertex", "gemini", "ollama", "rules"], default="auto")
+    once.add_argument("--model", default=None, help="Model override (defaults to gemini-4-argon)")
+    once.add_argument("--ollama-model", default="gemma4:26b")
+    once.add_argument("--dry-run", action="store_true", help="Preview without creating drafts/tasks")
+    once.add_argument("--no-macos", action="store_true")
+    once.add_argument("--state-dir", default="~/.clipagent")
+    once.add_argument("--json", action="store_true")
+
+    watch = sub.add_parser("watch", help="Watch macOS clipboard in the background and act on copies")
+    watch.add_argument("--double-copy", action="store_true", help="Trigger only on rapid Cmd+C, Cmd+C")
+    watch.add_argument(
+        "--backend",
+        choices=["auto", "vertex", "antigravity", "ollama", "gemini", "rules"],
+        default="auto",
+    )
+    watch.add_argument("--ag-mode", choices=["vertex", "gemini", "ollama", "litert"], default="vertex")
+    watch.add_argument("--model", default=None, help="Model override (defaults to gemini-4-argon)")
+    watch.add_argument("--ollama-model", default="gemma4:26b")
+    watch.add_argument("--screenpipe-mcp", action="store_true", help="Attach Screenpipe stdio MCP in Antigravity mode")
+    watch.add_argument("--dry-run", action="store_true")
+    watch.add_argument("--no-macos", action="store_true")
+    watch.add_argument("--interval", type=float, default=0.35)
+    watch.add_argument("--state-dir", default="~/.clipagent")
+    watch.add_argument("--json", action="store_true")
+
+    hist = sub.add_parser("history", help="Show recent ClipAgent audit log entries")
+    hist.add_argument("--state-dir", default="~/.clipagent")
+    hist.add_argument("--limit", type=int, default=10)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_project_env()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "doctor":
+        report = collect_doctor_report()
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print("ClipAgent Environment Doctor")
+            print("----------------------------")
+            print(f"Native Swift clipprobe : {'OK' if report['native_clipprobe'] else 'MISSING'} ({report['native_clipprobe_path']})")
+            print(f"Default LLM Model      : {report['default_model']}")
+            print(f"Vertex AI (Argon 4)    : {'READY' if report['vertex_ready'] else 'UNCONFIGURED'} (project={report['vertex_project']}, adc={report['vertex_adc_present']})")
+            print(f"GEMINI_API_KEY (.env)  : {'SET' if report['gemini_api_key_set'] else 'UNSET'}")
+            print(f"macOS AppleScript HUD  : {'OK' if report['osascript_available'] else 'MISSING'}")
+            print(f"Ollama binary / server : {report['ollama_binary'] or 'not found'} (running={report['ollama_server_reachable']})")
+            print(f"Screenpipe server      : {'RUNNING' if report['screenpipe_server_reachable'] else 'OFFLINE (optional context)'}")
+            print(f"Antigravity SDK        : {'INSTALLED' if report['antigravity_sdk'] else 'NOT INSTALLED (optional)'}")
+        return 0
+
+    if args.command == "simulate":
+        snap = ClipboardSnapshot(
+            change_count=1,
+            text=args.text,
+            types=("public.utf8-plain-text",),
+            frontmost_app=args.app,
+            timestamp=time.time(),
+        )
+        router = IntentRouter(
+            backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
+        )
+        executor = ActionExecutor(
+            state_dir=Path(args.state_dir).expanduser(),
+            macos_integrations=not args.no_macos,
+            dry_run=not args.execute,
+        )
+        res = _process_snapshot(
+            snap,
+            trigger_mode="simulate",
+            gatekeeper=Gatekeeper(),
+            stitcher=ScreenpipeContextStitcher(),
+            router=router,
+            executor=executor,
+        )
+        _print_pipeline_summary(res, as_json=args.json)
+        return 0
+
+    if args.command == "once":
+        probe = MacOSPasteboardProbe()
+        snap = probe.read()
+        router = IntentRouter(
+            backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
+        )
+        executor = ActionExecutor(
+            state_dir=Path(args.state_dir).expanduser(),
+            macos_integrations=not args.no_macos,
+            dry_run=args.dry_run,
+        )
+        res = _process_snapshot(
+            snap,
+            trigger_mode="once",
+            gatekeeper=Gatekeeper(),
+            stitcher=ScreenpipeContextStitcher(),
+            router=router,
+            executor=executor,
+        )
+        _print_pipeline_summary(res, as_json=args.json)
+        return 0
+
+    if args.command == "history":
+        audit_file = Path(args.state_dir).expanduser() / "audit.jsonl"
+        if not audit_file.is_file():
+            print("No ClipAgent actions recorded yet.")
+            return 0
+        lines = audit_file.read_text(encoding="utf-8").splitlines()[-args.limit :]
+        for line in lines:
+            rec = json.loads(line)
+            print(f"{rec['timestamp']} | app={rec['source_app']} | intent={rec['intent']} | status={rec['status']}")
+        return 0
+
+    if args.command == "watch":
+        try:
+            return asyncio.run(_watch_loop(args))
+        except KeyboardInterrupt:
+            print("\nClipAgent stopped.")
+            return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
