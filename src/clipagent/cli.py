@@ -20,7 +20,13 @@ from clipagent.antigravity_harness import (
 )
 from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
 import sys
-from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_clipboard_now, run_inline_prompt
+from clipagent.companion_ipc import (
+    CompanionIPCServer,
+    format_done_event,
+    load_recent_history,
+    run_clipboard_now,
+    run_inline_prompt,
+)
 from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
 from clipagent.env import load_project_env
@@ -275,6 +281,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     def _emit_result(decision: RouteDecision, action: ActionResult) -> None:
         if ipc is not None:
             ipc.broadcast(format_done_event(decision, action))
+            ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=10)})
 
     try:
         if args.backend == "antigravity":
@@ -318,6 +325,10 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     undo_res = await asyncio.to_thread(executor.undo_last_action)
                     if ipc is not None:
                         ipc.broadcast(format_done_event(None, undo_res))
+                        ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=10)})
+                elif cmd_type == "history_request":
+                    if ipc is not None:
+                        ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=10)})
                 elif cmd_type == "act_now":
                     dyn = _resolve_runtime_settings(
                         state_dir,
@@ -355,12 +366,19 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                                     "status": "error",
                                     "title": "Action failed",
                                     "subtitle": str(exc)[:68],
+                                    "body": "",
                                     "can_undo": False,
                                 }
                             )
                 elif cmd_type == "prompt_submit":
                     instruction = str(cmd.get("instruction") or "").strip()
-                    if not instruction:
+                    selected_text = str(cmd.get("selected_text") or "")
+                    dropped_text = str(cmd.get("dropped_text") or "")
+                    dropped_image_path = str(cmd.get("dropped_image_path") or "")
+                    dropped_label = str(cmd.get("dropped_label") or "")
+                    include_screen = bool(cmd.get("include_screen"))
+                    source_app_override = str(cmd.get("source_app") or "")
+                    if not (instruction or selected_text or dropped_text or dropped_image_path or include_screen):
                         continue
                     dyn = _resolve_runtime_settings(
                         state_dir,
@@ -388,6 +406,13 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             executor=executor,
                             on_thinking=_emit_thinking,
                             on_result=_emit_result,
+                            selected_text=selected_text,
+                            dropped_text=dropped_text,
+                            dropped_image_path=dropped_image_path,
+                            dropped_label=dropped_label,
+                            include_screen=include_screen,
+                            source_app_override=source_app_override,
+                            state_dir=state_dir,
                         )
                         _print_pipeline_summary(res, as_json=args.json)
                     except Exception as exc:
@@ -399,6 +424,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                                     "status": "error",
                                     "title": "Action failed",
                                     "subtitle": str(exc)[:68],
+                                    "body": "",
                                     "can_undo": False,
                                 }
                             )

@@ -11,7 +11,11 @@ from typing import Any, Callable
 import uuid
 
 from clipagent.actions import ActionExecutor, default_approval_gate
-from clipagent.context import ScreenpipeContextStitcher
+from clipagent.context import (
+    ScreenpipeContextStitcher,
+    capture_active_screen_image,
+    should_auto_capture_screen,
+)
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import ActionResult, ClipboardSnapshot, IntentType, RouteDecision
 from clipagent.router import IntentRouter
@@ -33,6 +37,7 @@ def format_done_event(
             "status": "info",
             "title": "No action needed",
             "subtitle": reason.strip()[:72],
+            "body": "",
             "can_undo": False,
         }
 
@@ -42,35 +47,43 @@ def format_done_event(
     dec_sum = (decision.summary if decision else "") or ""
     dec_body = (decision.body if decision else "") or ""
     dec_due = (decision.due_date if decision else "") or ""
+    card_body = ""
 
     if status == "staged_email_draft":
         is_gmail = "Gmail" in action.detail or action.metadata.get("target") == "gmail"
         title = "Gmail opened" if is_gmail else "Draft ready"
         subtitle = dec_subj or dec_recip or dec_sum
+        card_body = dec_body.strip()
         can_undo = True
     elif status == "sent_email":
         title = "Email sent"
         subtitle = dec_recip or dec_subj
+        card_body = dec_body.strip()
         can_undo = False
     elif status == "scheduled_calendar_item":
         title = "Event scheduled"
         subtitle = dec_title or dec_due or dec_sum
+        card_body = dec_body.strip() or dec_sum.strip()
         can_undo = True
     elif status == "created_issue_ticket":
         title = "Issue opened"
         subtitle = dec_title or dec_sum
+        card_body = dec_body.strip()
         can_undo = True
     elif status == "copied_chat_reply":
         title = "Copied — press ⌘V"
         subtitle = (dec_body or dec_sum).replace("\n", " ")[:64]
+        card_body = (dec_body or dec_sum).strip()
         can_undo = True
     elif status == "created_todo":
         title = "Added Reminder"
         subtitle = dec_title or dec_sum
+        card_body = dec_body.strip()
         can_undo = True
     elif status == "saved_note":
         title = "Saved Note"
         subtitle = dec_title or dec_sum[:60]
+        card_body = (dec_body or dec_sum).strip()
         can_undo = True
     elif status == "undone":
         title = "Undone"
@@ -84,6 +97,7 @@ def format_done_event(
     else:
         title = "Done"
         subtitle = dec_title or dec_subj or dec_sum or action.detail[:60]
+        card_body = dec_body.strip()
         can_undo = False
 
     return {
@@ -91,8 +105,72 @@ def format_done_event(
         "status": status,
         "title": title[:48],
         "subtitle": subtitle.strip()[:72],
+        "body": card_body[:2400],
         "can_undo": can_undo,
     }
+
+
+def load_recent_history(state_dir: Path | None = None, *, limit: int = 10) -> list[dict[str, Any]]:
+    """Return recent ClipAgent actions and generated snippets for the Time-Machine Drawer."""
+    root = (state_dir or (Path.home() / ".clipagent")).expanduser()
+    items: list[dict[str, Any]] = []
+
+    def _read_jsonl(fname: str) -> list[dict[str, Any]]:
+        fpath = root / fname
+        if not fpath.is_file():
+            return []
+        rows: list[dict[str, Any]] = []
+        for raw_line in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except json.JSONDecodeError:
+                continue
+        return rows
+
+    replies_by_ts = {str(r.get("created_at") or ""): str(r.get("reply") or "") for r in _read_jsonl("replies.jsonl")}
+    drafts_by_ts = {str(d.get("created_at") or ""): str(d.get("body") or "") for d in _read_jsonl("drafts.jsonl")}
+    todos_by_ts = {
+        str(t.get("created_at") or ""): str(t.get("summary") or t.get("title") or "")
+        for t in _read_jsonl("todos.jsonl")
+    }
+    issues_by_ts = {str(i.get("created_at") or ""): str(i.get("body") or "") for i in _read_jsonl("issues.jsonl")}
+
+    audit_rows = _read_jsonl("audit.jsonl")
+    for idx, rec in enumerate(reversed(audit_rows)):
+        if len(items) >= limit:
+            break
+        ts = str(rec.get("timestamp") or "")
+        intent = str(rec.get("intent") or "note")
+        status = str(rec.get("status") or "done")
+        label = str(rec.get("label") or "").strip()
+        app = str(rec.get("source_app") or "ClipAgent")
+        body = (
+            replies_by_ts.get(ts)
+            or drafts_by_ts.get(ts)
+            or issues_by_ts.get(ts)
+            or todos_by_ts.get(ts)
+            or label
+        ).strip()
+        if not label and not body:
+            continue
+        items.append(
+            {
+                "id": f"hist-{idx}-{ts[-12:]}",
+                "title": (label or intent.replace("_", " ").title())[:60],
+                "subtitle": f"{app} · {intent.replace('_', ' ')}",
+                "body": body[:1600],
+                "intent": intent,
+                "status": status,
+                "source_app": app,
+                "timestamp": ts,
+            }
+        )
+    return items
 
 
 def _approval_labels(decision: RouteDecision) -> tuple[str, str, str, str]:
@@ -302,6 +380,19 @@ class CompanionIPCServer:
         self._sock_path.unlink(missing_ok=True)
 
 
+def _is_sensitive_text(gatekeeper: Gatekeeper, text: str, app: str = "ClipAgent") -> bool:
+    if not text.strip():
+        return False
+    snap = ClipboardSnapshot(
+        change_count=0,
+        text=text,
+        types=("public.utf8-plain-text",),
+        frontmost_app=app,
+    )
+    verdict = gatekeeper.evaluate(snap, allow_duplicate=True)
+    return verdict.reason in {"concealed_type", "blocked_app", "secret_detected", "otp_code"}
+
+
 def run_inline_prompt(
     instruction: str,
     *,
@@ -312,9 +403,23 @@ def run_inline_prompt(
     executor: ActionExecutor,
     on_thinking: Callable[[str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
+    selected_text: str = "",
+    dropped_text: str = "",
+    dropped_image_path: str = "",
+    dropped_label: str = "",
+    include_screen: bool = False,
+    source_app_override: str = "",
+    state_dir: Path | None = None,
+    screen_capturer: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
-    """Route an explicit user instruction typed into the floating glass capsule."""
+    """Route an explicit user instruction (with optional selection, drag-and-drop, or screen look)."""
     clean_instruction = instruction.strip()
+    has_extra_input = bool(
+        selected_text.strip() or dropped_text.strip() or dropped_image_path.strip() or include_screen
+    )
+    if not clean_instruction and has_extra_input:
+        clean_instruction = "Analyze and act on this content"
+
     if not clean_instruction:
         return {
             "source_app": "ClipAgent",
@@ -328,43 +433,119 @@ def run_inline_prompt(
     verdict = gatekeeper.evaluate(raw_snap, allow_duplicate=True)
     is_sensitive = verdict.reason in {"concealed_type", "blocked_app", "secret_detected", "otp_code"}
 
-    # Attach clipboard content as context whenever it isn't sensitive (even if short or bare URL!).
+    eff_app = source_app_override.strip() or raw_snap.frontmost_app or "ClipAgent"
     safe_clip_text = raw_snap.text.strip() if not is_sensitive else ""
     safe_image_path = raw_snap.image_path if not is_sensitive else ""
 
-    if safe_clip_text and safe_clip_text != clean_instruction:
-        merged_text = f"User instruction: {clean_instruction}\n\nClipboard content:\n{safe_clip_text}"
-    else:
-        merged_text = clean_instruction
+    safe_selected_text = (
+        selected_text.strip()
+        if selected_text.strip() and not _is_sensitive_text(gatekeeper, selected_text, eff_app)
+        else ""
+    )
+    safe_dropped_text = (
+        dropped_text.strip()
+        if dropped_text.strip() and not _is_sensitive_text(gatekeeper, dropped_text, eff_app)
+        else ""
+    )
+    valid_dropped_img = (
+        dropped_image_path.strip()
+        if dropped_image_path.strip() and Path(dropped_image_path.strip()).is_file()
+        else ""
+    )
+
+    context_blocks: list[str] = [f"User instruction: {clean_instruction}"]
+    if safe_dropped_text:
+        lbl = dropped_label.strip() or "Dropped Item"
+        context_blocks.append(f"Dropped content ({lbl}):\n{safe_dropped_text}")
+    if safe_selected_text and safe_selected_text != clean_instruction:
+        context_blocks.append(f"Highlighted selection in {eff_app}:\n{safe_selected_text}")
+    if (
+        safe_clip_text
+        and safe_clip_text != clean_instruction
+        and safe_clip_text != safe_selected_text
+        and safe_clip_text != safe_dropped_text
+    ):
+        context_blocks.append(f"Clipboard content:\n{safe_clip_text}")
+
+    merged_text = "\n\n".join(context_blocks) if len(context_blocks) > 1 else clean_instruction
+
+    has_explicit_ctx = bool(
+        safe_dropped_text or safe_selected_text or safe_clip_text or valid_dropped_img or safe_image_path
+    )
+    wants_screen = include_screen or should_auto_capture_screen(
+        clean_instruction,
+        has_explicit_context=has_explicit_ctx,
+    )
+    captured_screen_path = ""
+    if wants_screen and not valid_dropped_img:
+        if screen_capturer is not None:
+            captured_screen_path = screen_capturer() or ""
+        else:
+            captured_screen_path = capture_active_screen_image(state_dir)
+
+    final_image_path = valid_dropped_img or captured_screen_path or safe_image_path
+    final_mime = ""
+    if final_image_path:
+        suffix = Path(final_image_path).suffix.lower()
+        final_mime = "image/jpeg" if suffix in {".jpg", ".jpeg"} else (raw_snap.image_mime_type or "image/png")
 
     if on_thinking is not None:
-        on_thinking("Reading screenshot…" if safe_image_path else "Thinking…")
+        if valid_dropped_img:
+            on_thinking(f"Inspecting {dropped_label or 'dropped image'}…")
+        elif captured_screen_path or wants_screen:
+            on_thinking("Looking at your screen…")
+        elif safe_image_path:
+            on_thinking("Reading screenshot…")
+        elif safe_dropped_text:
+            on_thinking(f"Reading {dropped_label or 'dropped file'}…")
+        elif safe_selected_text:
+            on_thinking(f"Reading selection in {eff_app}…")
+        else:
+            on_thinking("Thinking…")
 
     synthetic = ClipboardSnapshot(
         change_count=raw_snap.change_count,
         text=merged_text,
         types=raw_snap.types or ("public.utf8-plain-text",),
-        frontmost_app=raw_snap.frontmost_app or "ClipAgent",
+        frontmost_app=eff_app,
         timestamp=time.time(),
-        image_path=safe_image_path,
-        image_mime_type=raw_snap.image_mime_type if safe_image_path else "",
+        image_path=final_image_path,
+        image_mime_type=final_mime,
     )
     enriched = stitcher.enrich(synthetic, trigger_mode="inline_prompt")
     decision = router.route(enriched)
     if decision.intent == IntentType.IGNORE:
+        prefer_reply = bool(
+            decision.body
+            or decision.summary
+            or safe_selected_text
+            or safe_dropped_text
+            or final_image_path
+            or wants_screen
+        )
+        fallback_body = (
+            decision.body
+            or decision.summary
+            or safe_selected_text
+            or safe_dropped_text
+            or clean_instruction
+        )
         decision = replace(
             decision,
-            intent=IntentType.CHAT_REPLY if (decision.body or decision.summary) else IntentType.TODO_TASK,
+            intent=IntentType.CHAT_REPLY if prefer_reply else IntentType.TODO_TASK,
             title=decision.title or clean_instruction[:60],
             summary=decision.summary or clean_instruction,
-            body=decision.body or decision.summary or clean_instruction,
+            body=fallback_body,
         )
     action = executor.execute(decision, source_app=synthetic.frontmost_app)
     if on_result is not None:
         on_result(decision, action)
     return {
         "source_app": synthetic.frontmost_app,
-        "screen_context_attached": bool(enriched.screen_context),
+        "screen_context_attached": bool(enriched.screen_context or captured_screen_path),
+        "screen_image_captured": bool(captured_screen_path),
+        "selected_text_attached": bool(safe_selected_text),
+        "dropped_attached": bool(safe_dropped_text or valid_dropped_img),
         "gate": {"allowed": True, "reason": "inline_prompt"},
         "backend": router.backend_name,
         "decision": decision.to_dict(),

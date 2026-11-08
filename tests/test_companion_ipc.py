@@ -7,8 +7,14 @@ import unittest
 import uuid
 
 from clipagent.actions import ActionExecutor
-from clipagent.companion_ipc import CompanionIPCServer, format_done_event, run_clipboard_now, run_inline_prompt
-from clipagent.context import ScreenpipeContextStitcher
+from clipagent.companion_ipc import (
+    CompanionIPCServer,
+    format_done_event,
+    load_recent_history,
+    run_clipboard_now,
+    run_inline_prompt,
+)
+from clipagent.context import ScreenpipeContextStitcher, should_auto_capture_screen
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import ClipboardSnapshot, IntentType, RouteDecision
 from clipagent.router import IntentRouter, RuleBasedRouterBackend
@@ -290,6 +296,94 @@ class CompanionIPCTests(unittest.TestCase):
         self.assertEqual(thinking_seen, ['Thinking…'])
         self.assertTrue(note_res['gate']['allowed'])
         self.assertEqual(note_res['action']['status'], 'saved_note')
+        self.assertEqual(events[-1]['body'], 'Quick architecture note for v4')
+
+    def test_inline_prompt_supports_selection_drag_drop_screen_look_and_history_drawer(self) -> None:
+        gate = Gatekeeper()
+        stitcher = ScreenpipeContextStitcher(state_dir=self.state_dir)
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, dry_run=False)
+        captured_events: list = []
+
+        class _SpyRouter:
+            name = "spy"
+
+            def classify(self, event):
+                captured_events.append(event)
+                return RouteDecision(
+                    intent=IntentType.CHAT_REPLY,
+                    confidence=0.95,
+                    reasoning="Rewrote selection cleanly",
+                    title="Polished Reply",
+                    summary="Short summary",
+                    body="Here is the polished multi-line response ready to insert.\nLine 2 of response.",
+                )
+
+        router = IntentRouter(backend=_SpyRouter())
+        empty_probe = _StaticProbe(ClipboardSnapshot(change_count=1, text="", frontmost_app="Finder"))
+        done_events: list[dict[str, object]] = []
+        thinking_msgs: list[str] = []
+
+        # 1. Highlighted selection (AXSelectedText) without copying
+        res_sel = run_inline_prompt(
+            "Make this more concise",
+            probe=empty_probe,
+            gatekeeper=gate,
+            stitcher=stitcher,
+            router=router,
+            executor=executor,
+            selected_text="hey team can we maybe push the release by 1 day",
+            source_app_override="Slack",
+            on_thinking=thinking_msgs.append,
+            on_result=lambda d, a: done_events.append(format_done_event(d, a)),
+        )
+        self.assertTrue(res_sel["selected_text_attached"])
+        self.assertEqual(res_sel["source_app"], "Slack")
+        self.assertIn("Highlighted selection in Slack:", captured_events[-1].snapshot.text)
+        self.assertIn("Reading selection in Slack…", thinking_msgs[-1])
+        self.assertIn("Here is the polished multi-line response", str(done_events[-1].get("body")))
+
+        # 2. Drag & Drop onto the Owl (dropped file text + empty instruction defaults to analyze)
+        res_drop = run_inline_prompt(
+            "",
+            probe=empty_probe,
+            gatekeeper=gate,
+            stitcher=stitcher,
+            router=router,
+            executor=executor,
+            dropped_text="ERROR: database pool exhausted on port 5432",
+            dropped_label="server.log",
+            on_thinking=thinking_msgs.append,
+        )
+        self.assertTrue(res_drop["dropped_attached"])
+        self.assertIn("Dropped content (server.log):", captured_events[-1].snapshot.text)
+        self.assertEqual(thinking_msgs[-1], "Reading server.log…")
+
+        # 3. Zero-copy Screen Look (auto-detected from prompt or explicit toggle)
+        self.assertTrue(should_auto_capture_screen("What is on my screen right now?", has_explicit_context=False))
+        self.assertTrue(should_auto_capture_screen("Summarize this", has_explicit_context=False))
+        self.assertFalse(should_auto_capture_screen("Summarize this", has_explicit_context=True))
+
+        fake_screen_png = self.state_dir / "fake_screen.png"
+        fake_screen_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        res_screen = run_inline_prompt(
+            "What is on my screen right now?",
+            probe=empty_probe,
+            gatekeeper=gate,
+            stitcher=stitcher,
+            router=router,
+            executor=executor,
+            screen_capturer=lambda: str(fake_screen_png),
+            on_thinking=thinking_msgs.append,
+        )
+        self.assertTrue(res_screen["screen_image_captured"])
+        self.assertEqual(captured_events[-1].snapshot.image_path, str(fake_screen_png))
+        self.assertEqual(thinking_msgs[-1], "Looking at your screen…")
+
+        # 4. Time-Machine History Drawer loads recent actions with full reusable body
+        history = load_recent_history(self.state_dir, limit=10)
+        self.assertGreaterEqual(len(history), 3)
+        self.assertIn("Here is the polished multi-line response", history[0]["body"])
+        self.assertEqual(history[0]["intent"], "chat_reply")
 
 
 if __name__ == "__main__":

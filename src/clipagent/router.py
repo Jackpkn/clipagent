@@ -34,6 +34,7 @@ Rules:
 - Prefer "ignore" for normal code functions, random prose, or non-actionable snippets.
 - Use "issue_ticket" when the copy/screenshot is a crash stack trace, exception, runtime error, or bug report; write a clear issue title and markdown body with Error + Suspected Cause.
 - Use "chat_reply" when a chat message from Slack/WhatsApp/Messages/Discord/Teams needs an in-place chat reply rather than a formal email; write the ready-to-paste reply in `body` matching User Style Memory.
+- When Trigger Mode is "inline_prompt" and the user asks a question, requests a rewrite/translation/fix, or asks to summarize/explain a selection, dropped file, or screen image, use "chat_reply" and put the complete answer or rewritten text in `body` so the user can read or insert it directly.
 - Prefer "email_draft" for messages needing an email follow-up; use "email_send" ONLY when explicitly instructed to send an email right now.
 - For screenshots (event flyers, flight/meeting invites, invoices, action items), extract dates/titles into "calendar_event" or "todo_task".
 - Use Screenpipe context to resolve ambiguous pronouns/emails ("him", "her").
