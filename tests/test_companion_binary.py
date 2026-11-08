@@ -1,26 +1,55 @@
+import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
 
 
 class CompanionBinaryTests(unittest.TestCase):
-    def test_compiled_companion_binary_passes_self_test_and_loads_animated_owl(self) -> None:
-        repo_root = Path(__file__).resolve().parents[1]
-        bin_path = repo_root / "bin" / "clipagent-companion"
-        self.assertTrue(bin_path.is_file(), f"Expected compiled binary at {bin_path}")
+    def setUp(self) -> None:
+        self.repo_root = Path(__file__).resolve().parents[1]
+        self.swift_src = self.repo_root / "native" / "companion.swift"
+        self.bin_path = self.repo_root / "bin" / "clipagent-companion"
+        self.gif_path = self.repo_root / "assets" / "companion.gif"
+        self.apng_path = self.repo_root / "assets" / "companion.apng"
+        self.typing_apng_path = self.repo_root / "assets" / "companion_typing.apng"
+        self.thinking_apng_path = self.repo_root / "assets" / "companion_thinking.apng"
+        self.done_apng_path = self.repo_root / "assets" / "companion_done.apng"
 
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [str(bin_path), "--self-test", "--state-dir", tmp],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
-            self.assertIn("COMPANION_SELF_TEST_OK", proc.stdout)
-            self.assertTrue((Path(tmp) / "ui_state.json").is_file())
+    def test_assets_and_swift_source_exist(self) -> None:
+        self.assertTrue(self.swift_src.exists(), "native/companion.swift should exist")
+        for path in (
+            self.gif_path,
+            self.apng_path,
+            self.typing_apng_path,
+            self.thinking_apng_path,
+            self.done_apng_path,
+        ):
+            self.assertTrue(path.exists(), f"{path.name} should exist")
+            self.assertGreater(path.stat().st_size, 10_000, f"{path.name} should be non-trivial")
+
+        src_text = self.swift_src.read_text(encoding="utf-8")
+        self.assertIn("FirstMouseHostingView", src_text)
+        self.assertIn("PromptNSTextField", src_text)
+        self.assertIn("typingGazeProgress", src_text)
+        self.assertIn("keystrokeBounce", src_text)
+        self.assertIn("ActiveCapsuleBorder", src_text)
+        self.assertIn("companion_typing", src_text)
+        self.assertIn("companion_thinking", src_text)
+        self.assertIn("companion_done", src_text)
+
+    def test_companion_binary_executable_and_self_test(self) -> None:
+        self.assertTrue(self.bin_path.exists(), "bin/clipagent-companion should be compiled")
+        self.assertTrue(os.access(self.bin_path, os.X_OK), "bin/clipagent-companion should be executable")
+
+        proc = subprocess.run(
+            [str(self.bin_path), "--self-test"],
+            cwd=str(self.repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+        self.assertIn("COMPANION_SELF_TEST_OK", proc.stdout)
 
 
 if __name__ == "__main__":

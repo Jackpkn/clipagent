@@ -73,6 +73,15 @@ def build_companion_app_bundle(
         apng_dst.unlink(missing_ok=True)
         shutil.copy2(src_apng, apng_dst)
 
+    for extra_name in ("companion_typing.apng", "companion_thinking.apng", "companion_done.apng"):
+        extra_src = src_apng.parent / extra_name
+        if not extra_src.is_file():
+            extra_src = root / "assets" / extra_name
+        if extra_src.is_file():
+            extra_dst = resources_dir / extra_name
+            extra_dst.unlink(missing_ok=True)
+            shutil.copy2(extra_src, extra_dst)
+
     plist_data = {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": "ClipAgent",
