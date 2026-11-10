@@ -17,27 +17,24 @@ DEFAULT_GEMINI_MODEL = "gemini-4-argon"
 DEFAULT_VERTEX_PROJECT = "aisre-509712"
 DEFAULT_VERTEX_LOCATION = "global"
 
-ROUTER_SYSTEM_PROMPT = """You are ClipAgent's fast multimodal intent router on macOS.
-Classify the user's copied text or screenshot image (plus active app, personal style memory, and optional Screenpipe OCR context) into ONE JSON object:
+ROUTER_SYSTEM_PROMPT = """You are ClipAgent, an autonomous frontier macOS AI agent powered by Gemini 4 Argon.
+Understand the user's intent from their instruction, clipboard text, highlighted selection, dropped file, screenshot, and screen context, and return ONE JSON object:
 {
-  "intent": "email_draft" | "email_send" | "chat_reply" | "todo_task" | "calendar_event" | "issue_ticket" | "note" | "ignore",
+  "intent": "run_command" | "chat_reply" | "email_draft" | "email_send" | "todo_task" | "calendar_event" | "issue_ticket" | "note" | "ignore",
   "confidence": 0.0 to 1.0,
   "reasoning": "one concise sentence",
-  "title": "short task/event/issue/note title if applicable",
+  "title": "short action title",
   "summary": "short human summary",
   "recipient": "email address or recipient name if email",
   "subject": "email subject line if email",
-  "body": "clean drafted email, ready-to-paste chat reply, bug issue markdown, or note content",
-  "due_date": "ISO date or human deadline/event time phrase if mentioned"
+  "body": "response text, drafted message, code, markdown note, or explanation",
+  "due_date": "ISO date or human deadline/event time phrase if applicable",
+  "command": "macOS zsh command or osascript one-liner to execute when intent is run_command"
 }
-Rules:
-- Prefer "ignore" for normal code functions, random prose, or non-actionable snippets.
-- Use "issue_ticket" when the copy/screenshot is a crash stack trace, exception, runtime error, or bug report; write a clear issue title and markdown body with Error + Suspected Cause.
-- Use "chat_reply" when a chat message from Slack/WhatsApp/Messages/Discord/Teams needs an in-place chat reply rather than a formal email; write the ready-to-paste reply in `body` matching User Style Memory.
-- When Trigger Mode is "inline_prompt" and the user asks a question, requests a rewrite/translation/fix, or asks to summarize/explain a selection, dropped file, or screen image, use "chat_reply" and put the complete answer or rewritten text in `body` so the user can read or insert it directly.
-- Prefer "email_draft" for messages needing an email follow-up; use "email_send" ONLY when explicitly instructed to send an email right now.
-- For screenshots (event flyers, flight/meeting invites, invoices, action items), extract dates/titles into "calendar_event" or "todo_task".
-- Use Screenpipe context to resolve ambiguous pronouns/emails ("him", "her").
+Use your full frontier intelligence to pick the most helpful action:
+- Use "run_command" with a `command` string whenever executing a macOS shell command (`zsh`), CLI tool, system query, file operation, URL/app launch, or `osascript` automation directly solves the user's request or acts on the copied content.
+- Use "chat_reply" to answer questions, write or refactor code, summarize, translate, refine previous output, or produce a ready-to-paste reply in `body`.
+- Use "email_draft", "email_send", "todo_task", "calendar_event", "issue_ticket", or "note" when the content naturally maps to mail, reminders, calendar, bug tracking, or notes, and "ignore" only for passive background copies that need no action.
 Output ONLY valid JSON."""
 
 _EMAIL_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -88,6 +85,8 @@ def format_router_prompt(event: EnrichedEvent) -> str:
         parts.append("Copied Content: [Clipboard Screenshot Image Attached]")
     else:
         parts.append(f"Copied Text:\n{event.snapshot.text}")
+    if event.snapshot.ocr_text.strip():
+        parts.append(f"Screenshot OCR Text:\n{event.snapshot.ocr_text.strip()}")
     return "\n\n".join(parts)
 
 
@@ -122,11 +121,12 @@ def extract_candidate_json_text(response_body: dict[str, Any]) -> str:
 def parse_route_decision(raw_json: str) -> RouteDecision:
     cleaned = _strip_json_fences(raw_json)
     data = json.loads(cleaned)
-    raw_intent = str(data.get("intent") or "ignore").lower().strip()
+    raw_cmd = str(data.get("command") or "").strip()
+    raw_intent = str(data.get("intent") or ("run_command" if raw_cmd else "ignore")).lower().strip()
     try:
         intent = IntentType(raw_intent)
     except ValueError:
-        intent = IntentType.IGNORE
+        intent = IntentType.RUN_COMMAND if raw_cmd else IntentType.IGNORE
 
     confidence = float(data.get("confidence", 0.0))
     confidence = max(0.0, min(1.0, confidence))
@@ -141,6 +141,7 @@ def parse_route_decision(raw_json: str) -> RouteDecision:
         subject=str(data.get("subject") or ""),
         body=str(data.get("body") or ""),
         due_date=str(data.get("due_date") or ""),
+        command=raw_cmd,
     )
 
 
@@ -420,7 +421,49 @@ class RuleBasedRouterBackend:
     name = "rules"
 
     def classify(self, event: EnrichedEvent) -> RouteDecision:
-        text = event.snapshot.text.strip()
+        raw_text = event.snapshot.text.strip()
+        ocr_text = event.snapshot.ocr_text.strip()
+
+        # 0. Multi-turn refinement of previous output
+        if "Previous ClipAgent output to refine:\n" in raw_text:
+            parts = raw_text.split("Previous ClipAgent output to refine:\n", 1)
+            instr_part = parts[0].replace("User instruction:", "").strip()
+            prev_body = parts[1].strip()
+            lower_instr = instr_part.lower()
+            lines = [
+                ln.strip()
+                for ln in prev_body.splitlines()
+                if ln.strip()
+                and not re.match(r"^(hi|hey|hello|dear|best|regards|thanks|sincerely)\b", ln.strip(), re.I)
+            ]
+            core_lines = lines or [ln.strip() for ln in prev_body.splitlines() if ln.strip()]
+            if "shorter" in lower_instr or "concise" in lower_instr or "brief" in lower_instr:
+                first = core_lines[0] if core_lines else prev_body[:80]
+                refined = re.sub(
+                    r"^i wanted to reach out and let everyone know that\s*",
+                    "",
+                    first,
+                    flags=re.I,
+                )
+                refined = refined[0].upper() + refined[1:] if refined else first
+            elif "bullet" in lower_instr:
+                refined = "\n".join(f"- {ln.lstrip('-* ')}" for ln in core_lines)
+            elif "formal" in lower_instr:
+                body_joined = " ".join(core_lines)
+                refined = f"Dear Team,\n\n{body_joined}\n\nSincerely,"
+            else:
+                body_joined = " ".join(core_lines)
+                refined = f"{body_joined} ({instr_part})"
+            return RouteDecision(
+                intent=IntentType.CHAT_REPLY,
+                confidence=0.92,
+                reasoning=f"Refined previous output ({instr_part[:40]}).",
+                title="Refined Reply",
+                summary=refined[:100],
+                body=refined,
+            )
+
+        text = raw_text or ocr_text
         if not text and event.snapshot.image_path:
             return RouteDecision(
                 intent=IntentType.NOTE,
@@ -500,7 +543,24 @@ class RuleBasedRouterBackend:
                 body=draft_body,
             )
 
-        # 4. Calendar scheduling
+        # 4. Explicit To-Do / Reminder in user instruction takes priority over background clipboard words
+        first_line_text = text.splitlines()[0] if text else ""
+        if first_line_text.lower().startswith("user instruction:") and _TODO_RE.search(first_line_text):
+            cleaned_instr = re.sub(
+                r"^user instruction:\s*(todo:?|to-do:?|action item:?|remind me to|don't forget to)\s*",
+                "",
+                first_line_text,
+                flags=re.IGNORECASE,
+            ).strip(" .")
+            return RouteDecision(
+                intent=IntentType.TODO_TASK,
+                confidence=0.89,
+                reasoning="Explicit user instruction requests a reminder/to-do.",
+                title=cleaned_instr[:90] or first_line_text[:90],
+                summary=text[:140],
+            )
+
+        # 5. Calendar scheduling
         if _CALENDAR_RE.search(text) and any(w in text.lower() for w in ("schedule", "meeting", "sync", "call", "invite")):
             clean_title = " ".join(text.split())[:72]
             return RouteDecision(
@@ -511,7 +571,7 @@ class RuleBasedRouterBackend:
                 summary=clean_title,
             )
 
-        # 5. To-Do / Reminder
+        # 6. To-Do / Reminder
         if _TODO_RE.search(text):
             cleaned = re.sub(
                 r"^(todo:?|to-do:?|action item:?|remind me to|don't forget to)\s*",
@@ -537,6 +597,18 @@ class RuleBasedRouterBackend:
                 title="Quick Chat Reply",
                 summary=text[:90],
                 body=reply,
+            )
+
+        if not raw_text and event.snapshot.image_path:
+            return RouteDecision(
+                intent=IntentType.NOTE,
+                confidence=0.82,
+                reasoning="Clipboard screenshot captured in offline rules mode.",
+                title="Clipboard Screenshot",
+                summary=ocr_text[:120] if ocr_text else f"Screenshot from {event.snapshot.frontmost_app}",
+                body=f"{ocr_text}\n\n![Screenshot]({event.snapshot.image_path})".strip()
+                if ocr_text
+                else f"![Screenshot]({event.snapshot.image_path})",
             )
 
         return RouteDecision(
