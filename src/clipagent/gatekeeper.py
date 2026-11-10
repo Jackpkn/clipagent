@@ -84,6 +84,13 @@ class Gatekeeper:
         text = snapshot.text.strip()
         if not text:
             if snapshot.image_path:
+                ocr = snapshot.ocr_text.strip()
+                if ocr:
+                    if _OTP_PATTERN.match(ocr):
+                        return GateVerdict(allowed=False, reason="otp_code")
+                    for pattern in _SECRET_PATTERNS:
+                        if pattern.search(ocr):
+                            return GateVerdict(allowed=False, reason="secret_detected")
                 img_hash = _image_digest(snapshot.image_path)
                 if not allow_duplicate and img_hash == self._last_allowed_hash:
                     return GateVerdict(allowed=False, reason="duplicate")
