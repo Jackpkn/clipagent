@@ -40,6 +40,15 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertIn("companion_typing", src_text)
         self.assertIn("companion_thinking", src_text)
         self.assertIn("companion_done", src_text)
+        self.assertIn("QuickActionChip", src_text)
+        self.assertIn("submitRefinement", src_text)
+        self.assertIn("VoiceDictationController", src_text)
+        self.assertIn("historySearchQuery", src_text)
+        self.assertIn("togglePinHistoryItem", src_text)
+
+        probe_src = (self.repo_root / "native" / "clipprobe.swift").read_text(encoding="utf-8")
+        self.assertIn("VNRecognizeTextRequest", probe_src)
+        self.assertIn("ocr_text", probe_src)
 
     def test_companion_binary_executable_and_self_test(self) -> None:
         self.assertTrue(self.bin_path.exists(), "bin/clipagent-companion should be compiled")

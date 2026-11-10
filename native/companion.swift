@@ -1,10 +1,12 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
 import Carbon
 import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import Speech
 import SwiftUI
 
 // MARK: - Persisted UI State (~/.clipagent/ui_state.json)
@@ -169,7 +171,7 @@ struct DoneResultItem: Equatable {
 
     var hasExpandableCard: Bool {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && (trimmed.count > 44 || trimmed.contains("\n") || status == "copied_chat_reply" || status == "saved_note")
+        return !trimmed.isEmpty && (trimmed.count > 44 || trimmed.contains("\n") || status == "copied_chat_reply" || status == "saved_note" || status == "executed_command")
     }
 }
 
@@ -179,6 +181,103 @@ struct HistoryEntryItem: Equatable, Identifiable {
     let subtitle: String
     let body: String
     let intent: String
+    var pinned: Bool = false
+}
+
+struct QuickActionChip: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let instruction: String
+    let icon: String
+}
+
+// MARK: - Push-to-Talk Voice Dictation Controller
+
+final class VoiceDictationController: @unchecked Sendable {
+    private let audioEngine = AVAudioEngine()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private(set) var isListening: Bool = false
+
+    func startDictation(
+        onTranscript: @escaping @MainActor (String) -> Void,
+        onFinished: @escaping @MainActor () -> Void
+    ) {
+        guard !isListening else {
+            stopDictation()
+            Task { @MainActor in onFinished() }
+            return
+        }
+        guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
+            Task { @MainActor in onFinished() }
+            return
+        }
+        let authStatus = SFSpeechRecognizer.authorizationStatus()
+        if authStatus == .notDetermined {
+            SFSpeechRecognizer.requestAuthorization { [weak self] newStatus in
+                if newStatus == .authorized {
+                    Task { @MainActor in
+                        self?.startDictation(onTranscript: onTranscript, onFinished: onFinished)
+                    }
+                } else {
+                    Task { @MainActor in onFinished() }
+                }
+            }
+            return
+        }
+        guard authStatus == .authorized else {
+            Task { @MainActor in onFinished() }
+            return
+        }
+        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
+            Task { @MainActor in onFinished() }
+            return
+        }
+        do {
+            let req = SFSpeechAudioBufferRecognitionRequest()
+            req.shouldReportPartialResults = true
+            self.recognitionRequest = req
+
+            let inputNode = audioEngine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
+                req.append(buffer)
+            }
+            audioEngine.prepare()
+            try audioEngine.start()
+            isListening = true
+
+            recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
+                if let res = result {
+                    let transcript = res.bestTranscription.formattedString
+                    Task { @MainActor in
+                        onTranscript(transcript)
+                    }
+                }
+                if error != nil || (result?.isFinal ?? false) {
+                    Task { @MainActor in
+                        self?.stopDictation()
+                        onFinished()
+                    }
+                }
+            }
+        } catch {
+            stopDictation()
+            Task { @MainActor in onFinished() }
+        }
+    }
+
+    func stopDictation() {
+        guard isListening else { return }
+        isListening = false
+        audioEngine.stop()
+        audioEngine.inputNode.removeTap(onBus: 0)
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
 }
 
 enum CapsuleMode: Equatable {
@@ -217,6 +316,14 @@ final class CompanionViewModel: ObservableObject {
     @Published var copiedFeedback: Bool = false
     @Published var serverHistory: [HistoryEntryItem] = []
     @Published var localClipboardHistory: [HistoryEntryItem] = []
+    @Published var historySearchQuery: String = ""
+    @Published var pinnedItemIDs: Set<String> = []
+
+    // Multi-turn Refinement & Voice Dictation
+    @Published var refineText: String = ""
+    @Published var isListeningVoice: Bool = false
+    @Published var wasVoiceInput: Bool = false
+    let voiceController = VoiceDictationController()
 
     var sendCommand: (([String: Any]) -> Void)?
     var onPromptEntered: (() -> Void)?
@@ -230,6 +337,9 @@ final class CompanionViewModel: ObservableObject {
     private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
 
     var owlMood: OwlMood {
+        if isListeningVoice {
+            return .attentive
+        }
         if isDropTargeted {
             return .typing
         }
@@ -245,6 +355,39 @@ final class CompanionViewModel: ObservableObject {
         case .done:
             return .happy
         }
+    }
+
+    var quickActionChips: [QuickActionChip] {
+        let hasImage = !droppedImagePath.isEmpty || includeScreen || clipboardBadge == "Screenshot"
+        let activeText = (!selectedText.isEmpty ? selectedText : (!droppedText.isEmpty ? droppedText : (NSPasteboard.general.string(forType: .string) ?? ""))).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if hasImage && activeText.isEmpty {
+            return [
+                QuickActionChip(id: "qa-ocr", label: "Extract Text", instruction: "Extract all text and key details from this image", icon: "doc.text.viewfinder"),
+                QuickActionChip(id: "qa-sum", label: "Summarize", instruction: "Summarize the key points in this screenshot", icon: "sparkles"),
+                QuickActionChip(id: "qa-todo", label: "Create Task", instruction: "Create a reminder task from this screenshot", icon: "checkmark.circle"),
+            ]
+        }
+        if activeText.contains("Traceback") || activeText.contains("Error:") || activeText.contains("Exception") || activeText.contains("PANIC") {
+            return [
+                QuickActionChip(id: "qa-err", label: "Explain Error", instruction: "Explain the root cause of this error and how to fix it", icon: "stethoscope"),
+                QuickActionChip(id: "qa-bug", label: "Open Issue", instruction: "Create a bug report issue ticket for this crash", icon: "ladybug"),
+                QuickActionChip(id: "qa-fix", label: "Suggest Fix", instruction: "Write the code fix for this stack trace", icon: "wrench.and.screwdriver"),
+            ]
+        }
+        if activeText.contains("func ") || activeText.contains("def ") || activeText.contains("class ") || activeText.contains("const ") {
+            return [
+                QuickActionChip(id: "qa-code", label: "Explain Code", instruction: "Explain what this code does concisely", icon: "chevron.left.forwardslash.chevron.right"),
+                QuickActionChip(id: "qa-ref", label: "Refactor", instruction: "Refactor and clean up this code", icon: "wand.and.stars"),
+                QuickActionChip(id: "qa-bugs", label: "Find Bugs", instruction: "Check this code for edge cases or bugs", icon: "ant"),
+            ]
+        }
+        return [
+            QuickActionChip(id: "qa-reply", label: "Draft Reply", instruction: "Write a concise, natural reply to this message", icon: "bubble.left.and.bubble.right"),
+            QuickActionChip(id: "qa-sum", label: "Summarize", instruction: "Summarize this into key bullet points", icon: "list.bullet"),
+            QuickActionChip(id: "qa-gram", label: "Fix Grammar", instruction: "Polish and fix grammar while keeping the tone natural", icon: "text.badge.checkmark"),
+            QuickActionChip(id: "qa-short", label: "Make Shorter", instruction: "Rewrite this to be much shorter and more direct", icon: "arrow.down.right.and.arrow.up.left"),
+        ]
     }
 
     var isExpandedSurface: Bool {
@@ -270,14 +413,32 @@ final class CompanionViewModel: ObservableObject {
     var combinedHistoryItems: [HistoryEntryItem] {
         var merged: [HistoryEntryItem] = []
         var seenBodies = Set<String>()
-        for item in localClipboardHistory + serverHistory {
-            let key = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        for rawItem in serverHistory + localClipboardHistory {
+            let key = rawItem.body.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty, !seenBodies.contains(key) else { continue }
             seenBodies.insert(key)
+            var item = rawItem
+            if pinnedItemIDs.contains(item.id) {
+                item.pinned = true
+            }
             merged.append(item)
-            if merged.count >= 12 { break }
         }
-        return merged
+        merged.sort { a, b in
+            if a.pinned != b.pinned {
+                return a.pinned && !b.pinned
+            }
+            return false
+        }
+        let query = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !query.isEmpty {
+            merged = merged.filter {
+                $0.title.lowercased().contains(query)
+                    || $0.subtitle.lowercased().contains(query)
+                    || $0.body.lowercased().contains(query)
+                    || $0.intent.lowercased().contains(query)
+            }
+        }
+        return Array(merged.prefix(12))
     }
 
     func pollLocalClipboardSnapshot() {
@@ -374,6 +535,9 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func closePrompt() {
+        voiceController.stopDictation()
+        isListeningVoice = false
+        wasVoiceInput = false
         promptText = ""
         keystrokeBounce = 0.0
         includeScreen = false
@@ -387,6 +551,81 @@ final class CompanionViewModel: ObservableObject {
         onPromptExited?()
     }
 
+    func toggleVoiceDictation() {
+        if isListeningVoice {
+            voiceController.stopDictation()
+            isListeningVoice = false
+            return
+        }
+        if case .prompt = mode {
+            // Already in prompt
+        } else {
+            openPrompt(preserveAttachments: true)
+        }
+        isListeningVoice = true
+        wasVoiceInput = true
+        voiceController.startDictation(
+            onTranscript: { [weak self] text in
+                self?.promptText = text
+                self?.noteKeystroke()
+            },
+            onFinished: { [weak self] in
+                self?.isListeningVoice = false
+            }
+        )
+    }
+
+    func runQuickAction(_ chip: QuickActionChip) {
+        promptText = chip.instruction
+        submitPrompt()
+    }
+
+    func submitRefinement(_ instruction: String, previousOutput: String) {
+        let cleanInstr = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrev = previousOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanInstr.isEmpty, !cleanPrev.isEmpty else { return }
+        autoCollapseTask?.cancel()
+        refineText = ""
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            mode = .thinking("Refining response…")
+        }
+        sendCommand?([
+            "type": "refine_submit",
+            "instruction": cleanInstr,
+            "previous_output": cleanPrev,
+            "source_app": selectedSourceApp,
+        ])
+    }
+
+    func togglePinHistoryItem(_ item: HistoryEntryItem) {
+        let nowPinned: Bool
+        if pinnedItemIDs.contains(item.id) || item.pinned {
+            pinnedItemIDs.remove(item.id)
+            nowPinned = false
+        } else {
+            pinnedItemIDs.insert(item.id)
+            nowPinned = true
+        }
+        for idx in serverHistory.indices where serverHistory[idx].id == item.id {
+            serverHistory[idx].pinned = nowPinned
+        }
+        for idx in localClipboardHistory.indices where localClipboardHistory[idx].id == item.id {
+            localClipboardHistory[idx].pinned = nowPinned
+        }
+        sendCommand?([
+            "type": "pin_toggle",
+            "item_id": item.id,
+            "pin": nowPinned,
+            "item": [
+                "id": item.id,
+                "title": item.title,
+                "subtitle": item.subtitle,
+                "body": item.body,
+                "intent": item.intent,
+            ],
+        ])
+    }
+
     func togglePrompt() {
         if case .prompt = mode {
             closePrompt()
@@ -398,6 +637,7 @@ final class CompanionViewModel: ObservableObject {
     func openHistoryDrawer() {
         autoCollapseTask?.cancel()
         pollLocalClipboardSnapshot()
+        onPromptEntered?()
         sendCommand?(["type": "history_request"])
         withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
             mode = .history
@@ -409,6 +649,7 @@ final class CompanionViewModel: ObservableObject {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                 mode = .idle
             }
+            onPromptExited?()
         } else {
             openHistoryDrawer()
         }
@@ -452,6 +693,7 @@ final class CompanionViewModel: ObservableObject {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             mode = .idle
         }
+        onPromptExited?()
     }
 
     func submitPrompt() {
@@ -468,7 +710,11 @@ final class CompanionViewModel: ObservableObject {
         let sentDroppedLbl = droppedLabel
         let sentScreen = includeScreen
         let sentApp = selectedSourceApp
+        let sentVoice = wasVoiceInput
 
+        voiceController.stopDictation()
+        isListeningVoice = false
+        wasVoiceInput = false
         promptText = ""
         keystrokeBounce = 0.0
         includeScreen = false
@@ -477,7 +723,9 @@ final class CompanionViewModel: ObservableObject {
         onPromptExited?()
 
         let thinkingLabel: String
-        if !sentDroppedImg.isEmpty {
+        if sentVoice {
+            thinkingLabel = "Processing voice command…"
+        } else if !sentDroppedImg.isEmpty {
             thinkingLabel = "Inspecting \(sentDroppedLbl.isEmpty ? "dropped image" : sentDroppedLbl)…"
         } else if sentScreen {
             thinkingLabel = "Looking at your screen…"
@@ -501,6 +749,7 @@ final class CompanionViewModel: ObservableObject {
             "dropped_label": sentDroppedLbl,
             "include_screen": sentScreen,
             "source_app": sentApp,
+            "is_voice": sentVoice,
         ])
     }
 
@@ -564,8 +813,12 @@ final class CompanionViewModel: ObservableObject {
                     let subtitle = (dict["subtitle"] as? String) ?? ""
                     let body = (dict["body"] as? String) ?? ""
                     let intent = (dict["intent"] as? String) ?? "note"
+                    let isPinned = (dict["pinned"] as? Bool) ?? false
+                    if isPinned {
+                        self.pinnedItemIDs.insert(id)
+                    }
                     guard !title.isEmpty || !body.isEmpty else { return nil }
-                    return HistoryEntryItem(id: id, title: title, subtitle: subtitle, body: body, intent: intent)
+                    return HistoryEntryItem(id: id, title: title, subtitle: subtitle, body: body, intent: intent, pinned: isPinned)
                 }
             }
         case "thinking":
@@ -891,135 +1144,206 @@ struct CapsuleIconButton: View {
     }
 }
 
+struct QuickActionChipsRow: View {
+    @ObservedObject var viewModel: CompanionViewModel
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(viewModel.quickActionChips) { chip in
+                    Button(action: {
+                        viewModel.runQuickAction(chip)
+                    }) {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: chip.icon)
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(chip.label)
+                                .font(.system(size: 10.2, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.88))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.09))
+                                .overlay(
+                                    Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .frame(height: 24)
+    }
+}
+
 struct PromptInputRow: View {
     @ObservedObject var viewModel: CompanionViewModel
 
     var body: some View {
-        HStack(spacing: 6) {
-            // Feature 2: 1-Click "Look at My Screen" toggle chip
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    viewModel.includeScreen.toggle()
-                }
-            }) {
-                HStack(spacing: 3) {
-                    Image(systemName: viewModel.includeScreen ? "eye.fill" : "eye")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    if viewModel.includeScreen {
-                        Text("Screen")
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                }
-                .foregroundStyle(
-                    viewModel.includeScreen
-                        ? Color(red: 0.34, green: 0.94, blue: 0.82)
-                        : Color.white.opacity(0.65)
-                )
-                .padding(.horizontal, viewModel.includeScreen ? 7 : 6)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule().fill(
-                        viewModel.includeScreen
-                            ? Color(red: 0.20, green: 0.78, blue: 0.68).opacity(0.26)
-                            : Color.white.opacity(0.08)
-                    )
-                )
-            }
-            .buttonStyle(.plain)
-            .help("Look at active screen window (zero-copy vision)")
+        VStack(spacing: 4) {
+            QuickActionChipsRow(viewModel: viewModel)
+                .padding(.top, 5)
 
-            // Feature 1: Dropped File / Image / Snippet pill
-            if !viewModel.droppedLabel.isEmpty {
-                HStack(spacing: 3) {
-                    Image(systemName: viewModel.droppedImagePath.isEmpty ? "doc.fill" : "photo.fill")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text(String(viewModel.droppedLabel.prefix(12)))
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                    Button(action: { viewModel.clearDroppedAttachment() }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .bold))
+            HStack(spacing: 6) {
+                // Feature 2: 1-Click "Look at My Screen" toggle chip
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewModel.includeScreen.toggle()
                     }
-                    .buttonStyle(.plain)
-                }
-                .foregroundStyle(Color(red: 0.98, green: 0.84, blue: 0.48))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color(red: 0.95, green: 0.68, blue: 0.20).opacity(0.24)))
-            } else if !viewModel.selectedText.isEmpty {
-                // Feature 5: Highlighted Selection pill (AXSelectedText)
-                HStack(spacing: 3) {
-                    Image(systemName: "selection.pin.in.out")
-                        .font(.system(size: 9.5, weight: .semibold))
-                    Text("Selection")
-                        .font(.system(size: 10, weight: .semibold))
-                    Button(action: { viewModel.clearSelectionAttachment() }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .bold))
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: viewModel.includeScreen ? "eye.fill" : "eye")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        if viewModel.includeScreen {
+                            Text("Screen")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .foregroundStyle(
+                        viewModel.includeScreen
+                            ? Color(red: 0.34, green: 0.94, blue: 0.82)
+                            : Color.white.opacity(0.65)
+                    )
+                    .padding(.horizontal, viewModel.includeScreen ? 7 : 6)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(
+                            viewModel.includeScreen
+                                ? Color(red: 0.20, green: 0.78, blue: 0.68).opacity(0.26)
+                                : Color.white.opacity(0.08)
+                        )
+                    )
                 }
-                .foregroundStyle(Color(red: 0.84, green: 0.68, blue: 1.0))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color(red: 0.66, green: 0.42, blue: 1.0).opacity(0.24)))
-            } else if let badge = viewModel.clipboardBadge {
-                Text(badge)
-                    .font(.system(size: 10.0, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.76, green: 0.82, blue: 1.0))
+                .buttonStyle(.plain)
+                .help("Look at active screen window (zero-copy vision)")
+
+                // Voice Push-to-Talk Mic Button
+                Button(action: {
+                    viewModel.toggleVoiceDictation()
+                }) {
+                    Image(systemName: viewModel.isListeningVoice ? "waveform.circle.fill" : "mic.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(
+                            viewModel.isListeningVoice
+                                ? Color(red: 1.0, green: 0.42, blue: 0.48)
+                                : Color.white.opacity(0.68)
+                        )
+                        .frame(width: 24, height: 22)
+                        .background(
+                            Capsule().fill(
+                                viewModel.isListeningVoice
+                                    ? Color(red: 1.0, green: 0.32, blue: 0.42).opacity(0.24)
+                                    : Color.white.opacity(0.08)
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Voice command dictation")
+
+                // Feature 1: Dropped File / Image / Snippet pill
+                if !viewModel.droppedLabel.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: viewModel.droppedImagePath.isEmpty ? "doc.fill" : "photo.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(String(viewModel.droppedLabel.prefix(12)))
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                        Button(action: { viewModel.clearDroppedAttachment() }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundStyle(Color(red: 0.98, green: 0.84, blue: 0.48))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(
-                        Capsule()
-                            .fill(Color(red: 0.42, green: 0.52, blue: 1.0).opacity(0.22))
-                    )
-            }
+                    .background(Capsule().fill(Color(red: 0.95, green: 0.68, blue: 0.20).opacity(0.24)))
+                } else if !viewModel.selectedText.isEmpty {
+                    // Feature 5: Highlighted Selection pill (AXSelectedText)
+                    HStack(spacing: 3) {
+                        Image(systemName: "selection.pin.in.out")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Selection")
+                            .font(.system(size: 10, weight: .semibold))
+                        Button(action: { viewModel.clearSelectionAttachment() }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundStyle(Color(red: 0.84, green: 0.68, blue: 1.0))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color(red: 0.66, green: 0.42, blue: 1.0).opacity(0.24)))
+                } else if let badge = viewModel.clipboardBadge {
+                    Text(badge)
+                        .font(.system(size: 10.0, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.76, green: 0.82, blue: 1.0))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.42, green: 0.52, blue: 1.0).opacity(0.22))
+                        )
+                }
 
-            PromptNSTextField(
-                text: $viewModel.promptText,
-                focusTrigger: viewModel.promptFocusTrigger,
-                onKeystroke: { viewModel.noteKeystroke() },
-                onSubmit: { viewModel.submitPrompt() },
-                onCancel: { viewModel.closePrompt() },
-                onUpArrowInEmpty: { viewModel.openHistoryDrawer() }
-            )
-            .frame(height: 22)
+                PromptNSTextField(
+                    text: $viewModel.promptText,
+                    focusTrigger: viewModel.promptFocusTrigger,
+                    onKeystroke: { viewModel.noteKeystroke() },
+                    onSubmit: { viewModel.submitPrompt() },
+                    onCancel: { viewModel.closePrompt() },
+                    onUpArrowInEmpty: { viewModel.openHistoryDrawer() }
+                )
+                .frame(height: 22)
 
-            let canSend = !viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !viewModel.droppedLabel.isEmpty
-                || !viewModel.selectedText.isEmpty
-                || viewModel.includeScreen
+                let canSend = !viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !viewModel.droppedLabel.isEmpty
+                    || !viewModel.selectedText.isEmpty
+                    || viewModel.includeScreen
 
-            if canSend {
-                Button(action: { viewModel.submitPrompt() }) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                if canSend {
+                    Button(action: { viewModel.submitPrompt() }) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: { viewModel.closePrompt() }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
                 }
                 .buttonStyle(.plain)
             }
-
-            Button(action: { viewModel.closePrompt() }) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.55))
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(Color.white.opacity(0.10)))
-            }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 11)
+            .padding(.bottom, 5)
         }
-        .padding(.horizontal, 11)
-        .frame(width: 372, height: 48)
+        .frame(width: 376, height: 74)
     }
 }
 
-// Feature 4: Expandable Frosted-Glass Response Card with 1-Click Insert & Copy
+// Feature 4: Expandable Frosted-Glass Response Card with 1-Click Insert, Copy & Multi-Turn Refinement
 struct ExpandedDoneCardView: View {
     @ObservedObject var viewModel: CompanionViewModel
     let info: DoneResultItem
 
+    private let refinePresets: [(String, String)] = [
+        ("Shorter", "Make it shorter and more concise"),
+        ("More Formal", "Rewrite in a more formal, professional tone"),
+        ("Bullet Points", "Format this into clear bullet points"),
+    ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
                 Image(
                     systemName: info.status == "error"
@@ -1110,10 +1434,60 @@ struct ExpandedDoneCardView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.black.opacity(0.24))
             )
+
+            // In-Place Multi-Turn Refinement Row
+            HStack(spacing: 5) {
+                ForEach(refinePresets, id: \.0) { label, instr in
+                    Button(action: {
+                        viewModel.submitRefinement(instr, previousOutput: info.body)
+                    }) {
+                        Text(label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.84))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                TextField("Refine…", text: $viewModel.refineText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.94))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule().fill(Color.black.opacity(0.22))
+                    )
+                    .simultaneousGesture(
+                        TapGesture().onEnded {
+                            viewModel.cancelAutoCollapse()
+                            viewModel.onPromptEntered?()
+                        }
+                    )
+                    .onChange(of: viewModel.refineText) { _, _ in
+                        viewModel.cancelAutoCollapse()
+                    }
+                    .onSubmit {
+                        viewModel.submitRefinement(viewModel.refineText, previousOutput: info.body)
+                    }
+
+                if !viewModel.refineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(action: {
+                        viewModel.submitRefinement(viewModel.refineText, previousOutput: info.body)
+                    }) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(width: 376, height: 158)
+        .padding(.vertical, 10)
+        .frame(width: 382, height: 188)
         .onHover { hovering in
             if hovering {
                 viewModel.cancelAutoCollapse()
@@ -1122,24 +1496,38 @@ struct ExpandedDoneCardView: View {
     }
 }
 
-// Feature 6: Time-Machine Clipboard & Action History Drawer
+// Feature 6: Time-Machine Clipboard & Action History Drawer with Live Search & Pinning
 struct HistoryDrawerView: View {
     @ObservedObject var viewModel: CompanionViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color(red: 0.64, green: 0.72, blue: 1.0))
-                Text("Time-Machine History")
-                    .font(.system(size: 12.5, weight: .semibold))
+                Text("Time-Machine")
+                    .font(.system(size: 12.2, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.95))
-                Spacer()
+
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.50))
+                    TextField("Search…", text: $viewModel.historySearchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.94))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(Color.black.opacity(0.24)))
+
                 Button(action: {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                         viewModel.mode = .idle
                     }
+                    viewModel.onPromptExited?()
                 }) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10.5, weight: .bold))
@@ -1153,7 +1541,7 @@ struct HistoryDrawerView: View {
             let items = viewModel.combinedHistoryItems
             if items.isEmpty {
                 VStack(spacing: 4) {
-                    Text("No history items yet")
+                    Text(viewModel.historySearchQuery.isEmpty ? "No history items yet" : "No matching history items")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.62))
                     Text("Copy text, drop a file on the owl, or ask in ✎")
@@ -1165,7 +1553,7 @@ struct HistoryDrawerView: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(spacing: 5) {
                         ForEach(items) { item in
-                            HStack(spacing: 8) {
+                            HStack(spacing: 7) {
                                 Image(systemName: iconForIntent(item.intent))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(Color(red: 0.68, green: 0.76, blue: 1.0))
@@ -1182,6 +1570,22 @@ struct HistoryDrawerView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 4)
+
+                                Button(action: {
+                                    viewModel.togglePinHistoryItem(item)
+                                }) {
+                                    Image(systemName: item.pinned ? "pin.fill" : "pin")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(
+                                            item.pinned
+                                                ? Color(red: 0.98, green: 0.80, blue: 0.34)
+                                                : Color.white.opacity(0.52)
+                                        )
+                                        .frame(width: 22, height: 22)
+                                        .background(Circle().fill(Color.white.opacity(item.pinned ? 0.16 : 0.07)))
+                                }
+                                .buttonStyle(.plain)
+                                .help(item.pinned ? "Unpin item" : "Pin to top")
 
                                 Button(action: {
                                     viewModel.useHistoryItemInPrompt(item)
@@ -1211,7 +1615,7 @@ struct HistoryDrawerView: View {
                             .padding(.vertical, 6)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.white.opacity(0.06))
+                                    .fill(Color.white.opacity(item.pinned ? 0.11 : 0.06))
                             )
                         }
                     }
@@ -1220,7 +1624,7 @@ struct HistoryDrawerView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .frame(width: 376, height: 168)
+        .frame(width: 382, height: 178)
     }
 
     private func iconForIntent(_ intent: String) -> String {
@@ -1231,6 +1635,7 @@ struct HistoryDrawerView: View {
         case "calendar_event": return "calendar"
         case "todo_task": return "checkmark.circle.fill"
         case "issue_ticket": return "ladybug.fill"
+        case "run_command": return "terminal.fill"
         default: return "note.text"
         }
     }
@@ -1289,7 +1694,7 @@ struct FloatingCompanionView: View {
                 .contextMenu { companionContextMenu }
         }
         .padding(.bottom, 14)
-        .frame(width: 396, height: 320, alignment: .bottom)
+        .frame(width: 396, height: 348, alignment: .bottom)
     }
 
     private var owlScale: CGFloat {
@@ -1999,7 +2404,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
     }
 
     private func setupFloatingPanel(persisted: CompanionUIState) {
-        let panelSize = NSSize(width: 396, height: 320)
+        let panelSize = NSSize(width: 396, height: 348)
         let defaultOrigin: NSPoint = {
             let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let capsuleHalf = 81.0
@@ -2148,6 +2553,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
 struct CompanionCLIOptions {
     var selfTest: Bool = false
     var noSpawn: Bool = false
+    var hasExplicitStateDir: Bool = false
     var stateDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".clipagent")
     var clipagentBin: String? = nil
 
@@ -2166,6 +2572,7 @@ struct CompanionCLIOptions {
                     idx += 1
                     let expanded = (args[idx] as NSString).expandingTildeInPath
                     opts.stateDir = URL(fileURLWithPath: expanded)
+                    opts.hasExplicitStateDir = true
                 }
             case "--clipagent-bin":
                 if idx + 1 < args.count {
@@ -2184,14 +2591,23 @@ struct CompanionCLIOptions {
 let cliOpts = CompanionCLIOptions.parse(CommandLine.arguments)
 
 if cliOpts.selfTest {
-    let store = UIStateStore(stateDir: cliOpts.stateDir)
+    let testStateDir = cliOpts.hasExplicitStateDir
+        ? cliOpts.stateDir
+        : URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("clipagent-selftest-\(ProcessInfo.processInfo.processIdentifier)")
+    defer {
+        if !cliOpts.hasExplicitStateDir {
+            try? FileManager.default.removeItem(at: testStateDir)
+        }
+    }
+    let store = UIStateStore(stateDir: testStateDir)
     store.save(CompanionUIState(x: 1120.0, y: 42.0, showOwl: true))
     let loaded = store.load()
     guard loaded.x == 1120.0, loaded.y == 42.0, loaded.showOwl == true else {
         fputs("UIStateStore roundtrip failed\n", stderr)
         exit(1)
     }
-    let set = resolveCompanionAnimationSet(stateDir: cliOpts.stateDir)
+    let set = resolveCompanionAnimationSet(stateDir: testStateDir)
     guard let animURL = set.idle,
           let src = CGImageSourceCreateWithURL(animURL as CFURL, nil) else {
         fputs("Failed to resolve or read companion animation asset\n", stderr)
