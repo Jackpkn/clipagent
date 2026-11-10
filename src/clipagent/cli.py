@@ -24,8 +24,10 @@ from clipagent.companion_ipc import (
     CompanionIPCServer,
     format_done_event,
     load_recent_history,
+    pin_history_item,
     run_clipboard_now,
     run_inline_prompt,
+    unpin_history_item,
 )
 from clipagent.contacts import ContactResolver
 from clipagent.context import ScreenpipeContextStitcher
@@ -89,6 +91,8 @@ def _resolve_runtime_settings(
     issue_flag: str | None = None,
     github_repo_flag: str | None = None,
     linear_team_flag: str | None = None,
+    note_flag: str | None = None,
+    obsidian_vault_flag: str | None = None,
 ) -> dict[str, Any]:
     cfg = load_user_settings(state_dir)
     email_t = (
@@ -106,6 +110,11 @@ def _resolve_runtime_settings(
         if issue_flag and issue_flag != "auto"
         else (os.environ.get("CLIPAGENT_ISSUE_TARGET") or cfg["issue_target"])
     )
+    note_t = (
+        note_flag
+        if note_flag and note_flag != "auto"
+        else (os.environ.get("CLIPAGENT_NOTE_TARGET") or cfg.get("note_target", "markdown"))
+    )
     gh_repo = (
         github_repo_flag
         if github_repo_flag is not None
@@ -116,12 +125,19 @@ def _resolve_runtime_settings(
         if linear_team_flag is not None
         else (os.environ.get("CLIPAGENT_LINEAR_TEAM") or cfg["linear_team"])
     )
+    obs_vault = (
+        obsidian_vault_flag
+        if obsidian_vault_flag is not None
+        else (os.environ.get("CLIPAGENT_OBSIDIAN_VAULT") or cfg.get("obsidian_vault", ""))
+    )
     return {
         "email_target": email_t,
         "calendar_target": cal_t,
         "issue_target": issue_t,
+        "note_target": note_t,
         "github_repo": gh_repo,
         "linear_team": lin_team,
+        "obsidian_vault": obs_vault,
         "paused": bool(cfg["paused"]),
     }
 
@@ -147,6 +163,8 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
         "email_target": rt["email_target"],
         "calendar_target": rt["calendar_target"],
         "issue_target": rt["issue_target"],
+        "note_target": rt["note_target"],
+        "obsidian_vault": rt["obsidian_vault"],
         "paused": rt["paused"],
         "profile_configured": profile_file_path(root).is_file(),
         "contacts_aliases_count": len(aliases),
@@ -246,6 +264,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         args.issue_target,
         args.github_repo,
         args.linear_team,
+        getattr(args, "note_target", None),
+        getattr(args, "obsidian_vault", None),
     )
     cmd_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     ipc: CompanionIPCServer | None = None
@@ -256,6 +276,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         )
         ipc.start()
         ipc.broadcast({"type": "status", "paused": rt["paused"]})
+        ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=12)})
 
     probe = MacOSPasteboardProbe()
     tracker = ClipboardTracker(probe=probe, double_copy=args.double_copy, image_single_copy=True)
@@ -268,8 +289,10 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         email_target=rt["email_target"],
         calendar_target=rt["calendar_target"],
         issue_target=rt["issue_target"],
+        note_target=rt["note_target"],
         github_repo=rt["github_repo"],
         linear_team=rt["linear_team"],
+        obsidian_vault=rt["obsidian_vault"],
         macos_integrations=not args.no_macos,
         dry_run=args.dry_run,
     )
@@ -327,8 +350,21 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         ipc.broadcast(format_done_event(None, undo_res))
                         ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=10)})
                 elif cmd_type == "history_request":
+                    q_str = str(cmd.get("query") or "")
                     if ipc is not None:
-                        ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=10)})
+                        ipc.broadcast(
+                            {"type": "history_list", "items": load_recent_history(state_dir, limit=12, query=q_str)}
+                        )
+                elif cmd_type == "pin_toggle":
+                    item_dict = cmd.get("item")
+                    item_id = str(cmd.get("item_id") or "")
+                    should_pin = bool(cmd.get("pin", True))
+                    if should_pin and isinstance(item_dict, dict):
+                        pin_history_item(state_dir, item_dict)
+                    elif item_id:
+                        unpin_history_item(state_dir, item_id)
+                    if ipc is not None:
+                        ipc.broadcast({"type": "history_list", "items": load_recent_history(state_dir, limit=12)})
                 elif cmd_type == "act_now":
                     dyn = _resolve_runtime_settings(
                         state_dir,
@@ -337,13 +373,17 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         args.issue_target,
                         args.github_repo,
                         args.linear_team,
+                        getattr(args, "note_target", None),
+                        getattr(args, "obsidian_vault", None),
                     )
                     executor.set_targets(
                         email_target=dyn["email_target"],
                         calendar_target=dyn["calendar_target"],
                         issue_target=dyn["issue_target"],
+                        note_target=dyn["note_target"],
                         github_repo=dyn["github_repo"],
                         linear_team=dyn["linear_team"],
+                        obsidian_vault=dyn["obsidian_vault"],
                     )
                     try:
                         res = await asyncio.to_thread(
@@ -370,7 +410,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                                     "can_undo": False,
                                 }
                             )
-                elif cmd_type == "prompt_submit":
+                elif cmd_type in {"prompt_submit", "refine_submit"}:
                     instruction = str(cmd.get("instruction") or "").strip()
                     selected_text = str(cmd.get("selected_text") or "")
                     dropped_text = str(cmd.get("dropped_text") or "")
@@ -378,7 +418,16 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     dropped_label = str(cmd.get("dropped_label") or "")
                     include_screen = bool(cmd.get("include_screen"))
                     source_app_override = str(cmd.get("source_app") or "")
-                    if not (instruction or selected_text or dropped_text or dropped_image_path or include_screen):
+                    previous_output = str(cmd.get("previous_output") or "")
+                    is_voice = bool(cmd.get("is_voice"))
+                    if not (
+                        instruction
+                        or selected_text
+                        or dropped_text
+                        or dropped_image_path
+                        or include_screen
+                        or previous_output
+                    ):
                         continue
                     dyn = _resolve_runtime_settings(
                         state_dir,
@@ -387,13 +436,17 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         args.issue_target,
                         args.github_repo,
                         args.linear_team,
+                        getattr(args, "note_target", None),
+                        getattr(args, "obsidian_vault", None),
                     )
                     executor.set_targets(
                         email_target=dyn["email_target"],
                         calendar_target=dyn["calendar_target"],
                         issue_target=dyn["issue_target"],
+                        note_target=dyn["note_target"],
                         github_repo=dyn["github_repo"],
                         linear_team=dyn["linear_team"],
+                        obsidian_vault=dyn["obsidian_vault"],
                     )
                     try:
                         res = await asyncio.to_thread(
@@ -412,6 +465,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             dropped_label=dropped_label,
                             include_screen=include_screen,
                             source_app_override=source_app_override,
+                            previous_output=previous_output,
+                            is_voice=is_voice,
                             state_dir=state_dir,
                         )
                         _print_pipeline_summary(res, as_json=args.json)
@@ -438,6 +493,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     args.issue_target,
                     args.github_repo,
                     args.linear_team,
+                    getattr(args, "note_target", None),
+                    getattr(args, "obsidian_vault", None),
                 )
                 if dyn["paused"]:
                     await asyncio.sleep(args.interval)
@@ -446,8 +503,10 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     email_target=dyn["email_target"],
                     calendar_target=dyn["calendar_target"],
                     issue_target=dyn["issue_target"],
+                    note_target=dyn["note_target"],
                     github_repo=dyn["github_repo"],
                     linear_team=dyn["linear_team"],
+                    obsidian_vault=dyn["obsidian_vault"],
                 )
                 snap, trig_mode = polled
                 try:
@@ -485,8 +544,10 @@ def _add_target_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--email-target", choices=["auto", "apple-mail", "gmail", "both"], default="auto")
     p.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     p.add_argument("--issue-target", choices=["auto", "github", "linear", "local"], default="auto")
+    p.add_argument("--note-target", choices=["auto", "markdown", "apple-notes", "obsidian", "both"], default="auto")
     p.add_argument("--github-repo", default=None, help="GitHub owner/repo for crash issue drafts")
     p.add_argument("--linear-team", default=None, help="Linear team key for crash tickets")
+    p.add_argument("--obsidian-vault", default=None, help="Obsidian vault directory path for note export")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -589,12 +650,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_show = prof_sub.add_parser("show", help="Display current personal style memory")
     p_show.add_argument("--state-dir", default="~/.clipagent")
 
-    settings = sub.add_parser("settings", help="Configure default Email/Calendar/Issue apps and Pause state")
+    settings = sub.add_parser("settings", help="Configure default Email/Calendar/Issue/Note apps and Pause state")
     settings.add_argument("--email-target", choices=["apple-mail", "gmail", "both"], default=None)
     settings.add_argument("--calendar-target", choices=["apple-calendar", "gcal", "both"], default=None)
     settings.add_argument("--issue-target", choices=["github", "linear", "local"], default=None)
+    settings.add_argument("--note-target", choices=["markdown", "apple-notes", "obsidian", "both"], default=None)
     settings.add_argument("--github-repo", default=None)
     settings.add_argument("--linear-team", default=None)
+    settings.add_argument("--obsidian-vault", default=None)
     pause_grp = settings.add_mutually_exclusive_group()
     pause_grp.add_argument("--pause", action="store_true")
     pause_grp.add_argument("--resume", action="store_true")
@@ -640,6 +703,8 @@ def main(argv: list[str] | None = None) -> int:
             args.issue_target,
             args.github_repo,
             args.linear_team,
+            getattr(args, "note_target", None),
+            getattr(args, "obsidian_vault", None),
         )
         if args.command == "simulate":
             snap = ClipboardSnapshot(
@@ -676,8 +741,10 @@ def main(argv: list[str] | None = None) -> int:
             email_target=rt["email_target"],
             calendar_target=rt["calendar_target"],
             issue_target=rt["issue_target"],
+            note_target=rt["note_target"],
             github_repo=rt["github_repo"],
             linear_team=rt["linear_team"],
+            obsidian_vault=rt["obsidian_vault"],
             macos_integrations=not args.no_macos,
             dry_run=not args.execute,
         )
@@ -701,6 +768,8 @@ def main(argv: list[str] | None = None) -> int:
             args.issue_target,
             args.github_repo,
             args.linear_team,
+            getattr(args, "note_target", None),
+            getattr(args, "obsidian_vault", None),
         )
         probe = MacOSPasteboardProbe()
         snap = probe.read()
@@ -714,8 +783,10 @@ def main(argv: list[str] | None = None) -> int:
             email_target=rt["email_target"],
             calendar_target=rt["calendar_target"],
             issue_target=rt["issue_target"],
+            note_target=rt["note_target"],
             github_repo=rt["github_repo"],
             linear_team=rt["linear_team"],
+            obsidian_vault=rt["obsidian_vault"],
             macos_integrations=not args.no_macos,
             dry_run=args.dry_run,
         )
@@ -796,8 +867,10 @@ def main(argv: list[str] | None = None) -> int:
             email_target=args.email_target,
             calendar_target=args.calendar_target,
             issue_target=args.issue_target,
+            note_target=args.note_target,
             github_repo=args.github_repo,
             linear_team=args.linear_team,
+            obsidian_vault=args.obsidian_vault,
         )
         print(json.dumps(updated, indent=2))
         return 0
