@@ -11,10 +11,16 @@ open ClipAgent.app
 
 ## Floating Companion Controls
 
-- **`✎` (`square.and.pencil`) or `⌥Space`**: Expands the dark glass capsule into an inline prompt bar (*"Ask ClipAgent…"*), routing your instruction alongside safe clipboard text or screenshots to `gemini-4-argon`.
-- **`waveform` / `waveform.slash`**: Toggles live clipboard watching (`Cmd+C, Cmd+C` for text, `Cmd+Ctrl+Shift+4` single-copy for screenshots).
+- **`✎` (`square.and.pencil`) or `⌥Space`**: Expands the dark glass capsule into an inline prompt bar (*"Ask ClipAgent…"*), routing your instruction alongside safe clipboard text, `AXSelectedText` selections, dropped files, or screenshots to `gemini-4-argon`.
+- **Context-Aware Quick Action Chips**: One-click contextual pills (`Draft Reply`, `Summarize`, `Explain Error`, `Explain Code`, `Extract Text`) appear automatically above the prompt bar based on your clipboard, selection, or screenshot.
+- **Push-to-Talk Voice Dictation (`mic.fill`)**: Speak instructions directly into the capsule using native macOS Speech & AVAudioEngine recognition while the owl listens attentively.
+- **In-Place Multi-Turn Refinement**: Iterate on any generated response directly inside the expanded result card using one-click presets (`Shorter`, `More Formal`, `Bullet Points`) or a follow-up refinement prompt before clicking `Insert` or `Copy`.
+- **Searchable & Pinnable Time-Machine Drawer (`clock.arrow.circlepath`)**: Filter recent actions and clipboard copies in real time and pin favorite snippets to the top (`~/.clipagent/pins.json`).
+- **On-Device Apple Vision OCR (`clipprobe`)**: Automatically extracts text from clipboard screenshots via `VNRecognizeTextRequest` for local secret redaction in `Gatekeeper` and offline screenshot routing.
+- **Autonomous `run_command` Execution (`gemini-4-argon`)**: Executes macOS `zsh` commands, CLI tools, and `osascript` automations (`IntentType.RUN_COMMAND`), streaming live command output directly into the expandable frosted-glass result card and `~/.clipagent/commands.jsonl`.
+- **Richer Note Export Targets**: Save notes to `~/.clipagent/notes.md`, Apple `Notes.app`, or an Obsidian vault (`--note-target obsidian --obsidian-vault <path>`).
 - **Drag anywhere**: Drag either the 3D owl or the glass capsule anywhere on screen; position is saved to `~/.clipagent/ui_state.json`.
-- **Right-click menu**: `Undo Last Action`, `Hide Owl` / `Show Owl`, and `Quit ClipAgent`.
+- **Right-click menu**: `Time-Machine History`, `Undo Last Action`, `Hide Owl` / `Show Owl`, and `Quit ClipAgent`.
 - **Custom mascot override**: Drop any transparent GIF into `~/.clipagent/companion.gif` (or APNG into `~/.clipagent/companion.apng`) to customize the companion.
 
 ## Architecture
