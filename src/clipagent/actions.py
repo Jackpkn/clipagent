@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Callable
 
@@ -27,6 +28,7 @@ SelfWriteHook = Callable[[str], None]
 VALID_EMAIL_TARGETS = frozenset({"apple-mail", "gmail", "both"})
 VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
 VALID_ISSUE_TARGETS = frozenset({"github", "linear", "local"})
+VALID_NOTE_TARGETS = frozenset({"markdown", "apple-notes", "obsidian", "both"})
 
 
 def escape_applescript_string(value: str) -> str:
@@ -78,8 +80,10 @@ class ActionExecutor:
         email_target: str | None = None,
         calendar_target: str | None = None,
         issue_target: str | None = None,
+        note_target: str | None = None,
         github_repo: str | None = None,
         linear_team: str | None = None,
+        obsidian_vault: str | None = None,
         macos_integrations: bool = True,
         dry_run: bool = False,
     ) -> None:
@@ -104,8 +108,15 @@ class ActionExecutor:
 
         raw_issue = (issue_target or os.environ.get("CLIPAGENT_ISSUE_TARGET") or "github").lower()
         self._issue_target = raw_issue if raw_issue in VALID_ISSUE_TARGETS else "github"
+
+        raw_note = (note_target or os.environ.get("CLIPAGENT_NOTE_TARGET") or "markdown").lower()
+        self._note_target = raw_note if raw_note in VALID_NOTE_TARGETS else "markdown"
+
         self._github_repo = github_repo if github_repo is not None else os.environ.get("CLIPAGENT_GITHUB_REPO", "")
         self._linear_team = linear_team if linear_team is not None else os.environ.get("CLIPAGENT_LINEAR_TEAM", "")
+        self._obsidian_vault = (
+            obsidian_vault if obsidian_vault is not None else os.environ.get("CLIPAGENT_OBSIDIAN_VAULT", "")
+        )
 
     def set_targets(
         self,
@@ -113,8 +124,10 @@ class ActionExecutor:
         email_target: str | None = None,
         calendar_target: str | None = None,
         issue_target: str | None = None,
+        note_target: str | None = None,
         github_repo: str | None = None,
         linear_team: str | None = None,
+        obsidian_vault: str | None = None,
     ) -> None:
         if email_target and email_target in VALID_EMAIL_TARGETS:
             self._email_target = email_target
@@ -122,10 +135,14 @@ class ActionExecutor:
             self._calendar_target = calendar_target
         if issue_target and issue_target in VALID_ISSUE_TARGETS:
             self._issue_target = issue_target
+        if note_target and note_target in VALID_NOTE_TARGETS:
+            self._note_target = note_target
         if github_repo is not None:
             self._github_repo = github_repo
         if linear_team is not None:
             self._linear_team = linear_team
+        if obsidian_vault is not None:
+            self._obsidian_vault = obsidian_vault
 
     def _append_jsonl(self, filename: str, record: dict[str, Any]) -> Path:
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -424,10 +441,46 @@ class ActionExecutor:
             )
             return result
 
-        # Tier 1: Auto-executed safe actions
-        if decision.intent == IntentType.CHAT_REPLY:
+        # Tier 1: Auto-executed safe actions & frontier command execution
+        if decision.intent == IntentType.RUN_COMMAND:
+            cmd_str = (decision.command or decision.body or "").strip()
+            label = decision.title.strip() or cmd_str[:60] or "Shell Command"
+            exit_code = 0
+            cmd_output = ""
+            if cmd_str:
+                exit_code, cmd_output = self._runner(["/bin/zsh", "-lc", cmd_str])
+            combined_out = (
+                f"{decision.body.strip()}\n\n{cmd_output.strip()}".strip()
+                if decision.body.strip() and decision.body.strip() != cmd_str and cmd_output.strip()
+                else (cmd_output.strip() or decision.body.strip() or f"$ {cmd_str} (exit {exit_code})")
+            )
+            cmds_path = self._append_jsonl(
+                "commands.jsonl",
+                {
+                    "created_at": now,
+                    "title": label,
+                    "command": cmd_str,
+                    "exit_code": exit_code,
+                    "output": combined_out,
+                    "source_app": source_app,
+                },
+            )
+            self._notify(f"ClipAgent: {label}", combined_out[:100])
+            result = ActionResult(
+                executed=True,
+                status="executed_command",
+                intent=decision.intent,
+                detail=f"Executed `{cmd_str}` (exit {exit_code}): {combined_out[:120]}",
+                metadata={
+                    "commands_file": str(cmds_path),
+                    "command": cmd_str,
+                    "exit_code": exit_code,
+                    "output": combined_out,
+                },
+            )
+        elif decision.intent == IntentType.CHAT_REPLY:
             reply_text = (decision.body or decision.summary or "").strip()
-            label = reply_text[:60] or "Chat reply"
+            label = decision.title.strip() or reply_text[:60] or "Chat reply"
             replies_path = self._append_jsonl(
                 "replies.jsonl",
                 {
@@ -486,16 +539,39 @@ class ActionExecutor:
             )
         else:
             label = decision.title or "Clipped note"
+            note_content = decision.body or decision.summary or label
             self._state_dir.mkdir(parents=True, exist_ok=True)
             notes_path = self._state_dir / "notes.md"
             with notes_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"\n## {now} ({source_app})\n{decision.body or decision.summary}\n")
+                fh.write(f"\n## {now} ({source_app})\n{note_content}\n")
+
+            obsidian_file = ""
+            if self._note_target in {"obsidian", "both"} and self._obsidian_vault.strip():
+                vault_root = Path(self._obsidian_vault.strip()).expanduser()
+                vault_root.mkdir(parents=True, exist_ok=True)
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", label.strip()).strip("-")[:48] or "clipagent-note"
+                obs_target = vault_root / f"{slug}.md"
+                with obs_target.open("a", encoding="utf-8") as vfh:
+                    vfh.write(f"# {label}\n\n*Clipped from {source_app} at {now}*\n\n{note_content}\n")
+                obsidian_file = str(obs_target)
+
+            if self._macos_integrations and self._note_target in {"apple-notes", "both"}:
+                esc_title = escape_applescript_string(label)
+                esc_body = escape_applescript_string(f"<h1>{label}</h1><p>{note_content}</p>")
+                notes_script = (
+                    'tell application "Notes"\n'
+                    f'  make new note at folder "Notes" with properties {{name:"{esc_title}", body:"{esc_body}"}}\n'
+                    "end tell"
+                )
+                self._runner(["/usr/bin/osascript", "-e", notes_script])
+
             self._notify("ClipAgent: Saved Note", label)
             result = ActionResult(
                 executed=True,
                 status="saved_note",
                 intent=decision.intent,
-                detail=f"Saved note to {notes_path}",
+                detail=f"Saved note to {obsidian_file or notes_path}",
+                metadata={"notes_file": str(notes_path), "obsidian_file": obsidian_file, "target": self._note_target},
             )
 
         self._append_jsonl(
