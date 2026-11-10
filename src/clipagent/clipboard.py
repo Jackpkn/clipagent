@@ -25,6 +25,7 @@ def parse_probe_payload(raw_json: str) -> ClipboardSnapshot:
         timestamp=float(data.get("timestamp") or time.time()),
         image_path=str(data.get("image_path") or ""),
         image_mime_type=str(data.get("image_mime_type") or ""),
+        ocr_text=str(data.get("ocr_text") or ""),
     )
 
 
