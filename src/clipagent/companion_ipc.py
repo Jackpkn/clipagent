@@ -18,7 +18,7 @@ from clipagent.context import (
 )
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import ActionResult, ClipboardSnapshot, IntentType, RouteDecision
-from clipagent.router import IntentRouter
+from clipagent.router import IntentRouter, _CODE_SIGNAL_RE, _STACK_TRACE_RE
 
 
 def format_done_event(
@@ -70,6 +70,11 @@ def format_done_event(
         subtitle = dec_title or dec_sum
         card_body = dec_body.strip()
         can_undo = True
+    elif status == "executed_command":
+        title = dec_title or "Command executed"
+        subtitle = (decision.command if decision else "") or dec_sum
+        card_body = str(action.metadata.get("output") or dec_body or dec_sum).strip()
+        can_undo = False
     elif status == "copied_chat_reply":
         title = "Copied — press ⌘V"
         subtitle = (dec_body or dec_sum).replace("\n", " ")[:64]
@@ -110,10 +115,120 @@ def format_done_event(
     }
 
 
-def load_recent_history(state_dir: Path | None = None, *, limit: int = 10) -> list[dict[str, Any]]:
-    """Return recent ClipAgent actions and generated snippets for the Time-Machine Drawer."""
+def _pins_file_path(state_dir: Path | None = None) -> Path:
     root = (state_dir or (Path.home() / ".clipagent")).expanduser()
-    items: list[dict[str, Any]] = []
+    return root / "pins.json"
+
+
+def list_pinned_items(state_dir: Path | None = None) -> list[dict[str, Any]]:
+    path = _pins_file_path(state_dir)
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            out: list[dict[str, Any]] = []
+            for entry in raw:
+                if isinstance(entry, dict) and (entry.get("title") or entry.get("body")):
+                    copied = dict(entry)
+                    copied["pinned"] = True
+                    out.append(copied)
+            return out
+    except Exception:
+        pass
+    return []
+
+
+def pin_history_item(state_dir: Path | None = None, item: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if not item or not isinstance(item, dict):
+        return list_pinned_items(state_dir)
+    path = _pins_file_path(state_dir)
+    current = list_pinned_items(state_dir)
+    item_id = str(item.get("id") or f"pin-{uuid.uuid4().hex[:8]}")
+    item_body = str(item.get("body") or "").strip()
+    filtered = [
+        p
+        for p in current
+        if str(p.get("id") or "") != item_id and (not item_body or str(p.get("body") or "").strip() != item_body)
+    ]
+    pinned_entry = {
+        "id": item_id,
+        "title": str(item.get("title") or "Pinned Snippet")[:60],
+        "subtitle": str(item.get("subtitle") or "Pinned"),
+        "body": item_body[:1600],
+        "intent": str(item.get("intent") or "note"),
+        "status": str(item.get("status") or "pinned"),
+        "source_app": str(item.get("source_app") or "ClipAgent"),
+        "timestamp": str(item.get("timestamp") or ""),
+        "pinned": True,
+    }
+    updated = [pinned_entry, *filtered][:25]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return updated
+
+
+def unpin_history_item(state_dir: Path | None = None, item_id: str = "") -> list[dict[str, Any]]:
+    clean_id = (item_id or "").strip()
+    path = _pins_file_path(state_dir)
+    current = list_pinned_items(state_dir)
+    updated = [p for p in current if str(p.get("id") or "") != clean_id]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return updated
+
+
+def suggest_quick_actions(
+    text: str = "",
+    *,
+    has_image: bool = False,
+    has_selection: bool = False,
+    source_app: str = "",
+) -> list[dict[str, str]]:
+    """Return 3-4 contextual one-click quick action chips based on clipboard/selection/image."""
+    cleaned = (text or "").strip()
+    if has_image and not cleaned:
+        return [
+            {"label": "Extract Text", "instruction": "Extract all text and key details from this image"},
+            {"label": "Summarize", "instruction": "Summarize the key points in this screenshot"},
+            {"label": "Create Task", "instruction": "Create a reminder task from this screenshot"},
+            {"label": "Schedule Event", "instruction": "Schedule a calendar event from this screenshot"},
+        ]
+
+    if cleaned and _STACK_TRACE_RE.search(cleaned):
+        return [
+            {"label": "Explain Error", "instruction": "Explain the root cause of this error and how to fix it"},
+            {"label": "Open Issue", "instruction": "Create a bug report issue ticket for this crash"},
+            {"label": "Suggest Fix", "instruction": "Write the code fix for this stack trace"},
+        ]
+
+    if cleaned and _CODE_SIGNAL_RE.search(cleaned):
+        return [
+            {"label": "Explain Code", "instruction": "Explain what this code does concisely"},
+            {"label": "Refactor", "instruction": "Refactor and clean up this code"},
+            {"label": "Find Bugs", "instruction": "Check this code for edge cases or bugs"},
+        ]
+
+    return [
+        {"label": "Draft Reply", "instruction": "Write a concise, natural reply to this message"},
+        {"label": "Summarize", "instruction": "Summarize this into key bullet points"},
+        {"label": "Fix Grammar", "instruction": "Polish and fix grammar while keeping the tone natural"},
+        {"label": "Make Shorter", "instruction": "Rewrite this to be much shorter and more direct"},
+    ]
+
+
+def load_recent_history(
+    state_dir: Path | None = None,
+    *,
+    limit: int = 10,
+    query: str = "",
+) -> list[dict[str, Any]]:
+    """Return recent ClipAgent actions and generated snippets (with pins first and optional search filter)."""
+    root = (state_dir or (Path.home() / ".clipagent")).expanduser()
+    pinned_items = list_pinned_items(root)
+    pinned_ids = {str(p.get("id") or "") for p in pinned_items}
+    pinned_bodies = {str(p.get("body") or "").strip() for p in pinned_items if str(p.get("body") or "").strip()}
+    recent_items: list[dict[str, Any]] = []
 
     def _read_jsonl(fname: str) -> list[dict[str, Any]]:
         fpath = root / fname
@@ -139,18 +254,21 @@ def load_recent_history(state_dir: Path | None = None, *, limit: int = 10) -> li
         for t in _read_jsonl("todos.jsonl")
     }
     issues_by_ts = {str(i.get("created_at") or ""): str(i.get("body") or "") for i in _read_jsonl("issues.jsonl")}
+    cmds_by_ts = {
+        str(c.get("created_at") or ""): str(c.get("output") or c.get("command") or "")
+        for c in _read_jsonl("commands.jsonl")
+    }
 
     audit_rows = _read_jsonl("audit.jsonl")
     for idx, rec in enumerate(reversed(audit_rows)):
-        if len(items) >= limit:
-            break
         ts = str(rec.get("timestamp") or "")
         intent = str(rec.get("intent") or "note")
         status = str(rec.get("status") or "done")
         label = str(rec.get("label") or "").strip()
         app = str(rec.get("source_app") or "ClipAgent")
         body = (
-            replies_by_ts.get(ts)
+            cmds_by_ts.get(ts)
+            or replies_by_ts.get(ts)
             or drafts_by_ts.get(ts)
             or issues_by_ts.get(ts)
             or todos_by_ts.get(ts)
@@ -158,9 +276,12 @@ def load_recent_history(state_dir: Path | None = None, *, limit: int = 10) -> li
         ).strip()
         if not label and not body:
             continue
-        items.append(
+        item_id = f"hist-{idx}-{ts[-12:]}"
+        if item_id in pinned_ids or (body and body in pinned_bodies):
+            continue
+        recent_items.append(
             {
-                "id": f"hist-{idx}-{ts[-12:]}",
+                "id": item_id,
                 "title": (label or intent.replace("_", " ").title())[:60],
                 "subtitle": f"{app} · {intent.replace('_', ' ')}",
                 "body": body[:1600],
@@ -168,9 +289,22 @@ def load_recent_history(state_dir: Path | None = None, *, limit: int = 10) -> li
                 "status": status,
                 "source_app": app,
                 "timestamp": ts,
+                "pinned": False,
             }
         )
-    return items
+
+    combined = [*pinned_items, *recent_items]
+    clean_q = (query or "").strip().lower()
+    if clean_q:
+        combined = [
+            it
+            for it in combined
+            if clean_q in str(it.get("title") or "").lower()
+            or clean_q in str(it.get("subtitle") or "").lower()
+            or clean_q in str(it.get("body") or "").lower()
+            or clean_q in str(it.get("intent") or "").lower()
+        ]
+    return combined[:limit]
 
 
 def _approval_labels(decision: RouteDecision) -> tuple[str, str, str, str]:
@@ -210,6 +344,7 @@ class CompanionIPCServer:
         self._clients: set[socket.socket] = set()
         self._pending_approvals: dict[str, tuple[threading.Event, list[str]]] = {}
         self._last_status_event: dict[str, Any] | None = None
+        self._last_history_event: dict[str, Any] | None = None
         self._closed = False
 
     @property
@@ -244,8 +379,11 @@ class CompanionIPCServer:
                 return
             self._clients.add(conn)
             cached_status = self._last_status_event
+            cached_history = self._last_history_event
         if cached_status is not None:
             self._send_to_client(conn, cached_status)
+        if cached_history is not None:
+            self._send_to_client(conn, cached_history)
         reader = threading.Thread(
             target=self._client_reader,
             args=(conn,),
@@ -317,8 +455,11 @@ class CompanionIPCServer:
 
     def broadcast(self, event: dict[str, Any]) -> None:
         with self._lock:
-            if event.get("type") == "status":
+            ev_type = event.get("type")
+            if ev_type == "status":
                 self._last_status_event = dict(event)
+            elif ev_type == "history_list":
+                self._last_history_event = dict(event)
             clients = list(self._clients)
         for conn in clients:
             self._send_to_client(conn, event)
@@ -409,13 +550,20 @@ def run_inline_prompt(
     dropped_label: str = "",
     include_screen: bool = False,
     source_app_override: str = "",
+    previous_output: str = "",
+    is_voice: bool = False,
     state_dir: Path | None = None,
     screen_capturer: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
-    """Route an explicit user instruction (with optional selection, drag-and-drop, or screen look)."""
+    """Route an explicit user instruction (with optional selection, drag-and-drop, screen look, refinement, or voice)."""
     clean_instruction = instruction.strip()
+    clean_prev = previous_output.strip()
     has_extra_input = bool(
-        selected_text.strip() or dropped_text.strip() or dropped_image_path.strip() or include_screen
+        selected_text.strip()
+        or dropped_text.strip()
+        or dropped_image_path.strip()
+        or include_screen
+        or clean_prev
     )
     if not clean_instruction and has_extra_input:
         clean_instruction = "Analyze and act on this content"
@@ -436,6 +584,7 @@ def run_inline_prompt(
     eff_app = source_app_override.strip() or raw_snap.frontmost_app or "ClipAgent"
     safe_clip_text = raw_snap.text.strip() if not is_sensitive else ""
     safe_image_path = raw_snap.image_path if not is_sensitive else ""
+    safe_ocr_text = raw_snap.ocr_text.strip() if not is_sensitive else ""
 
     safe_selected_text = (
         selected_text.strip()
@@ -447,6 +596,11 @@ def run_inline_prompt(
         if dropped_text.strip() and not _is_sensitive_text(gatekeeper, dropped_text, eff_app)
         else ""
     )
+    safe_previous_output = (
+        clean_prev
+        if clean_prev and not _is_sensitive_text(gatekeeper, clean_prev, eff_app)
+        else ""
+    )
     valid_dropped_img = (
         dropped_image_path.strip()
         if dropped_image_path.strip() and Path(dropped_image_path.strip()).is_file()
@@ -454,6 +608,8 @@ def run_inline_prompt(
     )
 
     context_blocks: list[str] = [f"User instruction: {clean_instruction}"]
+    if safe_previous_output:
+        context_blocks.append(f"Previous ClipAgent output to refine:\n{safe_previous_output}")
     if safe_dropped_text:
         lbl = dropped_label.strip() or "Dropped Item"
         context_blocks.append(f"Dropped content ({lbl}):\n{safe_dropped_text}")
@@ -461,6 +617,7 @@ def run_inline_prompt(
         context_blocks.append(f"Highlighted selection in {eff_app}:\n{safe_selected_text}")
     if (
         safe_clip_text
+        and not safe_previous_output
         and safe_clip_text != clean_instruction
         and safe_clip_text != safe_selected_text
         and safe_clip_text != safe_dropped_text
@@ -470,7 +627,12 @@ def run_inline_prompt(
     merged_text = "\n\n".join(context_blocks) if len(context_blocks) > 1 else clean_instruction
 
     has_explicit_ctx = bool(
-        safe_dropped_text or safe_selected_text or safe_clip_text or valid_dropped_img or safe_image_path
+        safe_previous_output
+        or safe_dropped_text
+        or safe_selected_text
+        or safe_clip_text
+        or valid_dropped_img
+        or safe_image_path
     )
     wants_screen = include_screen or should_auto_capture_screen(
         clean_instruction,
@@ -490,7 +652,11 @@ def run_inline_prompt(
         final_mime = "image/jpeg" if suffix in {".jpg", ".jpeg"} else (raw_snap.image_mime_type or "image/png")
 
     if on_thinking is not None:
-        if valid_dropped_img:
+        if safe_previous_output:
+            on_thinking("Refining response…")
+        elif is_voice:
+            on_thinking("Processing voice command…")
+        elif valid_dropped_img:
             on_thinking(f"Inspecting {dropped_label or 'dropped image'}…")
         elif captured_screen_path or wants_screen:
             on_thinking("Looking at your screen…")
@@ -503,6 +669,11 @@ def run_inline_prompt(
         else:
             on_thinking("Thinking…")
 
+    final_ocr_text = (
+        safe_ocr_text
+        if final_image_path and final_image_path == safe_image_path and not valid_dropped_img and not captured_screen_path
+        else ""
+    )
     synthetic = ClipboardSnapshot(
         change_count=raw_snap.change_count,
         text=merged_text,
@@ -511,13 +682,16 @@ def run_inline_prompt(
         timestamp=time.time(),
         image_path=final_image_path,
         image_mime_type=final_mime,
+        ocr_text=final_ocr_text,
     )
-    enriched = stitcher.enrich(synthetic, trigger_mode="inline_prompt")
+    trig_mode = "voice_prompt" if is_voice else ("refine_prompt" if safe_previous_output else "inline_prompt")
+    enriched = stitcher.enrich(synthetic, trigger_mode=trig_mode)
     decision = router.route(enriched)
     if decision.intent == IntentType.IGNORE:
         prefer_reply = bool(
             decision.body
             or decision.summary
+            or safe_previous_output
             or safe_selected_text
             or safe_dropped_text
             or final_image_path
@@ -526,6 +700,7 @@ def run_inline_prompt(
         fallback_body = (
             decision.body
             or decision.summary
+            or safe_previous_output
             or safe_selected_text
             or safe_dropped_text
             or clean_instruction
@@ -546,7 +721,9 @@ def run_inline_prompt(
         "screen_image_captured": bool(captured_screen_path),
         "selected_text_attached": bool(safe_selected_text),
         "dropped_attached": bool(safe_dropped_text or valid_dropped_img),
-        "gate": {"allowed": True, "reason": "inline_prompt"},
+        "refined_from_previous": bool(safe_previous_output),
+        "voice_command": bool(is_voice),
+        "gate": {"allowed": True, "reason": trig_mode},
         "backend": router.backend_name,
         "decision": decision.to_dict(),
         "action": {
