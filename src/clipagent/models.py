@@ -12,6 +12,7 @@ class IntentType(str, Enum):
     TODO_TASK = "todo_task"
     CALENDAR_EVENT = "calendar_event"
     ISSUE_TICKET = "issue_ticket"
+    RUN_COMMAND = "run_command"
     NOTE = "note"
     IGNORE = "ignore"
 
@@ -26,6 +27,7 @@ class ClipboardSnapshot:
     timestamp: float = 0.0
     image_path: str = ""
     image_mime_type: str = ""
+    ocr_text: str = ""
 
     @property
     def has_image(self) -> bool:
@@ -57,6 +59,7 @@ class RouteDecision:
     subject: str = ""
     body: str = ""
     due_date: str = ""
+    command: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +72,7 @@ class RouteDecision:
             "subject": self.subject,
             "body": self.body,
             "due_date": self.due_date,
+            "command": self.command,
         }
 
 
