@@ -13,9 +13,12 @@ def project_root() -> Path:
 def ensure_companion_binary(bin_path: Path | None = None) -> Path:
     root = project_root()
     target = bin_path or (root / "bin" / "clipagent-companion")
-    if target.is_file():
-        return target
     swift_src = root / "native" / "companion.swift"
+    if target.is_file():
+        if bin_path is not None or not swift_src.is_file():
+            return target
+        if target.stat().st_mtime >= swift_src.stat().st_mtime:
+            return target
     if not swift_src.is_file():
         raise FileNotFoundError(f"Companion binary missing and {swift_src} not found.")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -24,6 +27,8 @@ def ensure_companion_binary(bin_path: Path | None = None) -> Path:
         [
             "/usr/bin/swiftc",
             "-O",
+            "-target",
+            "arm64-apple-macos14.0",
             "-module-cache-path",
             "/tmp/swift-module-cache",
             str(swift_src),
@@ -90,11 +95,13 @@ def build_companion_app_bundle(
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "ClipAgent",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "4.0.0",
-        "CFBundleVersion": "4",
+        "CFBundleShortVersionString": "5.0.0",
+        "CFBundleVersion": "5",
         "LSMinimumSystemVersion": "14.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
+        "NSMicrophoneUsageDescription": "ClipAgent uses the microphone for push-to-talk voice commands in the floating capsule.",
+        "NSSpeechRecognitionUsageDescription": "ClipAgent uses on-device speech recognition to transcribe voice commands for clipboard and screen actions.",
         "ClipAgentBinPath": str(cli_bin),
     }
     plist_path = contents / "Info.plist"

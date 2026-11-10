@@ -42,6 +42,8 @@ class CompanionAppBundleTests(unittest.TestCase):
             self.assertEqual(info["CFBundleExecutable"], "ClipAgent")
             self.assertEqual(info["CFBundleIdentifier"], "com.clipagent.companion")
             self.assertEqual(info["ClipAgentBinPath"], str(fake_cli_bin.resolve()))
+            self.assertIn("NSMicrophoneUsageDescription", info)
+            self.assertIn("NSSpeechRecognitionUsageDescription", info)
 
             exec_path = out_app / "Contents" / "MacOS" / "ClipAgent"
             self.assertTrue(exec_path.is_file())
