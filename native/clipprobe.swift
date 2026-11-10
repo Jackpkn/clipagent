@@ -1,5 +1,31 @@
 import AppKit
 import Foundation
+import ImageIO
+import Vision
+
+func recognizeTextInImage(url: URL) -> String {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        return ""
+    }
+    var recognizedLines: [String] = []
+    let req = VNRecognizeTextRequest { request, _ in
+        guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
+        for obs in observations {
+            if let top = obs.topCandidates(1).first {
+                let line = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty {
+                    recognizedLines.append(line)
+                }
+            }
+        }
+    }
+    req.recognitionLevel = .fast
+    req.usesLanguageCorrection = false
+    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+    try? handler.perform([req])
+    return String(recognizedLines.joined(separator: "\n").prefix(4000))
+}
 
 let concealedTypes: Set<String> = [
     "org.nspasteboard.ConcealedType",
@@ -18,6 +44,7 @@ let text = isConcealed ? "" : (pb.string(forType: .string) ?? "")
 
 var imagePath = ""
 var imageMime = ""
+var ocrText = ""
 
 if !isConcealed && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
     let hasImage = rawTypes.contains("public.png") || rawTypes.contains("public.tiff")
@@ -25,11 +52,13 @@ if !isConcealed && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty 
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let targetName = "clipagent-img-\(changeCount).png"
         let targetURL = tmpDir.appendingPathComponent(targetName)
+        let ocrCacheName = "clipagent-img-\(changeCount).ocr.txt"
+        let ocrCacheURL = tmpDir.appendingPathComponent(ocrCacheName)
 
         if !FileManager.default.fileExists(atPath: targetURL.path) {
             // Clean up older cached pasteboard screenshots
             if let existing = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
-                for url in existing where url.lastPathComponent.hasPrefix("clipagent-img-") && url.lastPathComponent != targetName {
+                for url in existing where url.lastPathComponent.hasPrefix("clipagent-img-") && url.lastPathComponent != targetName && url.lastPathComponent != ocrCacheName {
                     try? FileManager.default.removeItem(at: url)
                 }
             }
@@ -46,6 +75,12 @@ if !isConcealed && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty 
         if FileManager.default.fileExists(atPath: targetURL.path) {
             imagePath = targetURL.path
             imageMime = "image/png"
+            if let cachedOCR = try? String(contentsOf: ocrCacheURL, encoding: .utf8) {
+                ocrText = cachedOCR
+            } else {
+                ocrText = recognizeTextInImage(url: targetURL)
+                try? ocrText.write(to: ocrCacheURL, atomically: true, encoding: .utf8)
+            }
         }
     }
 }
@@ -63,6 +98,7 @@ let payload: [String: Any] = [
     "timestamp": Date().timeIntervalSince1970,
     "image_path": imagePath,
     "image_mime_type": imageMime,
+    "ocr_text": ocrText,
 ]
 
 let data = try JSONSerialization.data(withJSONObject: payload, options: [])
