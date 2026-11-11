@@ -6,14 +6,12 @@ from typing import Any
 
 
 class IntentType(str, Enum):
-    EMAIL_DRAFT = "email_draft"
-    EMAIL_SEND = "email_send"
-    CHAT_REPLY = "chat_reply"
+    ANSWER = "answer"
     TODO_TASK = "todo_task"
     CALENDAR_EVENT = "calendar_event"
-    ISSUE_TICKET = "issue_ticket"
+    CHAT_REPLY = "chat_reply"
+    GMAIL_COMPOSE = "gmail_compose"
     RUN_COMMAND = "run_command"
-    NOTE = "note"
     IGNORE = "ignore"
 
 
@@ -43,22 +41,21 @@ class GateVerdict:
 @dataclass(frozen=True)
 class EnrichedEvent:
     snapshot: ClipboardSnapshot
-    screen_context: str = ""
     trigger_mode: str = "single_copy"
-    profile_context: str = ""
 
 
 @dataclass(frozen=True)
 class RouteDecision:
     intent: IntentType
     confidence: float
-    reasoning: str
+    reasoning: str = ""
     title: str = ""
     summary: str = ""
-    recipient: str = ""
-    subject: str = ""
     body: str = ""
     due_date: str = ""
+    recipient: str = ""
+    attachment_path: str = ""
+    attachment_query: str = ""
     command: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -68,10 +65,11 @@ class RouteDecision:
             "reasoning": self.reasoning,
             "title": self.title,
             "summary": self.summary,
-            "recipient": self.recipient,
-            "subject": self.subject,
             "body": self.body,
             "due_date": self.due_date,
+            "recipient": self.recipient,
+            "attachment_path": self.attachment_path,
+            "attachment_query": self.attachment_query,
             "command": self.command,
         }
 
