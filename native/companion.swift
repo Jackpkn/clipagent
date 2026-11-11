@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import AVFoundation
 import Carbon
 import CoreGraphics
@@ -15,14 +14,36 @@ struct CompanionUIState: Codable {
     var x: Double?
     var y: Double?
     var showOwl: Bool
+    var readerX: Double?
+    var readerY: Double?
+    var readerWidth: Double?
+    var readerHeight: Double?
+    var readerRightX: Double? = nil
+    var readerTopY: Double? = nil
 
     enum CodingKeys: String, CodingKey {
         case x
         case y
         case showOwl = "show_owl"
+        case readerX = "reader_x"
+        case readerY = "reader_y"
+        case readerWidth = "reader_width"
+        case readerHeight = "reader_height"
+        case readerRightX = "reader_right_x"
+        case readerTopY = "reader_top_y"
     }
 
-    static let `default` = CompanionUIState(x: nil, y: nil, showOwl: true)
+    static let `default` = CompanionUIState(
+        x: nil,
+        y: nil,
+        showOwl: true,
+        readerX: nil,
+        readerY: nil,
+        readerWidth: nil,
+        readerHeight: nil,
+        readerRightX: nil,
+        readerTopY: nil
+    )
 }
 
 final class UIStateStore {
@@ -122,73 +143,384 @@ func resolveCompanionAnimationSet(stateDir: URL) -> CompanionAnimationSet {
     )
 }
 
-// MARK: - Accessibility Selection Reader (AXSelectedText)
-
-func readSelectedTextFromApp(pid: pid_t) -> String? {
-    let appElem = AXUIElementCreateApplication(pid)
-    var focusedObj: CFTypeRef?
-    let focusErr = AXUIElementCopyAttributeValue(
-        appElem,
-        kAXFocusedUIElementAttribute as CFString,
-        &focusedObj
-    )
-    guard focusErr == .success, let focused = focusedObj else {
-        return nil
-    }
-    // Safe CFTypeRef -> AXUIElement cast in Swift 6
-    let focusedElem = unsafeBitCast(focused, to: AXUIElement.self)
-    var selectedObj: CFTypeRef?
-    let selErr = AXUIElementCopyAttributeValue(
-        focusedElem,
-        kAXSelectedTextAttribute as CFString,
-        &selectedObj
-    )
-    guard selErr == .success, let rawText = selectedObj as? String else {
-        return nil
-    }
-    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : String(trimmed.prefix(8000))
-}
-
 // MARK: - View Model & Capsule States
-
-struct ApprovalRequestItem: Equatable {
-    let requestID: String
-    let intent: String
-    let title: String
-    let subtitle: String
-    let primaryLabel: String
-    let secondaryLabel: String
-}
 
 struct DoneResultItem: Equatable {
     let id: UUID = UUID()
     let title: String
     let subtitle: String
     let body: String
-    let status: String
-    let canUndo: Bool
+    var status: String
+    var canUndo: Bool
+
+    var hasReaderStatusBanner: Bool {
+        status == "opened_gmail_compose" && !subtitle.isEmpty
+    }
 
     var hasExpandableCard: Bool {
+        if status == "created_todo"
+            || status == "scheduled_calendar_item"
+            || status == "undone"
+            || status == "nothing_to_undo"
+            || status == "info" {
+            return false
+        }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && (trimmed.count > 44 || trimmed.contains("\n") || status == "copied_chat_reply" || status == "saved_note" || status == "executed_command")
+        return !trimmed.isEmpty
+            && (trimmed.count > 44
+                || trimmed.contains("\n")
+                || status == "answered"
+                || status == "copied_chat_reply"
+                || status == "opened_gmail_compose"
+                || status == "executed_command")
     }
 }
 
-struct HistoryEntryItem: Equatable, Identifiable {
-    let id: String
-    let title: String
-    let subtitle: String
-    let body: String
-    let intent: String
-    var pinned: Bool = false
+// MARK: - Native Structured Markdown Parser & Inline Formatter
+
+enum MarkdownBlock: Equatable, Identifiable {
+    case heading(id: Int, level: Int, text: String)
+    case codeBlock(id: Int, language: String, code: String)
+    case bulletItem(id: Int, indent: Int, text: String)
+    case numberedItem(id: Int, indent: Int, marker: String, text: String)
+    case quote(id: Int, text: String)
+    case divider(id: Int)
+    case paragraph(id: Int, text: String)
+
+    var id: Int {
+        switch self {
+        case .heading(let id, _, _),
+             .codeBlock(let id, _, _),
+             .bulletItem(let id, _, _),
+             .numberedItem(let id, _, _, _),
+             .quote(let id, _),
+             .divider(let id),
+             .paragraph(let id, _):
+            return id
+        }
+    }
 }
 
-struct QuickActionChip: Equatable, Identifiable {
+private func parseNumberedListPrefix(_ trimmed: String) -> (marker: String, rest: String)? {
+    var digitsEnd = trimmed.startIndex
+    while digitsEnd < trimmed.endIndex, trimmed[digitsEnd].isNumber {
+        digitsEnd = trimmed.index(after: digitsEnd)
+    }
+    guard digitsEnd > trimmed.startIndex, digitsEnd < trimmed.endIndex else {
+        return nil
+    }
+    let punct = trimmed[digitsEnd]
+    guard punct == "." || punct == ")" else {
+        return nil
+    }
+    let afterPunct = trimmed.index(after: digitsEnd)
+    let marker = String(trimmed[..<afterPunct])
+    if afterPunct == trimmed.endIndex {
+        return (marker, "")
+    }
+    guard trimmed[afterPunct].isWhitespace else {
+        return nil
+    }
+    let rest = String(trimmed[afterPunct...]).trimmingCharacters(in: .whitespaces)
+    return (marker, rest)
+}
+
+func parseMarkdownBlocks(_ raw: String) -> [MarkdownBlock] {
+    let normalized = raw
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+    let lines = normalized.components(separatedBy: "\n")
+    var blocks: [MarkdownBlock] = []
+    var nextID = 0
+    var paragraphLines: [String] = []
+
+    var inCodeBlock = false
+    var codeLang = ""
+    var codeLines: [String] = []
+
+    func flushParagraph() {
+        guard !paragraphLines.isEmpty else { return }
+        let joined = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        paragraphLines.removeAll()
+        if !joined.isEmpty {
+            blocks.append(.paragraph(id: nextID, text: joined))
+            nextID += 1
+        }
+    }
+
+    var i = 0
+    while i < lines.count {
+        let rawLine = lines[i]
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+        if inCodeBlock {
+            if trimmed.hasPrefix("```") {
+                blocks.append(.codeBlock(id: nextID, language: codeLang, code: codeLines.joined(separator: "\n")))
+                nextID += 1
+                inCodeBlock = false
+                codeLang = ""
+                codeLines.removeAll()
+            } else {
+                codeLines.append(rawLine)
+            }
+            i += 1
+            continue
+        }
+
+        if trimmed.hasPrefix("```") {
+            flushParagraph()
+            inCodeBlock = true
+            codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            codeLines.removeAll()
+            i += 1
+            continue
+        }
+
+        if trimmed.isEmpty {
+            flushParagraph()
+            i += 1
+            continue
+        }
+
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            flushParagraph()
+            blocks.append(.divider(id: nextID))
+            nextID += 1
+            i += 1
+            continue
+        }
+
+        if trimmed.hasPrefix("#") {
+            var hashes = 0
+            for ch in trimmed {
+                if ch == "#" { hashes += 1 } else { break }
+            }
+            let afterHashes = trimmed.dropFirst(hashes)
+            if hashes >= 1, hashes <= 6, afterHashes.first?.isWhitespace == true {
+                let headingText = afterHashes.trimmingCharacters(in: .whitespaces)
+                if !headingText.isEmpty {
+                    flushParagraph()
+                    blocks.append(.heading(id: nextID, level: min(4, hashes), text: headingText))
+                    nextID += 1
+                    i += 1
+                    continue
+                }
+            }
+        }
+
+        if trimmed.hasPrefix(">") {
+            let quoteBody = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            if !quoteBody.isEmpty {
+                flushParagraph()
+                blocks.append(.quote(id: nextID, text: quoteBody))
+                nextID += 1
+                i += 1
+                continue
+            }
+        }
+
+        let leadingSpaces = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).reduce(0) { acc, ch in
+            acc + (ch == "\t" ? 2 : 1)
+        }
+        let indent = min(2, leadingSpaces / 2)
+
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+            let itemText = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            flushParagraph()
+            blocks.append(.bulletItem(id: nextID, indent: indent, text: itemText))
+            nextID += 1
+            i += 1
+            continue
+        }
+
+        if let numbered = parseNumberedListPrefix(trimmed) {
+            flushParagraph()
+            var itemText = numbered.rest
+            if itemText.isEmpty && i + 1 < lines.count {
+                let peekTrimmed = lines[i + 1].trimmingCharacters(in: .whitespaces)
+                if !peekTrimmed.isEmpty,
+                   !peekTrimmed.hasPrefix("#"),
+                   !peekTrimmed.hasPrefix("```"),
+                   !peekTrimmed.hasPrefix("- "),
+                   !peekTrimmed.hasPrefix("* "),
+                   parseNumberedListPrefix(peekTrimmed) == nil {
+                    itemText = peekTrimmed
+                    i += 1
+                }
+            }
+            blocks.append(.numberedItem(id: nextID, indent: indent, marker: numbered.marker, text: itemText))
+            nextID += 1
+            i += 1
+            continue
+        }
+
+        paragraphLines.append(rawLine)
+        i += 1
+    }
+
+    if inCodeBlock {
+        blocks.append(.codeBlock(id: nextID, language: codeLang, code: codeLines.joined(separator: "\n")))
+    } else {
+        flushParagraph()
+    }
+    return blocks
+}
+
+func styledInlineMarkdown(_ text: String, baseFontSize: CGFloat) -> AttributedString {
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    var attributed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    for run in attributed.runs {
+        if run.inlinePresentationIntent?.contains(.code) == true {
+            attributed[run.range].font = .system(
+                size: max(11.5, baseFontSize - 0.8),
+                weight: .medium,
+                design: .monospaced
+            )
+            attributed[run.range].foregroundColor = Color(red: 0.72, green: 0.87, blue: 1.0)
+            attributed[run.range].backgroundColor = Color.white.opacity(0.12)
+        } else if run.link != nil {
+            attributed[run.range].foregroundColor = Color(red: 0.54, green: 0.78, blue: 1.0)
+            attributed[run.range].underlineStyle = .single
+        }
+    }
+    return attributed
+}
+
+enum ReaderLayoutMetrics {
+    static let prosePanelWidth: CGFloat = 456.0
+    static let codePanelWidth: CGFloat = 576.0
+    static let widePanelSize = NSSize(width: 696.0, height: 580.0)
+    static let horizontalContentInset: CGFloat = 48.0
+    static let bodyVerticalPadding: CGFloat = 20.0
+    static let chromeHeight: CGFloat = 113.0
+    static let statusBannerHeight: CGFloat = 29.0
+    static let minAutoHeight: CGFloat = 160.0
+    static let maxAutoHeight: CGFloat = 536.0
+
+    static func effectiveChromeHeight(for item: DoneResultItem) -> CGFloat {
+        chromeHeight + (item.hasReaderStatusBanner ? statusBannerHeight : 0.0)
+    }
+}
+
+private func measureReaderMarkdownTextHeight(
+    _ rawText: String,
+    font: NSFont,
+    lineSpacing: CGFloat,
+    width: CGFloat
+) -> CGFloat {
+    let plain = String(styledInlineMarkdown(rawText, baseFontSize: font.pointSize).characters)
+    let paragraphStyle = NSMutableParagraphStyle()
+    paragraphStyle.lineSpacing = lineSpacing
+    let rect = (plain as NSString).boundingRect(
+        with: NSSize(width: max(80.0, width), height: .greatestFiniteMagnitude),
+        options: [.usesLineFragmentOrigin, .usesFontLeading],
+        attributes: [
+            .font: font,
+            .paragraphStyle: paragraphStyle,
+        ]
+    )
+    let singleLine = ceil(font.ascender - font.descender + font.leading)
+    return ceil(max(singleLine, rect.height))
+}
+
+func estimateIdealReaderSize(for item: DoneResultItem) -> NSSize {
+    let blocks = parseMarkdownBlocks(item.body)
+    let hasCodeBlock = blocks.contains { block in
+        if case .codeBlock = block { return true }
+        return false
+    }
+    let panelWidth = hasCodeBlock
+        ? ReaderLayoutMetrics.codePanelWidth
+        : ReaderLayoutMetrics.prosePanelWidth
+    let contentWidth = max(200.0, panelWidth - ReaderLayoutMetrics.horizontalContentInset)
+
+    var blocksHeight: CGFloat = 0.0
+    for (idx, block) in blocks.enumerated() {
+        if idx > 0 {
+            blocksHeight += 10.0
+        }
+        switch block {
+        case .heading(_, let level, let text):
+            let fontSize: CGFloat = level == 1 ? 16.0 : (level == 2 ? 14.8 : 13.6)
+            let weight: NSFont.Weight = level <= 2 ? .bold : .semibold
+            blocksHeight += measureReaderMarkdownTextHeight(
+                text,
+                font: .systemFont(ofSize: fontSize, weight: weight),
+                lineSpacing: 2.0,
+                width: contentWidth
+            ) + (level <= 2 ? 4.0 : 2.0)
+
+        case .paragraph(_, let text):
+            blocksHeight += measureReaderMarkdownTextHeight(
+                text,
+                font: .systemFont(ofSize: 13.4, weight: .regular),
+                lineSpacing: 4.0,
+                width: contentWidth
+            )
+
+        case .bulletItem(_, let indent, let text):
+            let inset = CGFloat(indent) * 14.0 + 20.0
+            blocksHeight += measureReaderMarkdownTextHeight(
+                text,
+                font: .systemFont(ofSize: 13.4, weight: .regular),
+                lineSpacing: 3.5,
+                width: contentWidth - inset
+            )
+
+        case .numberedItem(_, let indent, _, let text):
+            let inset = CGFloat(indent) * 14.0 + 30.0
+            blocksHeight += measureReaderMarkdownTextHeight(
+                text,
+                font: .systemFont(ofSize: 13.4, weight: .regular),
+                lineSpacing: 3.5,
+                width: contentWidth - inset
+            )
+
+        case .quote(_, let text):
+            blocksHeight += measureReaderMarkdownTextHeight(
+                text,
+                font: .systemFont(ofSize: 13.0, weight: .regular),
+                lineSpacing: 3.5,
+                width: contentWidth - 16.0
+            ) + 4.0
+
+        case .codeBlock(_, _, let code):
+            let lineCount = max(1, code.components(separatedBy: "\n").count)
+            blocksHeight += 51.0 + CGFloat(lineCount) * 18.0
+
+        case .divider:
+            blocksHeight += 9.0
+        }
+    }
+
+    let totalBodyHeight = blocksHeight + ReaderLayoutMetrics.bodyVerticalPadding
+    let targetHeight = min(
+        max(
+            ceil(totalBodyHeight + ReaderLayoutMetrics.effectiveChromeHeight(for: item)),
+            ReaderLayoutMetrics.minAutoHeight
+        ),
+        ReaderLayoutMetrics.maxAutoHeight
+    )
+    return NSSize(width: panelWidth, height: targetHeight)
+}
+
+struct NudgeMicroAction: Equatable, Identifiable {
     let id: String
     let label: String
+    let kind: String
     let instruction: String
-    let icon: String
+}
+
+struct CopyNudgeItem: Equatable {
+    let id: UUID = UUID()
+    let sourceApp: String
+    let hasImage: Bool
+    let title: String
+    let subtitle: String
+    let canMuteApp: Bool
+    let microActions: [NudgeMicroAction]
 }
 
 // MARK: - Push-to-Talk Voice Dictation Controller
@@ -282,10 +614,9 @@ final class VoiceDictationController: @unchecked Sendable {
 
 enum CapsuleMode: Equatable {
     case idle
+    case nudge(CopyNudgeItem)
     case prompt
-    case history
     case thinking(String)
-    case approval(ApprovalRequestItem)
     case done(DoneResultItem)
 }
 
@@ -293,36 +624,27 @@ enum CapsuleMode: Equatable {
 final class CompanionViewModel: ObservableObject {
     @Published var mode: CapsuleMode = .idle
     @Published var isPaused: Bool = false
+    @Published var mutedApps: [String] = []
     @Published var showOwl: Bool = true
     @Published var promptText: String = ""
     @Published var promptFocusTrigger: Int = 0
     @Published var keystrokeBounce: CGFloat = 0.0
     @Published var clipboardBadge: String? = nil
-
-    // Feature 1: Drag & Drop onto the Owl
-    @Published var isDropTargeted: Bool = false
-    @Published var droppedText: String = ""
-    @Published var droppedImagePath: String = ""
-    @Published var droppedLabel: String = ""
-
-    // Feature 2: "Look at My Screen" toggle
+    @Published var clipboardPreview: String = ""
     @Published var includeScreen: Bool = false
-
-    // Feature 5: Highlighted Selection (AXSelectedText)
-    @Published var selectedText: String = ""
     @Published var selectedSourceApp: String = ""
-
-    // Feature 4 & 6: Copy confirmation & Time-Machine History
     @Published var copiedFeedback: Bool = false
-    @Published var serverHistory: [HistoryEntryItem] = []
-    @Published var localClipboardHistory: [HistoryEntryItem] = []
-    @Published var historySearchQuery: String = ""
-    @Published var pinnedItemIDs: Set<String> = []
-
-    // Multi-turn Refinement & Voice Dictation
+    @Published var copiedCodeBlockID: Int? = nil
     @Published var refineText: String = ""
+    @Published var refineFocusTrigger: Int = 0
     @Published var isListeningVoice: Bool = false
+    @Published var isListeningRefineVoice: Bool = false
     @Published var wasVoiceInput: Bool = false
+    @Published var activeOutput: DoneResultItem? = nil
+    @Published var isReaderVisible: Bool = false
+    @Published var isRefiningOutput: Bool = false
+    @Published var isReaderWide: Bool = false
+    @Published var happyPulse: Bool = false
     let voiceController = VoiceDictationController()
 
     var sendCommand: (([String: Any]) -> Void)?
@@ -330,78 +652,51 @@ final class CompanionViewModel: ObservableObject {
     var onPromptExited: (() -> Void)?
     var onInsertIntoPreviousApp: ((String) -> Void)?
     var onToggleOwlPersisted: ((Bool) -> Void)?
+    var onReaderNewOutput: ((DoneResultItem, Bool) -> Void)?
+    var onMeasuredBodyHeight: ((UUID, CGFloat) -> Void)?
+    var onReaderUserResized: (() -> Void)?
+    var onReaderVisibilityChanged: ((Bool) -> Void)?
+    var onToggleReaderZoom: (() -> Void)?
     var onQuitRequested: (() -> Void)?
 
     private var autoCollapseTask: Task<Void, Never>?
     private var bounceResetTask: Task<Void, Never>?
-    private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
+    private var happyPulseTask: Task<Void, Never>?
+
+    var hasMinimizedOutput: Bool {
+        activeOutput != nil && !isReaderVisible
+    }
 
     var owlMood: OwlMood {
-        if isListeningVoice {
+        if isListeningVoice || isListeningRefineVoice {
             return .attentive
         }
-        if isDropTargeted {
-            return .typing
+        if isRefiningOutput {
+            return .thinking
         }
         switch mode {
         case .idle:
-            return .idle
-        case .prompt, .history:
+            return happyPulse ? .happy : .idle
+        case .nudge:
+            return .attentive
+        case .prompt:
             return .typing
         case .thinking:
             return .thinking
-        case .approval:
-            return .attentive
         case .done:
             return .happy
         }
     }
 
-    var quickActionChips: [QuickActionChip] {
-        let hasImage = !droppedImagePath.isEmpty || includeScreen || clipboardBadge == "Screenshot"
-        let activeText = (!selectedText.isEmpty ? selectedText : (!droppedText.isEmpty ? droppedText : (NSPasteboard.general.string(forType: .string) ?? ""))).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if hasImage && activeText.isEmpty {
-            return [
-                QuickActionChip(id: "qa-ocr", label: "Extract Text", instruction: "Extract all text and key details from this image", icon: "doc.text.viewfinder"),
-                QuickActionChip(id: "qa-sum", label: "Summarize", instruction: "Summarize the key points in this screenshot", icon: "sparkles"),
-                QuickActionChip(id: "qa-todo", label: "Create Task", instruction: "Create a reminder task from this screenshot", icon: "checkmark.circle"),
-            ]
-        }
-        if activeText.contains("Traceback") || activeText.contains("Error:") || activeText.contains("Exception") || activeText.contains("PANIC") {
-            return [
-                QuickActionChip(id: "qa-err", label: "Explain Error", instruction: "Explain the root cause of this error and how to fix it", icon: "stethoscope"),
-                QuickActionChip(id: "qa-bug", label: "Open Issue", instruction: "Create a bug report issue ticket for this crash", icon: "ladybug"),
-                QuickActionChip(id: "qa-fix", label: "Suggest Fix", instruction: "Write the code fix for this stack trace", icon: "wrench.and.screwdriver"),
-            ]
-        }
-        if activeText.contains("func ") || activeText.contains("def ") || activeText.contains("class ") || activeText.contains("const ") {
-            return [
-                QuickActionChip(id: "qa-code", label: "Explain Code", instruction: "Explain what this code does concisely", icon: "chevron.left.forwardslash.chevron.right"),
-                QuickActionChip(id: "qa-ref", label: "Refactor", instruction: "Refactor and clean up this code", icon: "wand.and.stars"),
-                QuickActionChip(id: "qa-bugs", label: "Find Bugs", instruction: "Check this code for edge cases or bugs", icon: "ant"),
-            ]
-        }
-        return [
-            QuickActionChip(id: "qa-reply", label: "Draft Reply", instruction: "Write a concise, natural reply to this message", icon: "bubble.left.and.bubble.right"),
-            QuickActionChip(id: "qa-sum", label: "Summarize", instruction: "Summarize this into key bullet points", icon: "list.bullet"),
-            QuickActionChip(id: "qa-gram", label: "Fix Grammar", instruction: "Polish and fix grammar while keeping the tone natural", icon: "text.badge.checkmark"),
-            QuickActionChip(id: "qa-short", label: "Make Shorter", instruction: "Rewrite this to be much shorter and more direct", icon: "arrow.down.right.and.arrow.up.left"),
-        ]
-    }
-
     var isExpandedSurface: Bool {
         switch mode {
-        case .history:
+        case .prompt, .nudge:
             return true
-        case .done(let item):
-            return item.hasExpandableCard
         default:
             return false
         }
     }
 
-    /// Normalized (-0.5 ... +0.5) horizontal eye/head tracking across the prompt input bar as the user types.
     var typingGazeProgress: Double {
         guard case .prompt = mode else { return 0.0 }
         let count = promptText.count
@@ -410,75 +705,51 @@ final class CompanionViewModel: ObservableObject {
         return clamped - 0.5
     }
 
-    var combinedHistoryItems: [HistoryEntryItem] {
-        var merged: [HistoryEntryItem] = []
-        var seenBodies = Set<String>()
-        for rawItem in serverHistory + localClipboardHistory {
-            let key = rawItem.body.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty, !seenBodies.contains(key) else { continue }
-            seenBodies.insert(key)
-            var item = rawItem
-            if pinnedItemIDs.contains(item.id) {
-                item.pinned = true
-            }
-            merged.append(item)
-        }
-        merged.sort { a, b in
-            if a.pinned != b.pinned {
-                return a.pinned && !b.pinned
-            }
-            return false
-        }
-        let query = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !query.isEmpty {
-            merged = merged.filter {
-                $0.title.lowercased().contains(query)
-                    || $0.subtitle.lowercased().contains(query)
-                    || $0.body.lowercased().contains(query)
-                    || $0.intent.lowercased().contains(query)
-            }
-        }
-        return Array(merged.prefix(12))
-    }
-
-    func pollLocalClipboardSnapshot() {
-        let pb = NSPasteboard.general
-        let cc = pb.changeCount
-        guard cc != lastObservedChangeCount else { return }
-        lastObservedChangeCount = cc
-        guard let raw = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              raw.count <= 4000 else {
-            return
-        }
-        let firstLine = raw.components(separatedBy: .newlines).first ?? raw
-        let entry = HistoryEntryItem(
-            id: "clip-\(cc)",
-            title: String(firstLine.prefix(54)),
-            subtitle: "Clipboard Copy",
-            body: raw,
-            intent: "clipboard"
-        )
-        localClipboardHistory.removeAll { $0.body == raw }
-        localClipboardHistory.insert(entry, at: 0)
-        if localClipboardHistory.count > 6 {
-            localClipboardHistory = Array(localClipboardHistory.prefix(6))
-        }
-    }
-
     func refreshClipboardBadge() {
         let pb = NSPasteboard.general
         let imgTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
         if pb.availableType(from: imgTypes) != nil {
             clipboardBadge = "Screenshot"
+            clipboardPreview = "Screenshot on clipboard"
             return
         }
         if let str = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !str.isEmpty {
             clipboardBadge = "Clip"
+            let oneLine = str.replacingOccurrences(of: "\n", with: " ")
+            clipboardPreview = String(oneLine.prefix(46))
             return
         }
         clipboardBadge = nil
+        clipboardPreview = ""
+    }
+
+    func triggerSmartExplain() {
+        refreshClipboardBadge()
+        if clipboardBadge == nil {
+            includeScreen = true
+            promptText = "Explain what is on my screen clearly and concisely"
+        } else {
+            promptText = "Explain this clearly and concisely"
+        }
+        submitPrompt()
+    }
+
+    func triggerSmartRemindMe() {
+        refreshClipboardBadge()
+        if clipboardBadge != nil {
+            promptText = "Remind me"
+            submitPrompt()
+        } else {
+            promptText = "Remind me to "
+            promptFocusTrigger &+= 1
+        }
+    }
+
+    func triggerExplainScreen() {
+        includeScreen = true
+        promptText = "Explain what is on my screen clearly and concisely"
+        submitPrompt()
     }
 
     func noteKeystroke() {
@@ -495,37 +766,8 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
-    func attachDroppedText(_ text: String, label: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        droppedText = String(trimmed.prefix(12_000))
-        droppedImagePath = ""
-        droppedLabel = label
-        openPrompt(preserveAttachments: true)
-    }
-
-    func attachDroppedImage(path: String, label: String) {
-        droppedImagePath = path
-        droppedText = ""
-        droppedLabel = label
-        openPrompt(preserveAttachments: true)
-    }
-
-    func clearDroppedAttachment() {
-        droppedText = ""
-        droppedImagePath = ""
-        droppedLabel = ""
-    }
-
-    func clearSelectionAttachment() {
-        selectedText = ""
-    }
-
-    func openPrompt(preserveAttachments: Bool = false) {
+    func openPrompt() {
         autoCollapseTask?.cancel()
-        if !preserveAttachments {
-            // Keep existing attachments if already in .prompt, otherwise refresh
-        }
         refreshClipboardBadge()
         onPromptEntered?()
         withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
@@ -541,14 +783,20 @@ final class CompanionViewModel: ObservableObject {
         promptText = ""
         keystrokeBounce = 0.0
         includeScreen = false
-        clearDroppedAttachment()
-        clearSelectionAttachment()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             if case .prompt = mode {
                 mode = .idle
             }
         }
         onPromptExited?()
+    }
+
+    func togglePrompt() {
+        if case .prompt = mode {
+            closePrompt()
+        } else {
+            openPrompt()
+        }
     }
 
     func toggleVoiceDictation() {
@@ -558,9 +806,9 @@ final class CompanionViewModel: ObservableObject {
             return
         }
         if case .prompt = mode {
-            // Already in prompt
+            // Already open
         } else {
-            openPrompt(preserveAttachments: true)
+            openPrompt()
         }
         isListeningVoice = true
         wasVoiceInput = true
@@ -575,9 +823,44 @@ final class CompanionViewModel: ObservableObject {
         )
     }
 
-    func runQuickAction(_ chip: QuickActionChip) {
-        promptText = chip.instruction
-        submitPrompt()
+    func submitPrompt() {
+        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || includeScreen else {
+            closePrompt()
+            return
+        }
+        let finalInstruction = trimmed.isEmpty ? "Explain what is on my screen clearly and concisely" : trimmed
+        let sentScreen = includeScreen
+        let sentApp = selectedSourceApp
+        let sentVoice = wasVoiceInput
+
+        voiceController.stopDictation()
+        isListeningVoice = false
+        wasVoiceInput = false
+        promptText = ""
+        keystrokeBounce = 0.0
+        includeScreen = false
+        onPromptExited?()
+
+        let thinkingLabel: String
+        if sentVoice {
+            thinkingLabel = "Processing voice command…"
+        } else if sentScreen {
+            thinkingLabel = "Looking at your screen…"
+        } else {
+            thinkingLabel = "Thinking…"
+        }
+
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            mode = .thinking(thinkingLabel)
+        }
+        sendCommand?([
+            "type": "prompt_submit",
+            "instruction": finalInstruction,
+            "include_screen": sentScreen,
+            "source_app": sentApp,
+            "is_voice": sentVoice,
+        ])
     }
 
     func submitRefinement(_ instruction: String, previousOutput: String) {
@@ -585,9 +868,18 @@ final class CompanionViewModel: ObservableObject {
         let cleanPrev = previousOutput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanInstr.isEmpty, !cleanPrev.isEmpty else { return }
         autoCollapseTask?.cancel()
+        if isListeningRefineVoice {
+            voiceController.stopDictation()
+            isListeningRefineVoice = false
+        }
         refineText = ""
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-            mode = .thinking("Refining response…")
+        withAnimation(.easeInOut(duration: 0.20)) {
+            isRefiningOutput = true
+        }
+        if !isReaderVisible {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                mode = .thinking("Refining response…")
+            }
         }
         sendCommand?([
             "type": "refine_submit",
@@ -597,76 +889,72 @@ final class CompanionViewModel: ObservableObject {
         ])
     }
 
-    func togglePinHistoryItem(_ item: HistoryEntryItem) {
-        let nowPinned: Bool
-        if pinnedItemIDs.contains(item.id) || item.pinned {
-            pinnedItemIDs.remove(item.id)
-            nowPinned = false
-        } else {
-            pinnedItemIDs.insert(item.id)
-            nowPinned = true
+    func toggleRefineVoiceDictation() {
+        if isListeningRefineVoice {
+            voiceController.stopDictation()
+            isListeningRefineVoice = false
+            return
         }
-        for idx in serverHistory.indices where serverHistory[idx].id == item.id {
-            serverHistory[idx].pinned = nowPinned
+        if isListeningVoice {
+            voiceController.stopDictation()
+            isListeningVoice = false
         }
-        for idx in localClipboardHistory.indices where localClipboardHistory[idx].id == item.id {
-            localClipboardHistory[idx].pinned = nowPinned
-        }
-        sendCommand?([
-            "type": "pin_toggle",
-            "item_id": item.id,
-            "pin": nowPinned,
-            "item": [
-                "id": item.id,
-                "title": item.title,
-                "subtitle": item.subtitle,
-                "body": item.body,
-                "intent": item.intent,
-            ],
-        ])
-    }
-
-    func togglePrompt() {
-        if case .prompt = mode {
-            closePrompt()
-        } else {
-            openPrompt()
-        }
-    }
-
-    func openHistoryDrawer() {
-        autoCollapseTask?.cancel()
-        pollLocalClipboardSnapshot()
-        onPromptEntered?()
-        sendCommand?(["type": "history_request"])
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
-            mode = .history
-        }
-    }
-
-    func toggleHistoryDrawer() {
-        if case .history = mode {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                mode = .idle
+        isListeningRefineVoice = true
+        refineFocusTrigger &+= 1
+        voiceController.startDictation(
+            onTranscript: { [weak self] text in
+                self?.refineText = text
+            },
+            onFinished: { [weak self] in
+                self?.isListeningRefineVoice = false
             }
-            onPromptExited?()
-        } else {
-            openHistoryDrawer()
-        }
+        )
     }
 
-    func useHistoryItemInPrompt(_ item: HistoryEntryItem) {
-        droppedText = item.body
-        droppedImagePath = ""
-        droppedLabel = item.title
-        openPrompt(preserveAttachments: true)
+    func minimizeReader() {
+        if isListeningRefineVoice {
+            voiceController.stopDictation()
+            isListeningRefineVoice = false
+        }
+        guard activeOutput != nil else { return }
+        isReaderVisible = false
+        onReaderVisibilityChanged?(false)
+    }
+
+    func reopenReader() {
+        guard activeOutput != nil else { return }
+        isReaderVisible = true
+        onReaderVisibilityChanged?(true)
+    }
+
+    func closeReader() {
+        if isListeningRefineVoice {
+            voiceController.stopDictation()
+            isListeningRefineVoice = false
+        }
+        isRefiningOutput = false
+        refineText = ""
+        isReaderVisible = false
+        activeOutput = nil
+        onReaderVisibilityChanged?(false)
+    }
+
+    func toggleReaderZoom() {
+        onToggleReaderZoom?()
+    }
+
+    func reportMeasuredBodyHeight(_ height: CGFloat, for id: UUID) {
+        onMeasuredBodyHeight?(id, height)
+    }
+
+    func markReaderManuallyResized() {
+        onReaderUserResized?()
     }
 
     func copyTextToClipboard(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-        lastObservedChangeCount = pb.changeCount
         withAnimation(.easeInOut(duration: 0.15)) {
             copiedFeedback = true
         }
@@ -676,8 +964,24 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
+    func copyCodeSnippet(_ code: String, blockID: Int) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(code, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedCodeBlockID = blockID
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if self?.copiedCodeBlockID == blockID {
+                self?.copiedCodeBlockID = nil
+            }
+        }
+    }
+
     func insertResultIntoApp(_ text: String) {
         copyTextToClipboard(text)
+        closeReader()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             mode = .idle
         }
@@ -696,74 +1000,55 @@ final class CompanionViewModel: ObservableObject {
         onPromptExited?()
     }
 
-    func submitPrompt() {
-        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasAttachment = !droppedText.isEmpty || !droppedImagePath.isEmpty || !selectedText.isEmpty || includeScreen
-        guard !trimmed.isEmpty || hasAttachment else {
-            closePrompt()
-            return
-        }
-        let finalInstruction = trimmed.isEmpty ? "Analyze and act on this content" : trimmed
-        let sentSelected = selectedText
-        let sentDroppedText = droppedText
-        let sentDroppedImg = droppedImagePath
-        let sentDroppedLbl = droppedLabel
-        let sentScreen = includeScreen
-        let sentApp = selectedSourceApp
-        let sentVoice = wasVoiceInput
-
-        voiceController.stopDictation()
-        isListeningVoice = false
-        wasVoiceInput = false
-        promptText = ""
-        keystrokeBounce = 0.0
-        includeScreen = false
-        clearDroppedAttachment()
-        clearSelectionAttachment()
-        onPromptExited?()
-
-        let thinkingLabel: String
-        if sentVoice {
-            thinkingLabel = "Processing voice command…"
-        } else if !sentDroppedImg.isEmpty {
-            thinkingLabel = "Inspecting \(sentDroppedLbl.isEmpty ? "dropped image" : sentDroppedLbl)…"
-        } else if sentScreen {
-            thinkingLabel = "Looking at your screen…"
-        } else if !sentDroppedText.isEmpty {
-            thinkingLabel = "Reading \(sentDroppedLbl.isEmpty ? "dropped file" : sentDroppedLbl)…"
-        } else if !sentSelected.isEmpty {
-            thinkingLabel = "Reading selection…"
-        } else {
-            thinkingLabel = "Thinking…"
-        }
-
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-            mode = .thinking(thinkingLabel)
-        }
-        sendCommand?([
-            "type": "prompt_submit",
-            "instruction": finalInstruction,
-            "selected_text": sentSelected,
-            "dropped_text": sentDroppedText,
-            "dropped_image_path": sentDroppedImg,
-            "dropped_label": sentDroppedLbl,
-            "include_screen": sentScreen,
-            "source_app": sentApp,
-            "is_voice": sentVoice,
-        ])
-    }
-
-    func runClipboardNow() {
-        autoCollapseTask?.cancel()
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-            mode = .thinking("Reading clipboard…")
-        }
-        sendCommand?(["type": "act_now"])
-    }
-
     func togglePause() {
         isPaused.toggle()
         sendCommand?(["type": "toggle_pause"])
+    }
+
+    func muteApp(_ appName: String) {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        autoCollapseTask?.cancel()
+        if !mutedApps.contains(trimmed) {
+            mutedApps.append(trimmed)
+            mutedApps.sort()
+        }
+        sendCommand?(["type": "mute_app", "app": trimmed])
+    }
+
+    func unmuteApp(_ appName: String) {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        mutedApps.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        sendCommand?(["type": "unmute_apps", "app": trimmed])
+    }
+
+    func unmuteAllApps() {
+        mutedApps.removeAll()
+        sendCommand?(["type": "unmute_apps"])
+    }
+
+    func dismissNudge() {
+        autoCollapseTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            if case .nudge = mode {
+                mode = .idle
+            }
+        }
+    }
+
+    func runNudgeAction(_ action: NudgeMicroAction, nudge: CopyNudgeItem) {
+        autoCollapseTask?.cancel()
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            mode = .thinking(nudge.hasImage ? "Reading screenshot…" : "Working…")
+        }
+        sendCommand?([
+            "type": "nudge_action",
+            "action_id": action.id,
+            "kind": action.kind,
+            "instruction": action.instruction,
+            "source_app": nudge.sourceApp,
+        ])
     }
 
     func triggerUndo() {
@@ -771,29 +1056,25 @@ final class CompanionViewModel: ObservableObject {
         sendCommand?(["type": "undo"])
     }
 
-    func respondApproval(requestID: String, choice: String) {
-        autoCollapseTask?.cancel()
-        sendCommand?([
-            "type": "approval_response",
-            "request_id": requestID,
-            "choice": choice,
-        ])
-        if choice == "cancel" {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                mode = .idle
-            }
-        } else {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                mode = .thinking("Working…")
-            }
-        }
-    }
-
     func toggleOwlVisibility() {
         withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
             showOwl.toggle()
         }
         onToggleOwlPersisted?(showOwl)
+    }
+
+    private func pulseOwlHappyBriefly() {
+        happyPulseTask?.cancel()
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.76)) {
+            happyPulse = true
+        }
+        happyPulseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            withAnimation(.easeInOut(duration: 0.30)) {
+                self.happyPulse = false
+            }
+        }
     }
 
     func handleServerEvent(_ msg: [String: Any]) {
@@ -805,44 +1086,60 @@ final class CompanionViewModel: ObservableObject {
                     isPaused = paused
                 }
             }
-        case "history_list":
-            if let rawItems = msg["items"] as? [[String: Any]] {
-                self.serverHistory = rawItems.compactMap { dict in
-                    let id = (dict["id"] as? String) ?? UUID().uuidString
-                    let title = (dict["title"] as? String) ?? "Action"
-                    let subtitle = (dict["subtitle"] as? String) ?? ""
-                    let body = (dict["body"] as? String) ?? ""
-                    let intent = (dict["intent"] as? String) ?? "note"
-                    let isPinned = (dict["pinned"] as? Bool) ?? false
-                    if isPinned {
-                        self.pinnedItemIDs.insert(id)
+            if let muted = msg["muted_apps"] as? [String] {
+                mutedApps = muted
+            }
+        case "nudge":
+            switch mode {
+            case .prompt, .thinking:
+                break
+            case .idle, .nudge, .done:
+                autoCollapseTask?.cancel()
+                let rawActions = (msg["micro_actions"] as? [[String: Any]]) ?? []
+                let actions: [NudgeMicroAction] = rawActions.compactMap { dict in
+                    let id = (dict["id"] as? String) ?? ""
+                    let label = (dict["label"] as? String) ?? ""
+                    let kind = (dict["kind"] as? String) ?? "prompt"
+                    let instruction = (dict["instruction"] as? String) ?? ""
+                    guard !id.isEmpty, !label.isEmpty else { return nil }
+                    return NudgeMicroAction(id: id, label: label, kind: kind, instruction: instruction)
+                }
+                let item = CopyNudgeItem(
+                    sourceApp: (msg["source_app"] as? String) ?? "macOS",
+                    hasImage: (msg["has_image"] as? Bool) ?? false,
+                    title: (msg["title"] as? String) ?? "Copied",
+                    subtitle: (msg["subtitle"] as? String) ?? "",
+                    canMuteApp: (msg["can_mute_app"] as? Bool) ?? false,
+                    microActions: actions
+                )
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
+                    mode = .nudge(item)
+                }
+                let currentID = item.id
+                autoCollapseTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 7_000_000_000)
+                    guard !Task.isCancelled, let self = self else { return }
+                    if case .nudge(let active) = self.mode, active.id == currentID {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                            self.mode = .idle
+                        }
                     }
-                    guard !title.isEmpty || !body.isEmpty else { return nil }
-                    return HistoryEntryItem(id: id, title: title, subtitle: subtitle, body: body, intent: intent, pinned: isPinned)
                 }
             }
         case "thinking":
             autoCollapseTask?.cancel()
+            if isRefiningOutput && isReaderVisible {
+                break
+            }
             let sub = (msg["subtitle"] as? String) ?? "Thinking…"
             withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
                 mode = .thinking(sub)
             }
-        case "approval_request":
-            autoCollapseTask?.cancel()
-            let item = ApprovalRequestItem(
-                requestID: (msg["request_id"] as? String) ?? "",
-                intent: (msg["intent"] as? String) ?? "",
-                title: (msg["title"] as? String) ?? "Confirm Action",
-                subtitle: (msg["subtitle"] as? String) ?? "",
-                primaryLabel: (msg["primary_label"] as? String) ?? "Approve",
-                secondaryLabel: (msg["secondary_label"] as? String) ?? ""
-            )
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
-                mode = .approval(item)
-            }
         case "done":
             autoCollapseTask?.cancel()
             copiedFeedback = false
+            copiedCodeBlockID = nil
+            isRefiningOutput = false
             let item = DoneResultItem(
                 title: (msg["title"] as? String) ?? "Done",
                 subtitle: (msg["subtitle"] as? String) ?? "",
@@ -850,25 +1147,42 @@ final class CompanionViewModel: ObservableObject {
                 status: (msg["status"] as? String) ?? "done",
                 canUndo: (msg["can_undo"] as? Bool) ?? false
             )
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                mode = .done(item)
-            }
-            let currentID = item.id
-            let delayNs: UInt64 = item.hasExpandableCard ? 14_000_000_000 : 3_800_000_000
-            autoCollapseTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled, let self = self else { return }
-                if case .done(let active) = self.mode, active.id == currentID {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                        self.mode = .idle
+            if item.hasExpandableCard {
+                let wasVisible = isReaderVisible
+                activeOutput = item
+                isReaderVisible = true
+                isReaderWide = false
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    mode = .idle
+                }
+                pulseOwlHappyBriefly()
+                onReaderNewOutput?(item, wasVisible)
+                onReaderVisibilityChanged?(true)
+            } else {
+                if item.status == "undone", var currentOut = activeOutput, currentOut.canUndo {
+                    currentOut.canUndo = false
+                    activeOutput = currentOut
+                }
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                    mode = .done(item)
+                }
+                let currentID = item.id
+                autoCollapseTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_800_000_000)
+                    guard !Task.isCancelled, let self = self else { return }
+                    if case .done(let active) = self.mode, active.id == currentID {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                            self.mode = .idle
+                        }
                     }
                 }
             }
         case "idle":
             autoCollapseTask?.cancel()
+            isRefiningOutput = false
             withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
                 if case .prompt = mode {
-                    // Keep user's active typing session undisturbed
+                    // Keep active typing session undisturbed
                 } else {
                     mode = .idle
                 }
@@ -897,25 +1211,57 @@ struct FrostedCapsuleGlass: NSViewRepresentable {
 }
 
 final class FirstMouseTextField: NSTextField {
+    var autoFocusOnMount: Bool = true
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    func activateAndFocus() {
+        guard let win = self.window else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        if win.firstResponder !== self.currentEditor() {
+            win.makeFirstResponder(self)
+        }
+        if let editor = self.currentEditor() {
+            editor.selectedRange = NSRange(location: self.stringValue.utf16.count, length: 0)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && autoFocusOnMount {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.autoFocusOnMount else { return }
+                self.activateAndFocus()
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        super.mouseDown(with: event)
     }
 }
 
 struct PromptNSTextField: NSViewRepresentable {
     @Binding var text: String
     let focusTrigger: Int
+    var placeholder: String = "Ask anything…"
+    var autoFocusOnMount: Bool = true
     let onKeystroke: () -> Void
     let onSubmit: () -> Void
     let onCancel: () -> Void
-    let onUpArrowInEmpty: () -> Void
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: PromptNSTextField
-        var lastFocusTrigger: Int = -1
+        var lastFocusTrigger: Int
 
         init(_ parent: PromptNSTextField) {
             self.parent = parent
+            self.lastFocusTrigger = parent.focusTrigger
         }
 
         func controlTextDidChange(_ obj: Notification) {
@@ -933,11 +1279,6 @@ struct PromptNSTextField: NSViewRepresentable {
                 parent.onCancel()
                 return true
             }
-            if commandSelector == #selector(NSResponder.moveUp(_:)),
-               control.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                parent.onUpArrowInEmpty()
-                return true
-            }
             return false
         }
     }
@@ -948,6 +1289,7 @@ struct PromptNSTextField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> FirstMouseTextField {
         let tf = FirstMouseTextField()
+        tf.autoFocusOnMount = autoFocusOnMount
         tf.isBordered = false
         tf.drawsBackground = false
         tf.focusRingType = .none
@@ -959,33 +1301,31 @@ struct PromptNSTextField: NSViewRepresentable {
         tf.cell?.wraps = false
         tf.cell?.isScrollable = true
         tf.placeholderAttributedString = NSAttributedString(
-            string: "Ask ClipAgent, drop a file, or click 👁…",
+            string: placeholder,
             attributes: [
-                .foregroundColor: NSColor.white.withAlphaComponent(0.42),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.46),
                 .font: NSFont.systemFont(ofSize: 13.0, weight: .regular),
             ]
         )
         tf.delegate = context.coordinator
-        DispatchQueue.main.async {
-            if let win = tf.window {
-                win.makeKeyAndOrderFront(nil)
-                win.makeFirstResponder(tf)
+        if autoFocusOnMount {
+            DispatchQueue.main.async {
+                tf.activateAndFocus()
             }
         }
         return tf
     }
 
     func updateNSView(_ nsView: FirstMouseTextField, context: Context) {
+        context.coordinator.parent = self
+        nsView.autoFocusOnMount = autoFocusOnMount
         if nsView.stringValue != text {
             nsView.stringValue = text
         }
         if context.coordinator.lastFocusTrigger != focusTrigger {
             context.coordinator.lastFocusTrigger = focusTrigger
             DispatchQueue.main.async {
-                if let win = nsView.window {
-                    win.makeKeyAndOrderFront(nil)
-                    win.makeFirstResponder(nsView)
-                }
+                nsView.activateAndFocus()
             }
         }
     }
@@ -1010,6 +1350,10 @@ final class CGAnimatedImageNSView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
     }
 
     func configure(url: URL?) {
@@ -1051,7 +1395,7 @@ struct AnimatedCompanionSprite: NSViewRepresentable {
     }
 }
 
-// MARK: - SwiftUI Floating Owl + Multi-Modal Dark Glass Capsule UI
+// MARK: - SwiftUI Floating Owl + Dark Glass Capsule UI
 
 struct ThinkingWaveformIcon: View {
     var body: some View {
@@ -1107,537 +1451,640 @@ struct ActiveCapsuleBorder: View {
     }
 }
 
-@MainActor
-final class ButtonHoverModel: ObservableObject {
-    @Published var hovered: Bool = false
-}
-
-struct CapsuleIconButton: View {
-    let systemName: String
-    let dimmed: Bool
-    let helpText: String
-    let action: () -> Void
-
-    @StateObject private var hoverModel = ButtonHoverModel()
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.white.opacity(hoverModel.hovered ? 0.11 : 0.001))
-                    .padding(.horizontal, 3)
-                    .padding(.vertical, 5)
-                Image(systemName: systemName)
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(dimmed ? 0.42 : 0.96))
-            }
-            .frame(width: 52, height: 46)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(helpText)
-        .onHover { isHovering in
-            withAnimation(.easeOut(duration: 0.14)) {
-                hoverModel.hovered = isHovering
-            }
-        }
-    }
-}
-
-struct QuickActionChipsRow: View {
-    @ObservedObject var viewModel: CompanionViewModel
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
-                ForEach(viewModel.quickActionChips) { chip in
-                    Button(action: {
-                        viewModel.runQuickAction(chip)
-                    }) {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: chip.icon)
-                                .font(.system(size: 9.5, weight: .semibold))
-                            Text(chip.label)
-                                .font(.system(size: 10.2, weight: .semibold))
-                        }
-                        .foregroundStyle(Color.white.opacity(0.88))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.09))
-                                .overlay(
-                                    Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-        }
-        .frame(height: 24)
-    }
-}
-
 struct PromptInputRow: View {
     @ObservedObject var viewModel: CompanionViewModel
 
     var body: some View {
-        VStack(spacing: 4) {
-            QuickActionChipsRow(viewModel: viewModel)
-                .padding(.top, 5)
-
-            HStack(spacing: 6) {
-                // Feature 2: 1-Click "Look at My Screen" toggle chip
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        viewModel.includeScreen.toggle()
-                    }
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: viewModel.includeScreen ? "eye.fill" : "eye")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        if viewModel.includeScreen {
-                            Text("Screen")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                    }
-                    .foregroundStyle(
-                        viewModel.includeScreen
-                            ? Color(red: 0.34, green: 0.94, blue: 0.82)
-                            : Color.white.opacity(0.65)
-                    )
-                    .padding(.horizontal, viewModel.includeScreen ? 7 : 6)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule().fill(
-                            viewModel.includeScreen
-                                ? Color(red: 0.20, green: 0.78, blue: 0.68).opacity(0.26)
-                                : Color.white.opacity(0.08)
-                        )
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Look at active screen window (zero-copy vision)")
-
-                // Voice Push-to-Talk Mic Button
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
                 Button(action: {
                     viewModel.toggleVoiceDictation()
                 }) {
-                    Image(systemName: viewModel.isListeningVoice ? "waveform.circle.fill" : "mic.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    Image(systemName: viewModel.isListeningVoice ? "waveform" : "mic.fill")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(
                             viewModel.isListeningVoice
                                 ? Color(red: 1.0, green: 0.42, blue: 0.48)
-                                : Color.white.opacity(0.68)
+                                : Color.white.opacity(0.78)
                         )
-                        .frame(width: 24, height: 22)
-                        .background(
-                            Capsule().fill(
-                                viewModel.isListeningVoice
-                                    ? Color(red: 1.0, green: 0.32, blue: 0.42).opacity(0.24)
-                                    : Color.white.opacity(0.08)
-                            )
-                        )
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
-                .help("Voice command dictation")
-
-                // Feature 1: Dropped File / Image / Snippet pill
-                if !viewModel.droppedLabel.isEmpty {
-                    HStack(spacing: 3) {
-                        Image(systemName: viewModel.droppedImagePath.isEmpty ? "doc.fill" : "photo.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(String(viewModel.droppedLabel.prefix(12)))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
-                        Button(action: { viewModel.clearDroppedAttachment() }) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8, weight: .bold))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .foregroundStyle(Color(red: 0.98, green: 0.84, blue: 0.48))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color(red: 0.95, green: 0.68, blue: 0.20).opacity(0.24)))
-                } else if !viewModel.selectedText.isEmpty {
-                    // Feature 5: Highlighted Selection pill (AXSelectedText)
-                    HStack(spacing: 3) {
-                        Image(systemName: "selection.pin.in.out")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text("Selection")
-                            .font(.system(size: 10, weight: .semibold))
-                        Button(action: { viewModel.clearSelectionAttachment() }) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8, weight: .bold))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .foregroundStyle(Color(red: 0.84, green: 0.68, blue: 1.0))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color(red: 0.66, green: 0.42, blue: 1.0).opacity(0.24)))
-                } else if let badge = viewModel.clipboardBadge {
-                    Text(badge)
-                        .font(.system(size: 10.0, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.76, green: 0.82, blue: 1.0))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule()
-                                .fill(Color(red: 0.42, green: 0.52, blue: 1.0).opacity(0.22))
-                        )
-                }
+                .help("Voice input")
 
                 PromptNSTextField(
                     text: $viewModel.promptText,
                     focusTrigger: viewModel.promptFocusTrigger,
                     onKeystroke: { viewModel.noteKeystroke() },
                     onSubmit: { viewModel.submitPrompt() },
-                    onCancel: { viewModel.closePrompt() },
-                    onUpArrowInEmpty: { viewModel.openHistoryDrawer() }
+                    onCancel: { viewModel.closePrompt() }
                 )
                 .frame(height: 22)
 
-                let canSend = !viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || !viewModel.droppedLabel.isEmpty
-                    || !viewModel.selectedText.isEmpty
-                    || viewModel.includeScreen
+                let hasTyped = !viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                if canSend {
+                if hasTyped {
                     Button(action: { viewModel.submitPrompt() }) {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 20, weight: .semibold))
+                            .font(.system(size: 19, weight: .semibold))
                             .foregroundStyle(Color.white)
                     }
                     .buttonStyle(.plain)
+                    .help("Send (Enter)")
                 }
 
                 Button(action: { viewModel.closePrompt() }) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(Color.white.opacity(0.55))
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("Close (Esc)")
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.black.opacity(0.36))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.0)
+                    )
+            )
+
+            HStack(spacing: 6) {
+                Button(action: { viewModel.triggerSmartExplain() }) {
+                    Text("Explain")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.14))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(Color.white))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { viewModel.triggerSmartRemindMe() }) {
+                    Text("Remind me")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.95))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule().fill(Color(red: 0.44, green: 0.54, blue: 1.0).opacity(0.34))
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { viewModel.triggerExplainScreen() }) {
+                    Text("Screen")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.88))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(Color.white.opacity(0.11)))
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if !viewModel.clipboardPreview.isEmpty {
+                    Text(viewModel.clipboardPreview)
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.46))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(width: 348)
+    }
+}
+
+// MARK: - Dedicated Floating Markdown Reader View & Window Drag/Resize Helpers
+
+final class WindowDragHandleNSView: NSView {
+    var onDoubleClick: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onDoubleClick?()
+            return
+        }
+        window?.makeKeyAndOrderFront(nil)
+        window?.performDrag(with: event)
+    }
+}
+
+struct WindowDragHandle: NSViewRepresentable {
+    var onDoubleClick: (() -> Void)? = nil
+
+    func makeNSView(context: Context) -> WindowDragHandleNSView {
+        let v = WindowDragHandleNSView()
+        v.onDoubleClick = onDoubleClick
+        return v
+    }
+
+    func updateNSView(_ nsView: WindowDragHandleNSView, context: Context) {
+        nsView.onDoubleClick = onDoubleClick
+    }
+}
+
+final class WindowResizeGripNSView: NSView {
+    var onUserResize: (() -> Void)? = nil
+    private var startMouse: NSPoint = .zero
+    private var startFrame: NSRect = .zero
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let win = window else { return }
+        startMouse = NSEvent.mouseLocation
+        startFrame = win.frame
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let win = window else { return }
+        let cur = NSEvent.mouseLocation
+        let dx = cur.x - startMouse.x
+        let dy = cur.y - startMouse.y
+        let newWidth = min(max(startFrame.width + dx, win.minSize.width), win.maxSize.width)
+        let newHeight = min(max(startFrame.height - dy, win.minSize.height), win.maxSize.height)
+        let newOriginY = startFrame.maxY - newHeight
+        let candidate = NSRect(
+            x: startFrame.origin.x,
+            y: newOriginY,
+            width: newWidth,
+            height: newHeight
+        )
+        if let readerPanel = win as? OutputReaderPanel {
+            win.setFrame(readerPanel.clampedFrame(candidate), display: true)
+        } else {
+            win.setFrame(candidate, display: true)
+        }
+        onUserResize?()
+    }
+}
+
+struct WindowResizeGrip: NSViewRepresentable {
+    var onUserResize: (() -> Void)? = nil
+
+    func makeNSView(context: Context) -> WindowResizeGripNSView {
+        let v = WindowResizeGripNSView()
+        v.onUserResize = onUserResize
+        return v
+    }
+
+    func updateNSView(_ nsView: WindowResizeGripNSView, context: Context) {
+        nsView.onUserResize = onUserResize
+    }
+}
+
+struct MarkdownCodeBlockView: View {
+    @ObservedObject var viewModel: CompanionViewModel
+    let blockID: Int
+    let language: String
+    let code: String
+
+    var body: some View {
+        let isCopied = viewModel.copiedCodeBlockID == blockID
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.48))
+
+                Spacer(minLength: 4)
+
+                Button(action: {
+                    viewModel.copyCodeSnippet(code, blockID: blockID)
+                }) {
+                    Text(isCopied ? "Copied" : "Copy")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.white.opacity(0.11)))
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 11)
-            .padding(.bottom, 5)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.04))
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(.system(size: 12.2, weight: .regular, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.90, green: 0.93, blue: 0.99))
+                    .lineSpacing(3.0)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .frame(width: 376, height: 74)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.black.opacity(0.42))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.11), lineWidth: 1.0)
+        )
     }
 }
 
-// Feature 4: Expandable Frosted-Glass Response Card with 1-Click Insert, Copy & Multi-Turn Refinement
-struct ExpandedDoneCardView: View {
+struct MarkdownDocumentView: View {
     @ObservedObject var viewModel: CompanionViewModel
-    let info: DoneResultItem
-
-    private let refinePresets: [(String, String)] = [
-        ("Shorter", "Make it shorter and more concise"),
-        ("More Formal", "Rewrite in a more formal, professional tone"),
-        ("Bullet Points", "Format this into clear bullet points"),
-    ]
+    let markdown: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let blocks = parseMarkdownBlocks(markdown)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let level, let text):
+                    let fontSize: CGFloat = level == 1 ? 16.0 : (level == 2 ? 14.8 : 13.6)
+                    let weight: Font.Weight = level <= 2 ? .bold : .semibold
+                    Text(styledInlineMarkdown(text, baseFontSize: fontSize))
+                        .font(.system(size: fontSize, weight: weight))
+                        .foregroundStyle(Color.white.opacity(0.97))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, level <= 2 ? 4 : 2)
+
+                case .paragraph(_, let text):
+                    Text(styledInlineMarkdown(text, baseFontSize: 13.4))
+                        .font(.system(size: 13.4, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .lineSpacing(4.0)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                case .bulletItem(_, let indent, let text):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•")
+                            .font(.system(size: 13.4, weight: .bold))
+                            .foregroundStyle(Color(red: 0.62, green: 0.74, blue: 1.0))
+                        Text(styledInlineMarkdown(text, baseFontSize: 13.4))
+                            .font(.system(size: 13.4, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(indent) * 14 + 2)
+
+                case .numberedItem(_, let indent, let marker, let text):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(marker)
+                            .font(.system(size: 12.6, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color(red: 0.66, green: 0.77, blue: 1.0))
+                            .frame(minWidth: 20, alignment: .trailing)
+                        Text(styledInlineMarkdown(text, baseFontSize: 13.4))
+                            .font(.system(size: 13.4, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(indent) * 14)
+
+                case .quote(_, let text):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color(red: 0.54, green: 0.66, blue: 1.0).opacity(0.68))
+                            .frame(width: 3)
+                        Text(styledInlineMarkdown(text, baseFontSize: 13.0))
+                            .font(.system(size: 13.0, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.78))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+
+                case .codeBlock(let blockID, let language, let code):
+                    MarkdownCodeBlockView(
+                        viewModel: viewModel,
+                        blockID: blockID,
+                        language: language,
+                        code: code
+                    )
+
+                case .divider:
+                    Rectangle()
+                        .fill(Color.white.opacity(0.12))
+                        .frame(height: 1)
+                        .padding(.vertical, 4)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+    }
+}
+
+struct OutputReaderView: View {
+    @ObservedObject var viewModel: CompanionViewModel
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        Group {
+            if let info = viewModel.activeOutput {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerBar(for: info)
+                        .padding(.bottom, 8)
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(height: 1)
+
+                    if info.hasReaderStatusBanner {
+                        HStack(spacing: 6) {
+                            Image(systemName: "paperplane.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.56, green: 0.82, blue: 1.0))
+                            Text(info.subtitle)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.84))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(height: 24)
+                        .padding(.top, 5)
+                    }
+
+                    readerBody(for: info)
+
+                    followUpBar(for: info)
+                        .padding(.top, 6)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 11)
+                .padding(.bottom, 11)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    ZStack {
+                        FrostedCapsuleGlass()
+                        Color(red: 0.125, green: 0.122, blue: 0.180).opacity(0.88)
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.065), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    }
+                    .clipShape(shape)
+                )
+                .clipShape(shape)
+                .overlay(
+                    ActiveCapsuleBorder(isActive: viewModel.isRefiningOutput, cornerRadius: 18)
+                )
+                .overlay(alignment: .bottomTrailing) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "line.3.crossed.swirl.circle")
+                            .opacity(0)
+                        Path { path in
+                            path.move(to: CGPoint(x: 5, y: 11))
+                            path.addLine(to: CGPoint(x: 11, y: 5))
+                            path.move(to: CGPoint(x: 8, y: 12))
+                            path.addLine(to: CGPoint(x: 12, y: 8))
+                        }
+                        .stroke(Color.white.opacity(0.28), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+                        .frame(width: 15, height: 15)
+                        .allowsHitTesting(false)
+
+                        WindowResizeGrip(onUserResize: {
+                            viewModel.markReaderManuallyResized()
+                        })
+                        .frame(width: 18, height: 18)
+                    }
+                    .padding(3)
+                }
+                .shadow(color: Color.black.opacity(0.45), radius: 18, x: 0, y: 10)
+                .padding(8)
+            } else {
+                Color.clear
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func headerBar(for info: DoneResultItem) -> some View {
+        HStack(spacing: 6) {
             HStack(spacing: 8) {
-                Image(
-                    systemName: info.status == "error"
-                        ? "exclamationmark.circle.fill"
-                        : "checkmark.circle.fill"
-                )
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(
-                    info.status == "error"
-                        ? Color(red: 1.0, green: 0.45, blue: 0.45)
-                        : Color(red: 0.40, green: 0.88, blue: 0.64)
-                )
-
                 Text(info.title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.96))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(
+                        info.status == "error"
+                            ? Color(red: 1.0, green: 0.52, blue: 0.52)
+                            : Color.white.opacity(0.96)
+                    )
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
-                Spacer(minLength: 4)
+                if viewModel.isRefiningOutput {
+                    HStack(spacing: 5) {
+                        ThinkingWaveformIcon()
+                            .scaleEffect(0.75)
+                        Text("Updating…")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(red: 0.72, green: 0.80, blue: 1.0))
+                    }
+                }
 
-                // 1-Click Insert into active app
+                Spacer(minLength: 8)
+            }
+            .frame(height: 26)
+            .contentShape(Rectangle())
+            .overlay(
+                WindowDragHandle(onDoubleClick: {
+                    viewModel.toggleReaderZoom()
+                })
+            )
+
+            if info.status == "copied_chat_reply" {
                 Button(action: {
                     viewModel.insertResultIntoApp(info.body)
                 }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.turn.down.left")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text("Insert")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.14))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Capsule().fill(Color.white))
+                    Text("Insert")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.14))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white))
                 }
                 .buttonStyle(.plain)
                 .help("Paste directly into your previous app")
-
-                // 1-Click Copy
-                Button(action: {
-                    viewModel.copyTextToClipboard(info.body)
-                }) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: viewModel.copiedFeedback ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(viewModel.copiedFeedback ? "Copied" : "Copy")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(Capsule().fill(Color.white.opacity(0.14)))
-                }
-                .buttonStyle(.plain)
-
-                if info.canUndo {
-                    Button(action: { viewModel.triggerUndo() }) {
-                        Text("Undo")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.75))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4.5)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button(action: { viewModel.dismissDone() }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.55))
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
             }
 
-            ScrollView(.vertical, showsIndicators: true) {
-                Text(info.body)
-                    .font(.system(size: 12.2, weight: .regular))
+            Button(action: {
+                viewModel.copyTextToClipboard(info.body)
+            }) {
+                Text(viewModel.copiedFeedback ? "Copied" : "Copy")
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.92))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.white.opacity(0.14)))
             }
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.black.opacity(0.24))
-            )
+            .buttonStyle(.plain)
+            .help("Copy full response")
 
-            // In-Place Multi-Turn Refinement Row
-            HStack(spacing: 5) {
-                ForEach(refinePresets, id: \.0) { label, instr in
-                    Button(action: {
-                        viewModel.submitRefinement(instr, previousOutput: info.body)
-                    }) {
-                        Text(label)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.84))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                TextField("Refine…", text: $viewModel.refineText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.94))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule().fill(Color.black.opacity(0.22))
-                    )
-                    .simultaneousGesture(
-                        TapGesture().onEnded {
-                            viewModel.cancelAutoCollapse()
-                            viewModel.onPromptEntered?()
-                        }
-                    )
-                    .onChange(of: viewModel.refineText) { _, _ in
-                        viewModel.cancelAutoCollapse()
-                    }
-                    .onSubmit {
-                        viewModel.submitRefinement(viewModel.refineText, previousOutput: info.body)
-                    }
-
-                if !viewModel.refineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button(action: {
-                        viewModel.submitRefinement(viewModel.refineText, previousOutput: info.body)
-                    }) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(width: 382, height: 188)
-        .onHover { hovering in
-            if hovering {
-                viewModel.cancelAutoCollapse()
-            }
-        }
-    }
-}
-
-// Feature 6: Time-Machine Clipboard & Action History Drawer with Live Search & Pinning
-struct HistoryDrawerView: View {
-    @ObservedObject var viewModel: CompanionViewModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.64, green: 0.72, blue: 1.0))
-                Text("Time-Machine")
-                    .font(.system(size: 12.2, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.95))
-
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.50))
-                    TextField("Search…", text: $viewModel.historySearchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.94))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(Capsule().fill(Color.black.opacity(0.24)))
-
-                Button(action: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                        viewModel.mode = .idle
-                    }
-                    viewModel.onPromptExited?()
-                }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
+            if info.canUndo {
+                Button(action: { viewModel.triggerUndo() }) {
+                    Text("Undo")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
                 }
                 .buttonStyle(.plain)
             }
 
-            let items = viewModel.combinedHistoryItems
-            if items.isEmpty {
-                VStack(spacing: 4) {
-                    Text(viewModel.historySearchQuery.isEmpty ? "No history items yet" : "No matching history items")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.62))
-                    Text("Copy text, drop a file on the owl, or ask in ✎")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.42))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 5) {
-                        ForEach(items) { item in
-                            HStack(spacing: 7) {
-                                Image(systemName: iconForIntent(item.intent))
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(Color(red: 0.68, green: 0.76, blue: 1.0))
-                                    .frame(width: 18)
+            Button(action: { viewModel.toggleReaderZoom() }) {
+                Image(systemName: viewModel.isReaderWide
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.62))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help(viewModel.isReaderWide ? "Auto-fit window size" : "Expand window size")
 
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.title)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(Color.white.opacity(0.94))
-                                        .lineLimit(1)
-                                    Text(item.body.replacingOccurrences(of: "\n", with: " "))
-                                        .font(.system(size: 10.5, weight: .regular))
-                                        .foregroundStyle(Color.white.opacity(0.56))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 4)
+            Button(action: { viewModel.minimizeReader() }) {
+                Image(systemName: "minus")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.62))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("Minimize to Owl")
 
-                                Button(action: {
-                                    viewModel.togglePinHistoryItem(item)
-                                }) {
-                                    Image(systemName: item.pinned ? "pin.fill" : "pin")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(
-                                            item.pinned
-                                                ? Color(red: 0.98, green: 0.80, blue: 0.34)
-                                                : Color.white.opacity(0.52)
-                                        )
-                                        .frame(width: 22, height: 22)
-                                        .background(Circle().fill(Color.white.opacity(item.pinned ? 0.16 : 0.07)))
-                                }
-                                .buttonStyle(.plain)
-                                .help(item.pinned ? "Unpin item" : "Pin to top")
+            Button(action: { viewModel.closeReader() }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.65))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("Close (Esc)")
+        }
+    }
 
-                                Button(action: {
-                                    viewModel.useHistoryItemInPrompt(item)
-                                }) {
-                                    Text("Ask ✎")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(Color.white.opacity(0.92))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3.5)
-                                        .background(Capsule().fill(Color(red: 0.44, green: 0.54, blue: 1.0).opacity(0.32)))
-                                }
-                                .buttonStyle(.plain)
+    @ViewBuilder
+    private func readerBody(for info: DoneResultItem) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("reader-scroll-top")
 
-                                Button(action: {
-                                    viewModel.copyTextToClipboard(item.body)
-                                }) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(Color.white.opacity(0.82))
-                                        .frame(width: 24, height: 24)
-                                        .background(Circle().fill(Color.white.opacity(0.10)))
-                                }
-                                .buttonStyle(.plain)
-                                .help("Copy to clipboard")
+                    MarkdownDocumentView(viewModel: viewModel, markdown: info.body)
+                        .padding(.horizontal, 2)
+                        .padding(.vertical, 10)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear {
+                                        viewModel.reportMeasuredBodyHeight(geo.size.height, for: info.id)
+                                    }
+                                    .onChange(of: geo.size.height) { _, newHeight in
+                                        viewModel.reportMeasuredBodyHeight(newHeight, for: info.id)
+                                    }
+                                    .onChange(of: info.id) { _, newID in
+                                        viewModel.reportMeasuredBodyHeight(geo.size.height, for: newID)
+                                    }
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.white.opacity(item.pinned ? 0.11 : 0.06))
-                            )
-                        }
-                    }
+                        )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: info.id) { _, _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("reader-scroll-top", anchor: .top)
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(width: 382, height: 178)
     }
 
-    private func iconForIntent(_ intent: String) -> String {
-        switch intent {
-        case "clipboard": return "doc.on.clipboard"
-        case "chat_reply": return "bubble.left.and.bubble.right.fill"
-        case "email_draft", "email_send": return "envelope.fill"
-        case "calendar_event": return "calendar"
-        case "todo_task": return "checkmark.circle.fill"
-        case "issue_ticket": return "ladybug.fill"
-        case "run_command": return "terminal.fill"
-        default: return "note.text"
+    @ViewBuilder
+    private func followUpBar(for info: DoneResultItem) -> some View {
+        HStack(spacing: 7) {
+            Button(action: {
+                viewModel.toggleRefineVoiceDictation()
+            }) {
+                Image(systemName: viewModel.isListeningRefineVoice ? "waveform" : "mic.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(
+                        viewModel.isListeningRefineVoice
+                            ? Color(red: 1.0, green: 0.42, blue: 0.48)
+                            : Color.white.opacity(0.72)
+                    )
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Dictate follow-up")
+
+            PromptNSTextField(
+                text: $viewModel.refineText,
+                focusTrigger: viewModel.refineFocusTrigger,
+                placeholder: "Ask a follow-up…",
+                autoFocusOnMount: false,
+                onKeystroke: {},
+                onSubmit: {
+                    viewModel.submitRefinement(viewModel.refineText, previousOutput: info.body)
+                },
+                onCancel: {
+                    if !viewModel.refineText.isEmpty {
+                        viewModel.refineText = ""
+                    } else {
+                        viewModel.closeReader()
+                    }
+                }
+            )
+            .frame(height: 22)
+
+            if !viewModel.refineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button(action: {
+                    viewModel.submitRefinement(viewModel.refineText, previousOutput: info.body)
+                }) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                }
+                .buttonStyle(.plain)
+                .help("Send follow-up (Enter)")
+            }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.black.opacity(0.34))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.0)
+                )
+        )
     }
 }
 
@@ -1646,30 +2093,17 @@ struct FloatingCompanionView: View {
     let animations: CompanionAnimationSet
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(alignment: .trailing, spacing: 6) {
             Spacer(minLength: 0)
                 .allowsHitTesting(false)
 
             if viewModel.showOwl {
-                ZStack {
-                    if viewModel.isDropTargeted {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        Color(red: 0.34, green: 0.92, blue: 0.98).opacity(0.42),
-                                        Color.clear,
-                                    ],
-                                    center: .center,
-                                    startRadius: 8,
-                                    endRadius: 58
-                                )
-                            )
-                            .frame(width: 118, height: 118)
-                    }
-
+                Button(action: {
+                    viewModel.togglePrompt()
+                }) {
                     AnimatedCompanionSprite(url: animations.url(for: viewModel.owlMood))
-                        .frame(width: 112, height: 112)
+                        .frame(width: 108, height: 108)
+                        .allowsHitTesting(false)
                         .scaleEffect(owlScale)
                         .rotationEffect(.degrees(owlRotation))
                         .offset(x: owlHorizontalOffset, y: owlVerticalOffset + viewModel.keystrokeBounce)
@@ -1680,27 +2114,27 @@ struct FloatingCompanionView: View {
                             x: 0,
                             y: 5
                         )
+                        .frame(width: 112, height: 112)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
                 .animation(.spring(response: 0.26, dampingFraction: 0.72), value: viewModel.typingGazeProgress)
-                .animation(.spring(response: 0.24, dampingFraction: 0.68), value: viewModel.isDropTargeted)
                 .transition(.scale(scale: 0.75).combined(with: .opacity))
-                .onTapGesture {
-                    viewModel.openPrompt()
-                }
                 .contextMenu { companionContextMenu }
+                .padding(.trailing, 4)
             }
 
-            glassCapsule
-                .contextMenu { companionContextMenu }
+            if viewModel.mode != .idle || !viewModel.showOwl || viewModel.hasMinimizedOutput {
+                glassCapsule
+                    .contextMenu { companionContextMenu }
+            }
         }
-        .padding(.bottom, 14)
-        .frame(width: 396, height: 348, alignment: .bottom)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 12)
+        .frame(width: 372, height: 336, alignment: .bottomTrailing)
     }
 
     private var owlScale: CGFloat {
-        if viewModel.isDropTargeted {
-            return 1.12
-        }
         switch viewModel.owlMood {
         case .idle: return 1.0
         case .typing: return 1.04
@@ -1711,9 +2145,6 @@ struct FloatingCompanionView: View {
     }
 
     private var owlRotation: Double {
-        if viewModel.isDropTargeted {
-            return -4.0
-        }
         switch viewModel.owlMood {
         case .idle: return 0.0
         case .typing: return viewModel.typingGazeProgress * 7.5
@@ -1733,9 +2164,6 @@ struct FloatingCompanionView: View {
     }
 
     private var owlVerticalOffset: CGFloat {
-        if viewModel.isDropTargeted {
-            return -5
-        }
         switch viewModel.owlMood {
         case .idle: return 0
         case .typing: return 3
@@ -1746,9 +2174,6 @@ struct FloatingCompanionView: View {
     }
 
     private var owlGlowColor: Color {
-        if viewModel.isDropTargeted {
-            return Color(red: 0.34, green: 0.90, blue: 0.98).opacity(0.62)
-        }
         switch viewModel.owlMood {
         case .idle:
             return Color.black.opacity(0.36)
@@ -1764,10 +2189,9 @@ struct FloatingCompanionView: View {
     }
 
     private var isCapsuleActive: Bool {
-        if viewModel.isDropTargeted { return true }
         switch viewModel.mode {
         case .idle: return false
-        case .prompt, .history, .thinking, .approval, .done: return true
+        case .nudge, .prompt, .thinking, .done: return true
         }
     }
 
@@ -1799,164 +2223,205 @@ struct FloatingCompanionView: View {
     private var capsuleBody: some View {
         switch viewModel.mode {
         case .idle:
-            HStack(spacing: 0) {
-                CapsuleIconButton(
-                    systemName: "square.and.pencil",
-                    dimmed: false,
-                    helpText: "Ask ClipAgent, Use Selection, or Look at Screen (⌥Space)",
-                    action: { viewModel.openPrompt() }
-                )
-                Rectangle()
-                    .fill(Color.white.opacity(0.14))
-                    .frame(width: 1, height: 22)
-                CapsuleIconButton(
-                    systemName: "clock.arrow.circlepath",
-                    dimmed: false,
-                    helpText: "Time-Machine History Drawer",
-                    action: { viewModel.toggleHistoryDrawer() }
-                )
-                Rectangle()
-                    .fill(Color.white.opacity(0.14))
-                    .frame(width: 1, height: 22)
-                CapsuleIconButton(
-                    systemName: "sparkles",
-                    dimmed: false,
-                    helpText: "Act on Current Clipboard Now",
-                    action: { viewModel.runClipboardNow() }
-                )
+            if viewModel.hasMinimizedOutput {
+                HStack(spacing: 4) {
+                    if !viewModel.showOwl {
+                        Button(action: { viewModel.openPrompt() }) {
+                            Text("Ask")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.88))
+                                .padding(.horizontal, 11)
+                                .frame(height: 30)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button(action: { viewModel.reopenReader() }) {
+                        Text("Answer")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.95))
+                            .padding(.horizontal, 13)
+                            .frame(height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Reopen minimized answer")
+                }
+                .padding(.horizontal, 2)
+            } else {
+                Button(action: { viewModel.openPrompt() }) {
+                    Text("Ask")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .frame(width: 54, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .frame(width: 162, height: 48)
+
+        case .nudge(let nudge):
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Text(nudge.subtitle.isEmpty ? nudge.title : nudge.subtitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.88))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if nudge.canMuteApp {
+                        Button(action: {
+                            viewModel.muteApp(nudge.sourceApp)
+                        }) {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.56))
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Mute in \(nudge.sourceApp)")
+                    }
+
+                    Button(action: {
+                        viewModel.dismissNudge()
+                    }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.55))
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(Array(nudge.microActions.enumerated()), id: \.element.id) { idx, act in
+                        Button(action: {
+                            viewModel.runNudgeAction(act, nudge: nudge)
+                        }) {
+                            Text(act.label)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(
+                                    idx == 0
+                                        ? Color(red: 0.08, green: 0.09, blue: 0.13)
+                                        : Color.white.opacity(0.95)
+                                )
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    Capsule().fill(
+                                        idx == 0
+                                            ? Color.white
+                                            : Color(red: 0.44, green: 0.54, blue: 1.0).opacity(0.36)
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button(action: {
+                        viewModel.openPrompt()
+                    }) {
+                        Text("Ask")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.90))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(width: 316)
+            .onHover { hovering in
+                if hovering {
+                    viewModel.cancelAutoCollapse()
+                }
+            }
 
         case .prompt:
             PromptInputRow(viewModel: viewModel)
 
-        case .history:
-            HistoryDrawerView(viewModel: viewModel)
-
         case .thinking(let subtitle):
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 ThinkingWaveformIcon()
                 Text(subtitle)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.92))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.90))
                     .lineLimit(1)
             }
-            .padding(.horizontal, 18)
-            .frame(height: 48)
+            .padding(.horizontal, 15)
+            .frame(height: 40)
 
-        case .approval(let req):
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(req.title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.96))
+        case .done(let info):
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(info.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(
+                            info.status == "error"
+                                ? Color(red: 1.0, green: 0.50, blue: 0.50)
+                                : Color.white.opacity(0.96)
+                        )
                         .lineLimit(1)
-                    if !req.subtitle.isEmpty {
-                        Text(req.subtitle)
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.60))
+                    if !info.subtitle.isEmpty {
+                        Text(info.subtitle)
+                            .font(.system(size: 10.5, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.58))
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)
 
-                if !req.secondaryLabel.isEmpty {
-                    Button(action: {
-                        viewModel.respondApproval(requestID: req.requestID, choice: "draft")
-                    }) {
-                        Text(req.secondaryLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
+                if info.canUndo {
+                    Button(action: { viewModel.triggerUndo() }) {
+                        Text("Undo")
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Color.white.opacity(0.92))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
                             .background(Capsule().fill(Color.white.opacity(0.14)))
                     }
                     .buttonStyle(.plain)
                 }
-
-                Button(action: {
-                    viewModel.respondApproval(requestID: req.requestID, choice: "approve")
-                }) {
-                    Text(req.primaryLabel)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.09, green: 0.09, blue: 0.13))
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.white))
-                }
-                .buttonStyle(.plain)
-
-                Button(action: {
-                    viewModel.respondApproval(requestID: req.requestID, choice: "cancel")
-                }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.62))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
             }
-            .padding(.leading, 16)
-            .padding(.trailing, 11)
-            .frame(width: 366, height: 52)
-
-        case .done(let info):
-            if info.hasExpandableCard {
-                ExpandedDoneCardView(viewModel: viewModel, info: info)
-            } else {
-                HStack(spacing: 10) {
-                    Image(
-                        systemName: info.status == "error"
-                            ? "exclamationmark.circle.fill"
-                            : (info.status == "info" ? "sparkles" : "checkmark.circle.fill")
-                    )
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(
-                        info.status == "error"
-                            ? Color(red: 1.0, green: 0.45, blue: 0.45)
-                            : (info.status == "info"
-                                ? Color(red: 0.64, green: 0.72, blue: 1.0)
-                                : Color(red: 0.40, green: 0.88, blue: 0.64))
-                    )
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(info.title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.96))
-                            .lineLimit(1)
-                        if !info.subtitle.isEmpty {
-                            Text(info.subtitle)
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundStyle(Color.white.opacity(0.60))
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 4)
-
-                    if info.canUndo {
-                        Button(action: { viewModel.triggerUndo() }) {
-                            Text("Undo")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.92))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.white.opacity(0.14)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 15)
-                .frame(width: 318, height: 50)
-            }
+            .padding(.horizontal, 14)
+            .frame(width: 280, height: 44)
         }
     }
 
     @ViewBuilder
     private var companionContextMenu: some View {
-        Button("Time-Machine History") {
-            viewModel.openHistoryDrawer()
+        if viewModel.hasMinimizedOutput {
+            Button("Show Last Answer") {
+                viewModel.reopenReader()
+            }
+            Divider()
+        } else if viewModel.isReaderVisible {
+            Button("Close Answer Window") {
+                viewModel.closeReader()
+            }
+            Divider()
         }
+        Button(viewModel.isPaused ? "Resume Tori" : "Pause Tori") {
+            viewModel.togglePause()
+        }
+        if !viewModel.mutedApps.isEmpty {
+            Menu("Muted Apps (\(viewModel.mutedApps.count))") {
+                ForEach(viewModel.mutedApps, id: \.self) { appName in
+                    Button("Unmute \(appName)") {
+                        viewModel.unmuteApp(appName)
+                    }
+                }
+                Divider()
+                Button("Unmute All Apps") {
+                    viewModel.unmuteAllApps()
+                }
+            }
+        }
+        Divider()
         Button("Undo Last Action") {
             viewModel.triggerUndo()
         }
@@ -1964,91 +2429,17 @@ struct FloatingCompanionView: View {
             viewModel.toggleOwlVisibility()
         }
         Divider()
-        Button("Quit ClipAgent") {
+        Button("Quit Tori") {
             viewModel.onQuitRequested?()
         }
     }
 }
 
-// MARK: - First-Mouse & Drag-and-Drop Hosting View + Draggable Transparent NSPanel
-
-private let companionImageExtensions: Set<String> = [
-    "png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif", "bmp",
-]
+// MARK: - First-Mouse Hosting View + Draggable Transparent NSPanel
 
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
-    var stateDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".clipagent")
-    var onDragTargetChanged: ((Bool) -> Void)?
-    var onDroppedText: ((String, String) -> Void)?
-    var onDroppedImage: ((String, String) -> Void)?
-
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
-    }
-
-    func enableCompanionDragAndDrop() {
-        registerForDraggedTypes([.fileURL, .png, .tiff, .string, .URL])
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        onDragTargetChanged?(true)
-        return .copy
-    }
-
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        .copy
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        onDragTargetChanged?(false)
-    }
-
-    override func draggingEnded(_ sender: NSDraggingInfo) {
-        onDragTargetChanged?(false)
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        onDragTargetChanged?(false)
-        let pb = sender.draggingPasteboard
-
-        // 1. File URLs dropped from Finder / Desktop / Dock
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           let firstURL = urls.first {
-            let ext = firstURL.pathExtension.lowercased()
-            let label = firstURL.lastPathComponent
-            if companionImageExtensions.contains(ext) {
-                onDroppedImage?(firstURL.path, label)
-                return true
-            }
-            if let textContent = try? String(contentsOf: firstURL, encoding: .utf8) {
-                onDroppedText?(String(textContent.prefix(12_000)), label)
-                return true
-            }
-            onDroppedText?("File path: \(firstURL.path)", label)
-            return true
-        }
-
-        // 2. Raw image dragged from Safari / Chrome / Preview
-        if let imgData = pb.data(forType: .png) ?? pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: imgData),
-           let pngData = rep.representation(using: .png, properties: [:]) {
-            try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
-            let dest = stateDir.appendingPathComponent("dropped_image.png")
-            if (try? pngData.write(to: dest, options: .atomic)) != nil {
-                onDroppedImage?(dest.path, "Dropped Image")
-                return true
-            }
-        }
-
-        // 3. Selected text or URL dragged from any app
-        if let str = pb.string(forType: .string) ?? pb.string(forType: .URL) {
-            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                onDroppedText?(trimmed, "Dropped Snippet")
-                return true
-            }
-        }
-        return false
     }
 }
 
@@ -2123,14 +2514,63 @@ final class KeyableFloatingPanel: NSPanel {
         let center = NSPoint(x: pt.x + size.width * 0.5, y: pt.y + size.height * 0.5)
         let targetScreen = screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? screens[0]
         let vf = targetScreen.visibleFrame
-        let minX = vf.minX - size.width * 0.30
-        let maxX = vf.maxX - size.width * 0.70
+        let minX = vf.minX
+        let maxX = vf.maxX - size.width
         let minY = vf.minY
         let maxY = vf.maxY - size.height * 0.75
         return NSPoint(
             x: min(max(pt.x, minX), maxX),
             y: min(max(pt.y, minY), maxY)
         )
+    }
+}
+
+final class OutputReaderPanel: NSPanel {
+    var onCloseRequested: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCloseRequested?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onCloseRequested?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    func clampedFrame(_ rect: NSRect) -> NSRect {
+        let minW = max(240.0, minSize.width)
+        let maxW = max(minW, maxSize.width)
+        let minH = max(148.0, minSize.height)
+        let maxH = max(minH, maxSize.height)
+        let clampedSize = NSSize(
+            width: min(max(rect.size.width, minW), maxW),
+            height: min(max(rect.size.height, minH), maxH)
+        )
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            return NSRect(origin: rect.origin, size: clampedSize)
+        }
+        let center = NSPoint(
+            x: rect.origin.x + clampedSize.width * 0.5,
+            y: rect.origin.y + clampedSize.height * 0.5
+        )
+        let targetScreen = screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? screens[0]
+        let vf = targetScreen.visibleFrame
+        let minX = vf.minX + 6.0
+        let maxX = max(minX, vf.maxX - clampedSize.width - 6.0)
+        let minY = vf.minY + 6.0
+        let maxY = max(minY, vf.maxY - clampedSize.height - 6.0)
+        let origin = NSPoint(
+            x: min(max(rect.origin.x, minX), maxX),
+            y: min(max(rect.origin.y, minY), maxY)
+        )
+        return NSRect(origin: origin, size: clampedSize)
     }
 }
 
@@ -2282,11 +2722,17 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
     private let viewModel = CompanionViewModel()
 
     private var panel: KeyableFloatingPanel?
+    private var readerPanel: OutputReaderPanel?
+    private var readerMoveObserver: NSObjectProtocol?
+    private var readerResizeObserver: NSObjectProtocol?
+    private var isProgrammaticFrameUpdate: Bool = false
+    private var manuallySizedOutputID: UUID? = nil
+    private var lastMeasuredBodyHeight: (id: UUID, height: CGFloat)? = nil
+    private var readerAnchorTopRight: NSPoint = NSPoint(x: 1420, y: 680)
     private var ipcClient: CompanionSocketClient?
     private var watcherProcess: Process?
     private var savedPreviousApp: NSRunningApplication?
     private var hotKeyRef: EventHotKeyRef?
-    private var clipboardPollTimer: Timer?
 
     init(stateDir: URL, clipagentBinPath: String?, spawnWatcher: Bool) {
         self.stateDir = stateDir
@@ -2321,24 +2767,13 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         }
         viewModel.onPromptEntered = { [weak self] in
             guard let self = self, let p = self.panel else { return }
-            if let front = NSWorkspace.shared.frontmostApplication,
-               front.bundleIdentifier != Bundle.main.bundleIdentifier,
-               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                self.savedPreviousApp = front
-                let appName = front.localizedName ?? "App"
-                self.viewModel.selectedSourceApp = appName
-                if let sel = readSelectedTextFromApp(pid: front.processIdentifier) {
-                    self.viewModel.selectedText = sel
-                }
-            }
-            p.styleMask.remove(.nonactivatingPanel)
-            NSApp.activate()
+            self.captureFrontmostAppIfExternal()
+            NSApp.activate(ignoringOtherApps: true)
             p.makeKeyAndOrderFront(nil)
         }
         viewModel.onPromptExited = { [weak self] in
             guard let self = self, let p = self.panel else { return }
             p.makeFirstResponder(nil)
-            p.styleMask.insert(.nonactivatingPanel)
             if let prev = self.savedPreviousApp, !prev.isTerminated {
                 prev.activate()
             }
@@ -2362,17 +2797,138 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             }
             self.uiStore.save(current)
         }
+        viewModel.onReaderNewOutput = { [weak self] item, wasVisible in
+            guard let self = self else { return }
+            self.manuallySizedOutputID = nil
+            self.lastMeasuredBodyHeight = nil
+            self.fitReaderPanel(to: item, animated: wasVisible, exactBodyHeight: nil)
+        }
+        viewModel.onMeasuredBodyHeight = { [weak self] id, height in
+            guard let self = self,
+                  height > 1.0,
+                  let active = self.viewModel.activeOutput,
+                  active.id == id else { return }
+            self.lastMeasuredBodyHeight = (id: id, height: height)
+            guard self.manuallySizedOutputID != id else { return }
+            self.fitReaderPanel(to: active, animated: false, exactBodyHeight: height)
+        }
+        viewModel.onReaderUserResized = { [weak self] in
+            guard let self = self, let rp = self.readerPanel else { return }
+            self.manuallySizedOutputID = self.viewModel.activeOutput?.id
+            self.readerAnchorTopRight = NSPoint(x: rp.frame.maxX, y: rp.frame.maxY)
+            self.persistReaderFrame(rp.frame)
+        }
+        viewModel.onReaderVisibilityChanged = { [weak self] visible in
+            guard let self = self, let rp = self.readerPanel else { return }
+            if visible {
+                self.captureFrontmostAppIfExternal()
+                self.isProgrammaticFrameUpdate = true
+                rp.setFrame(rp.clampedFrame(rp.frame), display: true)
+                self.isProgrammaticFrameUpdate = false
+                rp.orderFrontRegardless()
+            } else {
+                let wasKey = rp.isKeyWindow
+                rp.makeFirstResponder(nil)
+                rp.orderOut(nil)
+                if wasKey, let prev = self.savedPreviousApp, !prev.isTerminated {
+                    prev.activate()
+                }
+            }
+        }
+        viewModel.onToggleReaderZoom = { [weak self] in
+            self?.toggleReaderPanelZoom()
+        }
         viewModel.onQuitRequested = {
             NSApp.terminate(nil)
         }
 
         setupFloatingPanel(persisted: persisted)
+        setupOutputReaderPanel(persisted: persisted)
         registerGlobalOptionSpaceHotKey()
+    }
 
-        clipboardPollTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.viewModel.pollLocalClipboardSnapshot()
+    private func captureFrontmostAppIfExternal() {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            savedPreviousApp = front
+            viewModel.selectedSourceApp = front.localizedName ?? "App"
+        }
+    }
+
+    private func persistReaderFrame(_ frame: NSRect) {
+        viewModel.isReaderWide = frame.width >= 620.0
+        var current = uiStore.load()
+        current.readerX = frame.origin.x
+        current.readerY = frame.origin.y
+        current.readerWidth = frame.size.width
+        current.readerHeight = frame.size.height
+        current.readerRightX = frame.maxX
+        current.readerTopY = frame.maxY
+        uiStore.save(current)
+    }
+
+    private func applyProgrammaticReaderFrame(_ candidate: NSRect, animate: Bool) {
+        guard let rp = readerPanel else { return }
+        let clamped = rp.clampedFrame(candidate)
+        isProgrammaticFrameUpdate = true
+        rp.setFrame(clamped, display: true, animate: animate)
+        isProgrammaticFrameUpdate = false
+        readerAnchorTopRight = NSPoint(x: rp.frame.maxX, y: rp.frame.maxY)
+        persistReaderFrame(rp.frame)
+    }
+
+    private func fitReaderPanel(to item: DoneResultItem, animated: Bool, exactBodyHeight: CGFloat?) {
+        guard let rp = readerPanel else { return }
+        let estimated = estimateIdealReaderSize(for: item)
+        let targetWidth = estimated.width
+        let targetHeight: CGFloat
+        if let exact = exactBodyHeight {
+            targetHeight = min(
+                max(
+                    ceil(exact + ReaderLayoutMetrics.effectiveChromeHeight(for: item)),
+                    ReaderLayoutMetrics.minAutoHeight
+                ),
+                ReaderLayoutMetrics.maxAutoHeight
+            )
+        } else {
+            targetHeight = estimated.height
+        }
+
+        if !animated,
+           exactBodyHeight != nil,
+           abs(rp.frame.width - targetWidth) <= 2.0,
+           abs(rp.frame.height - targetHeight) <= 2.0 {
+            return
+        }
+
+        let candidate = NSRect(
+            x: readerAnchorTopRight.x - targetWidth,
+            y: readerAnchorTopRight.y - targetHeight,
+            width: targetWidth,
+            height: targetHeight
+        )
+        applyProgrammaticReaderFrame(candidate, animate: animated)
+    }
+
+    private func toggleReaderPanelZoom() {
+        guard readerPanel != nil else { return }
+        if viewModel.isReaderWide {
+            manuallySizedOutputID = nil
+            viewModel.isReaderWide = false
+            if let active = viewModel.activeOutput {
+                fitReaderPanel(to: active, animated: true, exactBodyHeight: nil)
             }
+        } else {
+            manuallySizedOutputID = viewModel.activeOutput?.id
+            let targetSize = ReaderLayoutMetrics.widePanelSize
+            let candidate = NSRect(
+                x: readerAnchorTopRight.x - targetSize.width,
+                y: readerAnchorTopRight.y - targetSize.height,
+                width: targetSize.width,
+                height: targetSize.height
+            )
+            applyProgrammaticReaderFrame(candidate, animate: true)
         }
     }
 
@@ -2389,8 +2945,14 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        clipboardPollTimer?.invalidate()
-        clipboardPollTimer = nil
+        if let obs = readerMoveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            readerMoveObserver = nil
+        }
+        if let obs = readerResizeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            readerResizeObserver = nil
+        }
         if let hk = hotKeyRef {
             UnregisterEventHotKey(hk)
             hotKeyRef = nil
@@ -2404,13 +2966,11 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
     }
 
     private func setupFloatingPanel(persisted: CompanionUIState) {
-        let panelSize = NSSize(width: 396, height: 348)
+        let panelSize = NSSize(width: 372, height: 336)
         let defaultOrigin: NSPoint = {
             let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let capsuleHalf = 81.0
-            let panelHalf = panelSize.width * 0.5
-            let rightEdgeX = vf.maxX - 28.0 - capsuleHalf - panelHalf
-            let bottomY = vf.minY + 20.0
+            let rightEdgeX = vf.maxX - panelSize.width - 18.0
+            let bottomY = vf.minY + 18.0
             return NSPoint(x: rightEdgeX, y: bottomY)
         }()
 
@@ -2446,26 +3006,96 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         let rootView = FloatingCompanionView(viewModel: viewModel, animations: animSet)
         let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: panelSize)
-        hosting.stateDir = stateDir
-        hosting.onDragTargetChanged = { [weak self] targeted in
-            Task { @MainActor in
-                self?.viewModel.isDropTargeted = targeted
-            }
-        }
-        hosting.onDroppedText = { [weak self] text, label in
-            Task { @MainActor in
-                self?.viewModel.attachDroppedText(text, label: label)
-            }
-        }
-        hosting.onDroppedImage = { [weak self] path, label in
-            Task { @MainActor in
-                self?.viewModel.attachDroppedImage(path: path, label: label)
-            }
-        }
-        hosting.enableCompanionDragAndDrop()
         p.contentView = hosting
         p.orderFrontRegardless()
         self.panel = p
+    }
+
+    private func setupOutputReaderPanel(persisted: CompanionUIState) {
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let defaultTopRight = NSPoint(
+            x: vf.maxX - 14.0,
+            y: min(vf.maxY - 28.0, max(vf.minY + 460.0, vf.midY + 210.0))
+        )
+        let resolvedTopRight: NSPoint
+        if let rx = persisted.readerRightX, let ry = persisted.readerTopY {
+            resolvedTopRight = NSPoint(x: rx, y: ry)
+        } else if let ox = persisted.readerX, let oy = persisted.readerY {
+            let ow = persisted.readerWidth ?? Double(ReaderLayoutMetrics.prosePanelWidth)
+            let oh = persisted.readerHeight ?? 456.0
+            resolvedTopRight = NSPoint(x: ox + ow, y: oy + oh)
+        } else {
+            resolvedTopRight = defaultTopRight
+        }
+
+        let initialSize = NSSize(width: ReaderLayoutMetrics.prosePanelWidth, height: 220.0)
+        let candidateOrigin = NSPoint(
+            x: resolvedTopRight.x - initialSize.width,
+            y: resolvedTopRight.y - initialSize.height
+        )
+
+        let rp = OutputReaderPanel(
+            contentRect: NSRect(origin: candidateOrigin, size: initialSize),
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        rp.isOpaque = false
+        rp.backgroundColor = .clear
+        rp.hasShadow = false
+        rp.level = .floating
+        rp.hidesOnDeactivate = false
+        rp.becomesKeyOnlyIfNeeded = false
+        rp.minSize = NSSize(width: 356, height: 152)
+        rp.maxSize = NSSize(width: 896, height: 856)
+        rp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        rp.setFrame(rp.clampedFrame(NSRect(origin: candidateOrigin, size: initialSize)), display: false)
+        self.readerAnchorTopRight = NSPoint(x: rp.frame.maxX, y: rp.frame.maxY)
+        viewModel.isReaderWide = false
+
+        rp.onCloseRequested = { [weak self] in
+            self?.viewModel.closeReader()
+        }
+
+        let readerRoot = OutputReaderView(viewModel: viewModel)
+        let hosting = FirstMouseHostingView(rootView: readerRoot)
+        hosting.frame = NSRect(origin: .zero, size: rp.frame.size)
+        hosting.autoresizingMask = [.width, .height]
+        rp.contentView = hosting
+
+        readerMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: rp,
+            queue: .main
+        ) { [weak self, weak rp] _ in
+            MainActor.assumeIsolated {
+                guard let self = self,
+                      let rp = rp,
+                      rp.isVisible,
+                      !self.isProgrammaticFrameUpdate else { return }
+                self.readerAnchorTopRight = NSPoint(x: rp.frame.maxX, y: rp.frame.maxY)
+                self.persistReaderFrame(rp.frame)
+            }
+        }
+        readerResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: rp,
+            queue: .main
+        ) { [weak self, weak rp] _ in
+            MainActor.assumeIsolated {
+                guard let self = self,
+                      let rp = rp,
+                      rp.isVisible,
+                      !self.isProgrammaticFrameUpdate else { return }
+                if rp.inLiveResize {
+                    self.manuallySizedOutputID = self.viewModel.activeOutput?.id
+                }
+                self.readerAnchorTopRight = NSPoint(x: rp.frame.maxX, y: rp.frame.maxY)
+                self.persistReaderFrame(rp.frame)
+            }
+        }
+
+        self.readerPanel = rp
     }
 
     private func registerGlobalOptionSpaceHotKey() {
@@ -2501,14 +3131,18 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         if let explicit = clipagentBinPath, FileManager.default.isExecutableFile(atPath: explicit) {
             return explicit
         }
-        if let plistPath = Bundle.main.infoDictionary?["ClipAgentBinPath"] as? String,
-           FileManager.default.isExecutableFile(atPath: plistPath) {
-            return plistPath
+        for key in ["ToriBinPath", "ClipAgentBinPath"] {
+            if let plistPath = Bundle.main.infoDictionary?[key] as? String,
+               FileManager.default.isExecutableFile(atPath: plistPath) {
+                return plistPath
+            }
         }
         let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        let sibling = execURL.deletingLastPathComponent().appendingPathComponent("clipagent").path
-        if FileManager.default.isExecutableFile(atPath: sibling) {
-            return sibling
+        for name in ["tori", "clipagent"] {
+            let sibling = execURL.deletingLastPathComponent().appendingPathComponent(name).path
+            if FileManager.default.isExecutableFile(atPath: sibling) {
+                return sibling
+            }
         }
         return nil
     }
@@ -2525,7 +3159,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         proc.executableURL = URL(fileURLWithPath: cli)
         proc.arguments = [
             "watch",
-            "--double-copy",
+            "--ask-first",
             "--companion-sock", sockPath,
             "--state-dir", stateDir.path,
         ]
@@ -2601,12 +3235,111 @@ if cliOpts.selfTest {
         }
     }
     let store = UIStateStore(stateDir: testStateDir)
-    store.save(CompanionUIState(x: 1120.0, y: 42.0, showOwl: true))
+    store.save(
+        CompanionUIState(
+            x: 1120.0,
+            y: 42.0,
+            showOwl: true,
+            readerX: 880.0,
+            readerY: 220.0,
+            readerWidth: 540.0,
+            readerHeight: 460.0,
+            readerRightX: 1420.0,
+            readerTopY: 680.0
+        )
+    )
     let loaded = store.load()
-    guard loaded.x == 1120.0, loaded.y == 42.0, loaded.showOwl == true else {
+    guard loaded.x == 1120.0,
+          loaded.y == 42.0,
+          loaded.showOwl == true,
+          loaded.readerX == 880.0,
+          loaded.readerY == 220.0,
+          loaded.readerWidth == 540.0,
+          loaded.readerHeight == 460.0,
+          loaded.readerRightX == 1420.0,
+          loaded.readerTopY == 680.0 else {
         fputs("UIStateStore roundtrip failed\n", stderr)
         exit(1)
     }
+
+    let sampleMarkdown = """
+    This Swift function uses (`CGEvent`) to simulate **Command + V** at the system level.
+
+    ### How it works:
+    1.
+    Creates an event source
+    - Posts key down and key up
+
+    ```swift
+    let vKeyCode: CGKeyCode = 9
+    ```
+    """
+    let mdBlocks = parseMarkdownBlocks(sampleMarkdown)
+    guard mdBlocks.count == 5 else {
+        fputs("Expected 5 parsed Markdown blocks, got \(mdBlocks.count)\n", stderr)
+        exit(1)
+    }
+    guard case .heading(_, 3, "How it works:") = mdBlocks[1],
+          case .numberedItem(_, _, "1.", "Creates an event source") = mdBlocks[2],
+          case .bulletItem(_, _, "Posts key down and key up") = mdBlocks[3],
+          case .codeBlock(_, "swift", "let vKeyCode: CGKeyCode = 9") = mdBlocks[4] else {
+        fputs("Markdown block structure mismatch: \(mdBlocks)\n", stderr)
+        exit(1)
+    }
+    let inlinePlain = String(styledInlineMarkdown("Uses `CGEvent` and **Command + V**", baseFontSize: 13.4).characters)
+    guard inlinePlain == "Uses CGEvent and Command + V" else {
+        fputs("Inline Markdown failed to strip raw punctuation: \(inlinePlain)\n", stderr)
+        exit(1)
+    }
+
+    let shortReplySize = estimateIdealReaderSize(
+        for: DoneResultItem(
+            title: "Hey there!",
+            subtitle: "Ready",
+            body: "Hey! Not much—just here and ready to help. Let me know if you want to explain or debug the code on your clipboard, run a command, or set up a task!",
+            status: "answered",
+            canUndo: false
+        )
+    )
+    guard shortReplySize.width == ReaderLayoutMetrics.prosePanelWidth,
+          shortReplySize.height >= ReaderLayoutMetrics.minAutoHeight,
+          shortReplySize.height < 230.0 else {
+        fputs("Short prose reply should auto-hug compactly, got \(shortReplySize)\n", stderr)
+        exit(1)
+    }
+
+    let codeReplySize = estimateIdealReaderSize(
+        for: DoneResultItem(
+            title: "Code",
+            subtitle: "",
+            body: sampleMarkdown,
+            status: "answered",
+            canUndo: false
+        )
+    )
+    guard codeReplySize.width == ReaderLayoutMetrics.codePanelWidth else {
+        fputs("Code-containing reply should widen to codePanelWidth, got \(codeReplySize)\n", stderr)
+        exit(1)
+    }
+
+    let longProseBody = (1...55)
+        .map { "Line \($0): Detailed architectural explanation of how Tori watches clipboard changes safely." }
+        .joined(separator: "\n\n")
+    let longReplySize = estimateIdealReaderSize(
+        for: DoneResultItem(
+            title: "Deep Dive",
+            subtitle: "",
+            body: longProseBody,
+            status: "answered",
+            canUndo: false
+        )
+    )
+    guard longReplySize.width == ReaderLayoutMetrics.prosePanelWidth,
+          longReplySize.height == ReaderLayoutMetrics.maxAutoHeight else {
+        fputs("Long prose reply should cap height at maxAutoHeight, got \(longReplySize)\n", stderr)
+        exit(1)
+    }
+
     let set = resolveCompanionAnimationSet(stateDir: testStateDir)
     guard let animURL = set.idle,
           let src = CGImageSourceCreateWithURL(animURL as CFURL, nil) else {
@@ -2618,7 +3351,98 @@ if cliOpts.selfTest {
         fputs("Expected multi-frame animation (>=10 frames), got \(count)\n", stderr)
         exit(1)
     }
-    print("COMPANION_SELF_TEST_OK frames=\(count) asset=\(animURL.lastPathComponent)")
+    MainActor.assumeIsolated {
+        let spriteView = CGAnimatedImageNSView(frame: NSRect(x: 0, y: 0, width: 112, height: 112))
+        guard spriteView.hitTest(NSPoint(x: 56, y: 56)) == nil else {
+            fputs("CGAnimatedImageNSView must pass hitTest through to SwiftUI Button\n", stderr)
+            exit(1)
+        }
+        let testReader = OutputReaderPanel(
+            contentRect: NSRect(x: 100, y: 100, width: 516, height: 456),
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            backing: .buffered,
+            defer: true
+        )
+        guard testReader.styleMask.contains(.resizable), !testReader.styleMask.contains(.titled) else {
+            fputs("OutputReaderPanel should be borderless and resizable\n", stderr)
+            exit(1)
+        }
+
+        let vm = CompanionViewModel()
+        vm.togglePrompt()
+        guard case .prompt = vm.mode else {
+            fputs("Expected .prompt after togglePrompt()\n", stderr)
+            exit(1)
+        }
+        vm.togglePrompt()
+        guard case .idle = vm.mode else {
+            fputs("Expected .idle after second togglePrompt()\n", stderr)
+            exit(1)
+        }
+        vm.handleServerEvent([
+            "type": "nudge",
+            "source_app": "Chrome",
+            "title": "Copied in Chrome",
+            "subtitle": "Kubernetes",
+            "micro_actions": [["id": "explain", "label": "Explain", "kind": "prompt", "instruction": "Explain"]],
+        ])
+        guard case .nudge = vm.mode else {
+            fputs("Expected .nudge on copy nudge event\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
+            "type": "done",
+            "status": "answered",
+            "title": "Swift CGEvent Command+V Paste",
+            "subtitle": "Simulates Command + V",
+            "body": sampleMarkdown,
+            "can_undo": false,
+        ])
+        guard vm.isReaderVisible,
+              vm.activeOutput?.title == "Swift CGEvent Command+V Paste",
+              case .idle = vm.mode else {
+            fputs("Expandable output should open in OutputReaderPanel while keeping Owl mode .idle\n", stderr)
+            exit(1)
+        }
+
+        vm.minimizeReader()
+        guard !vm.isReaderVisible, vm.hasMinimizedOutput else {
+            fputs("Minimize should hide OutputReaderPanel while preserving activeOutput\n", stderr)
+            exit(1)
+        }
+        vm.reopenReader()
+        guard vm.isReaderVisible, !vm.hasMinimizedOutput else {
+            fputs("Reopen should restore OutputReaderPanel\n", stderr)
+            exit(1)
+        }
+
+        vm.submitRefinement("Convert to Python", previousOutput: sampleMarkdown)
+        guard vm.isRefiningOutput, vm.isReaderVisible, case .idle = vm.mode else {
+            fputs("In-place follow-up should keep OutputReaderPanel open in refining state\n", stderr)
+            exit(1)
+        }
+
+        vm.closeReader()
+        guard !vm.isReaderVisible, vm.activeOutput == nil, !vm.isRefiningOutput else {
+            fputs("Close should clear OutputReaderPanel state\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
+            "type": "done",
+            "status": "created_todo",
+            "title": "Added Reminder",
+            "subtitle": "Pay bill tomorrow",
+            "body": "Pay electricity bill tomorrow morning in full across all accounts",
+            "can_undo": true,
+        ])
+        guard !vm.isReaderVisible, case .done = vm.mode else {
+            fputs("Short reminder confirmations should remain compact Owl toasts\n", stderr)
+            exit(1)
+        }
+    }
+    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK frames=\(count) asset=\(animURL.lastPathComponent)")
     exit(0)
 }
 
