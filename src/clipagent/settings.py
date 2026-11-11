@@ -4,22 +4,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from clipagent.actions import (
-    VALID_CALENDAR_TARGETS,
-    VALID_EMAIL_TARGETS,
-    VALID_ISSUE_TARGETS,
-    VALID_NOTE_TARGETS,
-)
+VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
 
 DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "paused": False,
-    "email_target": "apple-mail",
     "calendar_target": "apple-calendar",
-    "issue_target": "github",
-    "note_target": "markdown",
-    "github_repo": "",
-    "linear_team": "",
-    "obsidian_vault": "",
+    "ignored_apps": [],
 }
 
 
@@ -29,6 +19,7 @@ def settings_file_path(state_dir: Path) -> Path:
 
 def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
     base = dict(DEFAULT_USER_SETTINGS)
+    base["ignored_apps"] = []
     root = state_dir or (Path.home() / ".clipagent")
     path = settings_file_path(root)
     if not path.is_file():
@@ -38,24 +29,14 @@ def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
         if isinstance(raw, dict):
             if "paused" in raw:
                 base["paused"] = bool(raw["paused"])
-            email_t = str(raw.get("email_target") or "").lower()
-            if email_t in VALID_EMAIL_TARGETS:
-                base["email_target"] = email_t
             cal_t = str(raw.get("calendar_target") or "").lower()
             if cal_t in VALID_CALENDAR_TARGETS:
                 base["calendar_target"] = cal_t
-            issue_t = str(raw.get("issue_target") or "").lower()
-            if issue_t in VALID_ISSUE_TARGETS:
-                base["issue_target"] = issue_t
-            note_t = str(raw.get("note_target") or "").lower()
-            if note_t in VALID_NOTE_TARGETS:
-                base["note_target"] = note_t
-            if "github_repo" in raw:
-                base["github_repo"] = str(raw.get("github_repo") or "")
-            if "linear_team" in raw:
-                base["linear_team"] = str(raw.get("linear_team") or "")
-            if "obsidian_vault" in raw:
-                base["obsidian_vault"] = str(raw.get("obsidian_vault") or "")
+            raw_ignored = raw.get("ignored_apps")
+            if isinstance(raw_ignored, list):
+                base["ignored_apps"] = sorted(
+                    {str(a).strip() for a in raw_ignored if str(a).strip()}
+                )
     except Exception:
         pass
     return base
@@ -65,32 +46,30 @@ def save_user_settings(
     state_dir: Path | None = None,
     *,
     paused: bool | None = None,
-    email_target: str | None = None,
     calendar_target: str | None = None,
-    issue_target: str | None = None,
-    note_target: str | None = None,
-    github_repo: str | None = None,
-    linear_team: str | None = None,
-    obsidian_vault: str | None = None,
+    ignored_apps: list[str] | None = None,
+    ignore_app: str | None = None,
+    unignore_app: str | None = None,
+    clear_ignored_apps: bool = False,
 ) -> dict[str, Any]:
     root = state_dir or (Path.home() / ".clipagent")
     current = load_user_settings(root)
     if paused is not None:
         current["paused"] = bool(paused)
-    if email_target and email_target.lower() in VALID_EMAIL_TARGETS:
-        current["email_target"] = email_target.lower()
     if calendar_target and calendar_target.lower() in VALID_CALENDAR_TARGETS:
         current["calendar_target"] = calendar_target.lower()
-    if issue_target and issue_target.lower() in VALID_ISSUE_TARGETS:
-        current["issue_target"] = issue_target.lower()
-    if note_target and note_target.lower() in VALID_NOTE_TARGETS:
-        current["note_target"] = note_target.lower()
-    if github_repo is not None:
-        current["github_repo"] = github_repo.strip()
-    if linear_team is not None:
-        current["linear_team"] = linear_team.strip()
-    if obsidian_vault is not None:
-        current["obsidian_vault"] = obsidian_vault.strip()
+
+    apps_set = {str(a).strip() for a in current.get("ignored_apps", []) if str(a).strip()}
+    if clear_ignored_apps:
+        apps_set.clear()
+    if ignored_apps is not None:
+        apps_set = {str(a).strip() for a in ignored_apps if str(a).strip()}
+    if ignore_app and ignore_app.strip():
+        apps_set.add(ignore_app.strip())
+    if unignore_app and unignore_app.strip():
+        target_lower = unignore_app.strip().lower()
+        apps_set = {a for a in apps_set if a.lower() != target_lower}
+    current["ignored_apps"] = sorted(apps_set)
 
     root.mkdir(parents=True, exist_ok=True)
     settings_file_path(root).write_text(
