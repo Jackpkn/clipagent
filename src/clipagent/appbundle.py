@@ -50,9 +50,12 @@ def build_companion_app_bundle(
     apng_asset: Path | None = None,
 ) -> Path:
     root = project_root()
-    out_app = (app_path or (root / "ClipAgent.app")).expanduser()
+    out_app = (app_path or (root / "Tori.app")).expanduser()
     src_bin = ensure_companion_binary(companion_bin)
-    cli_bin = (clipagent_bin or (root / "bin" / "clipagent")).resolve()
+    default_cli = root / "bin" / "tori"
+    if not default_cli.is_file():
+        default_cli = root / "bin" / "clipagent"
+    cli_bin = (clipagent_bin or default_cli).resolve()
     src_gif = gif_asset or (root / "assets" / "companion.gif")
     src_apng = apng_asset or (root / "assets" / "companion.apng")
 
@@ -63,7 +66,7 @@ def build_companion_app_bundle(
     resources_dir.mkdir(parents=True, exist_ok=True)
 
     # Unlink before copying Mach-O binary so macOS arm64 cs_blob cache never sends SIGKILL (-9).
-    exec_dst = macos_dir / "ClipAgent"
+    exec_dst = macos_dir / "Tori"
     exec_dst.unlink(missing_ok=True)
     shutil.copy2(src_bin, exec_dst)
     exec_dst.chmod(0o755)
@@ -89,19 +92,20 @@ def build_companion_app_bundle(
 
     plist_data = {
         "CFBundleDevelopmentRegion": "en",
-        "CFBundleDisplayName": "ClipAgent",
-        "CFBundleExecutable": "ClipAgent",
-        "CFBundleIdentifier": "com.clipagent.companion",
+        "CFBundleDisplayName": "Tori",
+        "CFBundleExecutable": "Tori",
+        "CFBundleIdentifier": "app.tori.companion",
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": "ClipAgent",
+        "CFBundleName": "Tori",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "5.0.0",
         "CFBundleVersion": "5",
         "LSMinimumSystemVersion": "14.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
-        "NSMicrophoneUsageDescription": "ClipAgent uses the microphone for push-to-talk voice commands in the floating capsule.",
-        "NSSpeechRecognitionUsageDescription": "ClipAgent uses on-device speech recognition to transcribe voice commands for clipboard and screen actions.",
+        "NSMicrophoneUsageDescription": "Tori uses the microphone for push-to-talk voice commands.",
+        "NSSpeechRecognitionUsageDescription": "Tori uses on-device speech recognition to transcribe voice commands.",
+        "ToriBinPath": str(cli_bin),
         "ClipAgentBinPath": str(cli_bin),
     }
     plist_path = contents / "Info.plist"
