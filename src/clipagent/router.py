@@ -11,57 +11,59 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from clipagent.integrations import extract_first_email, list_recent_local_files
 from clipagent.models import EnrichedEvent, IntentType, RouteDecision
 
 DEFAULT_GEMINI_MODEL = "gemini-4-argon"
 DEFAULT_VERTEX_PROJECT = "aisre-509712"
 DEFAULT_VERTEX_LOCATION = "global"
 
-ROUTER_SYSTEM_PROMPT = """You are ClipAgent, an autonomous frontier macOS AI agent powered by Gemini 4 Argon.
-Understand the user's intent from their instruction, clipboard text, highlighted selection, dropped file, screenshot, and screen context, and return ONE JSON object:
+ROUTER_SYSTEM_PROMPT = """You are Tori, an autonomous frontier macOS AI companion powered by Gemini 4 Argon.
+Understand the user's intent and return ONE JSON object:
 {
-  "intent": "run_command" | "chat_reply" | "email_draft" | "email_send" | "todo_task" | "calendar_event" | "issue_ticket" | "note" | "ignore",
+  "intent": "answer" | "todo_task" | "calendar_event" | "chat_reply" | "gmail_compose" | "run_command" | "ignore",
   "confidence": 0.0 to 1.0,
   "reasoning": "one concise sentence",
-  "title": "short action title",
+  "title": "short title (or email Subject line when intent is gmail_compose)",
   "summary": "short human summary",
-  "recipient": "email address or recipient name if email",
-  "subject": "email subject line if email",
-  "body": "response text, drafted message, code, markdown note, or explanation",
-  "due_date": "ISO date or human deadline/event time phrase if applicable",
-  "command": "macOS zsh command or osascript one-liner to execute when intent is run_command"
+  "body": "clear explanation, search synthesis, or drafted message/email body",
+  "due_date": "ISO date or human deadline/time phrase if applicable (e.g. 'tomorrow 5pm')",
+  "recipient": "recipient email address when intent is gmail_compose, else ''",
+  "attachment_path": "exact file path from Available Local Files when the user wants to attach or locate a local file, else ''",
+  "attachment_query": "general Spotlight search keywords if the requested local file is not in Available Local Files, else ''",
+  "command": "macOS zsh command or osascript one-liner when intent is run_command"
 }
-Use your full frontier intelligence to pick the most helpful action:
-- Use "run_command" with a `command` string whenever executing a macOS shell command (`zsh`), CLI tool, system query, file operation, URL/app launch, or `osascript` automation directly solves the user's request or acts on the copied content.
-- Use "chat_reply" to answer questions, write or refactor code, summarize, translate, refine previous output, or produce a ready-to-paste reply in `body`.
-- Use "email_draft", "email_send", "todo_task", "calendar_event", "issue_ticket", or "note" when the content naturally maps to mail, reminders, calendar, bug tracking, or notes, and "ignore" only for passive background copies that need no action.
+Core behavior:
+- Context intelligence: Clipboard, screenshot, and Available Local Files are provided ONLY as optional context. Use them when the user's request refers to them, and IGNORE them completely when unrelated.
+- "answer": Default for "explain", "summarize", questions, code/error analysis, or web searches. Put a clear, direct answer in `body` (never overwrites the user's clipboard). Use Google Search automatically ONLY when live/external facts are needed.
+- "todo_task": Use whenever the user says "remind me" or asks for a task/reminder. If they just say "remind me", extract the task `title` and `due_date` automatically from the copied/screenshot content.
+- "calendar_event": Use when scheduling a meeting or calendar block.
+- "gmail_compose": Use whenever the user asks to email someone, open/compose/send via Gmail, or turn a draft into an email. Extract `recipient` from the prompt, previous output, or clipboard context; put a natural email Subject in `title`; put the clean ready-to-send email body in `body` (written directly to the recipient); if the user wants to attach or find any local file (regardless of filename or extension), pick the best semantic match from `Available Local Files` into `attachment_path` (or provide general Spotlight search terms in `attachment_query` if not listed).
+- "chat_reply": Use ONLY when the user explicitly wants ready-to-paste text copied to their clipboard (e.g. "reply", "rewrite", "translate") and did NOT ask to open Gmail or send an email.
+- "run_command": Use with `command` whenever running a macOS `zsh` or `osascript` command directly fulfills the request.
 Output ONLY valid JSON."""
 
-_EMAIL_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_STACK_TRACE_RE = re.compile(
-    r"(Traceback \(most recent call last\):|\b(?:TypeError|ValueError|KeyError|AttributeError|RuntimeError|ReferenceError|SyntaxError|NullPointerException|Segmentation fault|PANIC|UnhandledPromiseRejection)\b:?|^\s*at\s+\S+\s*\([^)]+:\d+:\d+\))",
-    re.MULTILINE,
-)
-_CODE_SIGNAL_RE = re.compile(
-    r"(^\s*(def |class |import |from \S+ import |function |const |let |SELECT |INSERT |\{|\}|#!/))|(;\s*$)|(->\s*\w+\s*:)",
-    re.MULTILINE,
-)
 _CALENDAR_RE = re.compile(
-    r"\b(schedule|meeting|calendar|call at|sync at|\d{1,2}\s*(?:am|pm)\b|30\s*min|15\s*min|zoom|meet invite)\b",
+    r"\b(schedule|meeting|calendar|call at|sync at|zoom|meet invite)\b",
     re.IGNORECASE,
 )
-_EMAIL_TRIGGER_RE = re.compile(
-    r"\b(email|mail|reply by email|follow up by email|send .* to|dear |regards,|sincerely,|subject:)\b",
-    re.IGNORECASE,
-)
-_SEND_NOW_RE = re.compile(r"\b(send (?:this )?email now|send immediately)\b", re.IGNORECASE)
 _TODO_RE = re.compile(
-    r"\b(todo|to-do|action item|remind me to|don't forget to|need to|task:|deadline|by tomorrow|before (?:monday|tuesday|wednesday|thursday|friday|eod))\b",
+    r"\b(todo|to-do|action item|remind me(?:\s+to)?|don't forget to|need to|task:|deadline|by tomorrow)\b",
     re.IGNORECASE,
 )
-_CHAT_APPS = frozenset({"Slack", "WhatsApp", "Messages", "Discord", "Telegram", "Microsoft Teams", "Teams"})
-_CHAT_REPLY_CUE_RE = re.compile(
-    r"(\?\s*$|\b(hey|hi|can you|could you|are you free|wdyt|thoughts on|quick question|let me know|lmk)\b)",
+_REPLY_RE = re.compile(
+    r"^(?:reply|draft reply|write a reply|rewrite|polish|translate)\b",
+    re.IGNORECASE,
+)
+_GMAIL_RE = re.compile(
+    r"\b(gmail|send\s+(?:the\s+|an?\s+|this\s+)?(?:email|mail)|email\s+this|open\s+(?:in\s+)?gmail)\b",
+    re.IGNORECASE,
+)
+_DUE_PHRASE_RE = re.compile(
+    r"\b((?:tomorrow|today|tonight)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|"
+    r"in\s+\d+\s*(?:min|mins|minutes|hour|hours)|"
+    r"(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)|"
+    r"(?:by|before|on)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow(?:\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?))\b",
     re.IGNORECASE,
 )
 
@@ -72,21 +74,29 @@ class RouterBackend(Protocol):
     def classify(self, event: EnrichedEvent) -> RouteDecision: ...
 
 
-def format_router_prompt(event: EnrichedEvent) -> str:
+def format_router_prompt(
+    event: EnrichedEvent,
+    *,
+    local_files: list[Path] | None = None,
+) -> str:
     parts = [
         f"Source App: {event.snapshot.frontmost_app}",
         f"Trigger Mode: {event.trigger_mode}",
     ]
-    if event.profile_context:
-        parts.append(f"User Style Memory:\n{event.profile_context}")
-    if event.screen_context:
-        parts.append(f"Recent Screenpipe Context:\n{event.screen_context}")
     if event.snapshot.image_path and not event.snapshot.text.strip():
-        parts.append("Copied Content: [Clipboard Screenshot Image Attached]")
-    else:
-        parts.append(f"Copied Text:\n{event.snapshot.text}")
+        parts.append("Copied Content: [Screenshot Image Attached]")
+    elif event.snapshot.text.strip():
+        parts.append(f"Input:\n{event.snapshot.text}")
     if event.snapshot.ocr_text.strip():
         parts.append(f"Screenshot OCR Text:\n{event.snapshot.ocr_text.strip()}")
+    if event.trigger_mode in {"inline_prompt", "voice_prompt"}:
+        files = local_files if local_files is not None else list_recent_local_files(limit=120)
+        if files:
+            listing = "\n".join(f"- {p}" for p in files)
+            parts.append(
+                "Available Local Files (~/Downloads, ~/Documents, ~/Desktop — pick exact `attachment_path` ONLY when the user asks to attach, send, or locate a local file):\n"
+                f"{listing}"
+            )
     return "\n\n".join(parts)
 
 
@@ -110,26 +120,99 @@ def _strip_json_fences(raw: str) -> str:
     return cleaned.strip()
 
 
+def _extract_json_dict(raw: str) -> dict[str, Any] | None:
+    cleaned = _strip_json_fences(raw)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        snippet = _strip_json_fences(cleaned[start : end + 1])
+        try:
+            obj = json.loads(snippet)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
 def extract_candidate_json_text(response_body: dict[str, Any]) -> str:
-    parts = response_body["candidates"][0]["content"]["parts"]
+    candidate = response_body["candidates"][0]
+    parts = candidate["content"]["parts"]
+    chosen_text = ""
     for part in reversed(parts):
         if not part.get("thought") and part.get("text"):
-            return str(part["text"])
-    return str(parts[-1]["text"])
+            chosen_text = str(part["text"])
+            break
+    if not chosen_text:
+        chosen_text = str(parts[-1]["text"])
+
+    chunks = (candidate.get("groundingMetadata") or {}).get("groundingChunks") or []
+    sources: list[str] = []
+    for ch in chunks:
+        web = ch.get("web") if isinstance(ch, dict) else None
+        if isinstance(web, dict):
+            title = str(web.get("title") or "").strip()
+            uri = str(web.get("uri") or "").strip()
+            label = title or uri
+            if label and label not in sources:
+                sources.append(label)
+    if not sources:
+        return chosen_text
+
+    parsed = _extract_json_dict(chosen_text)
+    if parsed is not None:
+        parsed["_grounding_sources"] = sources[:4]
+        return json.dumps(parsed, ensure_ascii=False)
+    return f"{chosen_text.rstrip()}\n\nSources: {', '.join(sources[:4])}"
 
 
 def parse_route_decision(raw_json: str) -> RouteDecision:
-    cleaned = _strip_json_fences(raw_json)
-    data = json.loads(cleaned)
-    raw_cmd = str(data.get("command") or "").strip()
-    raw_intent = str(data.get("intent") or ("run_command" if raw_cmd else "ignore")).lower().strip()
+    data = _extract_json_dict(raw_json)
+    if data is None:
+        plain = _strip_json_fences(raw_json)
+        if plain:
+            return RouteDecision(
+                intent=IntentType.ANSWER,
+                confidence=0.90,
+                reasoning="Direct grounded response",
+                title="Answer",
+                summary=plain[:120],
+                body=plain,
+            )
+        raise ValueError("LLM response did not contain valid JSON")
+
+    raw_intent = str(data.get("intent", "ignore")).lower().strip()
     try:
         intent = IntentType(raw_intent)
     except ValueError:
-        intent = IntentType.RUN_COMMAND if raw_cmd else IntentType.IGNORE
+        intent = IntentType.ANSWER if data.get("body") else IntentType.IGNORE
 
-    confidence = float(data.get("confidence", 0.0))
+    raw_cmd = str(data.get("command") or "").strip()
+    if raw_cmd and intent == IntentType.IGNORE:
+        intent = IntentType.RUN_COMMAND
+
+    try:
+        confidence = float(data.get("confidence", 0.9))
+    except (TypeError, ValueError):
+        confidence = 0.9
     confidence = max(0.0, min(1.0, confidence))
+
+    body_str = str(data.get("body") or "")
+    sources = data.get("_grounding_sources")
+    if isinstance(sources, list) and sources:
+        src_line = ", ".join(str(s) for s in sources[:4] if s)
+        if src_line and "Sources:" not in body_str:
+            body_str = f"{body_str.rstrip()}\n\nSources: {src_line}".strip()
+
+    raw_recipient = str(data.get("recipient") or data.get("to") or "").strip()
+    raw_attachment_path = str(data.get("attachment_path") or "").strip()
+    raw_attachment_query = str(data.get("attachment_query") or data.get("attachment") or "").strip()
 
     return RouteDecision(
         intent=intent,
@@ -137,10 +220,11 @@ def parse_route_decision(raw_json: str) -> RouteDecision:
         reasoning=str(data.get("reasoning") or ""),
         title=str(data.get("title") or ""),
         summary=str(data.get("summary") or ""),
-        recipient=str(data.get("recipient") or ""),
-        subject=str(data.get("subject") or ""),
-        body=str(data.get("body") or ""),
+        body=body_str,
         due_date=str(data.get("due_date") or ""),
+        recipient=raw_recipient,
+        attachment_path=raw_attachment_path,
+        attachment_query=raw_attachment_query,
         command=raw_cmd,
     )
 
@@ -151,7 +235,7 @@ def has_vertex_adc_file(adc_path: Path | None = None) -> bool:
 
 
 class VertexRouterBackend:
-    """Routes text & screenshot clipboard events via Vertex AI (gemini-4-argon)."""
+    """Routes text, screenshot, & search events via Vertex AI (gemini-4-argon)."""
 
     name = "vertex"
 
@@ -180,11 +264,10 @@ class VertexRouterBackend:
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
 
-    def _generation_config(self) -> dict[str, Any]:
-        gen_cfg: dict[str, Any] = {
-            "responseMimeType": "application/json",
-            "temperature": 0.1,
-        }
+    def _generation_config(self, *, enable_google_search: bool = False) -> dict[str, Any]:
+        gen_cfg: dict[str, Any] = {"temperature": 0.1}
+        if not enable_google_search:
+            gen_cfg["responseMimeType"] = "application/json"
         if "gemini-4" in self._model or "gemini-3" in self._model or "argon" in self._model:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
         return gen_cfg
@@ -198,16 +281,22 @@ class VertexRouterBackend:
             }
         ).encode("utf-8")
 
-    def _build_event_request_body(self, event: EnrichedEvent) -> bytes:
+    def _build_event_request_body(
+        self,
+        event: EnrichedEvent,
+        *,
+        enable_google_search: bool = False,
+    ) -> bytes:
         prompt = format_router_prompt(event)
         user_parts = _build_gemini_user_parts(event, prompt)
-        return json.dumps(
-            {
-                "systemInstruction": {"parts": [{"text": ROUTER_SYSTEM_PROMPT}]},
-                "contents": [{"role": "user", "parts": user_parts}],
-                "generationConfig": self._generation_config(),
-            }
-        ).encode("utf-8")
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": ROUTER_SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": user_parts}],
+            "generationConfig": self._generation_config(enable_google_search=enable_google_search),
+        }
+        if enable_google_search:
+            payload["tools"] = [{"googleSearch": {}}]
+        return json.dumps(payload).encode("utf-8")
 
     def _get_adc_access_token(self) -> str:
         now = time.time()
@@ -290,18 +379,27 @@ class VertexRouterBackend:
             "or a valid Vertex Express GEMINI_API_KEY."
         )
 
-    def _default_transport(self, prompt: str, _model: str) -> str:
-        return self._send_body_bytes(self._build_request_body(prompt))
-
     def classify(self, event: EnrichedEvent) -> RouteDecision:
         prompt = format_router_prompt(event)
+        use_search = event.trigger_mode in {"inline_prompt", "voice_prompt"} and not event.snapshot.has_image
         last_err: Exception | None = None
         for attempt in range(self._max_retries + 1):
             try:
                 if self._transport is not None:
                     raw = self._transport(prompt, self._model)
                 else:
-                    raw = self._send_body_bytes(self._build_event_request_body(event))
+                    try:
+                        raw = self._send_body_bytes(
+                            self._build_event_request_body(event, enable_google_search=use_search)
+                        )
+                    except urllib.error.HTTPError as http_exc:
+                        if use_search and http_exc.code == 400:
+                            use_search = False
+                            raw = self._send_body_bytes(
+                                self._build_event_request_body(event, enable_google_search=False)
+                            )
+                        else:
+                            raise
                 return parse_route_decision(raw)
             except urllib.error.HTTPError as exc:
                 last_err = exc
@@ -416,7 +514,7 @@ class GeminiRouterBackend:
 
 
 class RuleBasedRouterBackend:
-    """Fast local zero-dependency heuristic router for offline/demo triage."""
+    """Fast local heuristic router for offline fallback & unit tests."""
 
     name = "rules"
 
@@ -424,197 +522,157 @@ class RuleBasedRouterBackend:
         raw_text = event.snapshot.text.strip()
         ocr_text = event.snapshot.ocr_text.strip()
 
-        # 0. Multi-turn refinement of previous output
-        if "Previous ClipAgent output to refine:\n" in raw_text:
-            parts = raw_text.split("Previous ClipAgent output to refine:\n", 1)
-            instr_part = parts[0].replace("User instruction:", "").strip()
-            prev_body = parts[1].strip()
-            lower_instr = instr_part.lower()
-            lines = [
-                ln.strip()
-                for ln in prev_body.splitlines()
-                if ln.strip()
-                and not re.match(r"^(hi|hey|hello|dear|best|regards|thanks|sincerely)\b", ln.strip(), re.I)
-            ]
-            core_lines = lines or [ln.strip() for ln in prev_body.splitlines() if ln.strip()]
-            if "shorter" in lower_instr or "concise" in lower_instr or "brief" in lower_instr:
-                first = core_lines[0] if core_lines else prev_body[:80]
-                refined = re.sub(
-                    r"^i wanted to reach out and let everyone know that\s*",
-                    "",
-                    first,
-                    flags=re.I,
+        for marker in ("Previous Tori output to refine:\n", "Previous ClipAgent output to refine:\n"):
+            if marker in raw_text:
+                parts = raw_text.split(marker, 1)
+                instr_part = parts[0].replace("User instruction:", "").strip()
+                prev_body = parts[1].strip()
+                if _GMAIL_RE.search(instr_part):
+                    recipient = extract_first_email(f"{instr_part}\n{prev_body}")
+                    return RouteDecision(
+                        intent=IntentType.GMAIL_COMPOSE,
+                        confidence=0.92,
+                        reasoning="Offline fallback Gmail compose from previous draft.",
+                        title="Following up",
+                        summary=prev_body[:100],
+                        body=prev_body,
+                        recipient=recipient,
+                    )
+                refined = f"{prev_body}\n\n({instr_part})"
+                return RouteDecision(
+                    intent=IntentType.ANSWER,
+                    confidence=0.92,
+                    reasoning="Follow-up on previous output.",
+                    title="Follow-up",
+                    summary=refined[:100],
+                    body=refined,
                 )
-                refined = refined[0].upper() + refined[1:] if refined else first
-            elif "bullet" in lower_instr:
-                refined = "\n".join(f"- {ln.lstrip('-* ')}" for ln in core_lines)
-            elif "formal" in lower_instr:
-                body_joined = " ".join(core_lines)
-                refined = f"Dear Team,\n\n{body_joined}\n\nSincerely,"
-            else:
-                body_joined = " ".join(core_lines)
-                refined = f"{body_joined} ({instr_part})"
+
+        if raw_text.lower().startswith("user instruction:"):
+            sections = raw_text.split("\n\n")
+            instr_line = re.sub(r"^user instruction:\s*", "", sections[0], flags=re.I).strip()
+            ctx_payload = "\n\n".join(sections[1:]).strip()
+            ctx_clean = re.sub(
+                r"^\[Available Clipboard Context[^\]]*\]:\s*",
+                "",
+                ctx_payload,
+                flags=re.I | re.M,
+            ).strip() or ocr_text
+
+            if _GMAIL_RE.search(instr_line):
+                recipient = extract_first_email(f"{instr_line}\n{ctx_clean}")
+                draft_body = ctx_clean or instr_line
+                return RouteDecision(
+                    intent=IntentType.GMAIL_COMPOSE,
+                    confidence=0.92,
+                    reasoning="Offline fallback Gmail compose.",
+                    title="Following up",
+                    summary=draft_body[:120],
+                    body=draft_body,
+                    recipient=recipient,
+                )
+
+            if _TODO_RE.search(instr_line):
+                task_seed = re.sub(
+                    r"^(?:please\s+)?(?:todo:?|to-do:?|action item:?|remind me(?:\s+to|\s+about)?|don't forget to|task:)\s*",
+                    "",
+                    instr_line,
+                    flags=re.I,
+                ).strip(" .:-")
+                source_for_due = f"{instr_line}\n{ctx_clean}".strip()
+                due_match = _DUE_PHRASE_RE.search(source_for_due)
+                due_val = due_match.group(1).strip() if due_match else ""
+                final_title = task_seed or (ctx_clean.splitlines()[0][:84] if ctx_clean else "Reminder")
+                return RouteDecision(
+                    intent=IntentType.TODO_TASK,
+                    confidence=0.92,
+                    reasoning="Explicit user instruction requested a reminder.",
+                    title=final_title[:90],
+                    summary=(ctx_clean or instr_line)[:160],
+                    due_date=due_val,
+                )
+
+            if _CALENDAR_RE.search(instr_line):
+                due_match = _DUE_PHRASE_RE.search(f"{instr_line}\n{ctx_clean}")
+                return RouteDecision(
+                    intent=IntentType.CALENDAR_EVENT,
+                    confidence=0.90,
+                    reasoning="User asked to schedule a calendar event.",
+                    title=instr_line[:72],
+                    summary=(ctx_clean or instr_line)[:140],
+                    due_date=due_match.group(1).strip() if due_match else "",
+                )
+
+            if _REPLY_RE.search(instr_line):
+                reply = f"Got it — following up on: {(ctx_clean or instr_line)[:120]}"
+                return RouteDecision(
+                    intent=IntentType.CHAT_REPLY,
+                    confidence=0.90,
+                    reasoning="User requested ready-to-paste text.",
+                    title="Drafted Reply",
+                    summary=reply[:100],
+                    body=reply,
+                )
+
+            subject_target = ctx_clean or instr_line
+            explanation = (
+                f"Explanation ({event.snapshot.frontmost_app}):\n{subject_target[:1200]}"
+                if ctx_clean
+                else f"Answer: {instr_line}"
+            )
             return RouteDecision(
-                intent=IntentType.CHAT_REPLY,
-                confidence=0.92,
-                reasoning=f"Refined previous output ({instr_part[:40]}).",
-                title="Refined Reply",
-                summary=refined[:100],
-                body=refined,
+                intent=IntentType.ANSWER,
+                confidence=0.91,
+                reasoning="User asked to explain, summarize, or search.",
+                title="Explanation" if ctx_clean else "Answer",
+                summary=subject_target[:120],
+                body=explanation,
             )
 
         text = raw_text or ocr_text
         if not text and event.snapshot.image_path:
             return RouteDecision(
-                intent=IntentType.NOTE,
-                confidence=0.82,
-                reasoning="Clipboard screenshot captured in offline rules mode.",
-                title="Clipboard Screenshot",
+                intent=IntentType.ANSWER,
+                confidence=0.85,
+                reasoning="Screenshot analyzed in offline mode.",
+                title="Screenshot",
                 summary=f"Screenshot from {event.snapshot.frontmost_app}",
-                body=f"![Screenshot]({event.snapshot.image_path})",
+                body=f"Screenshot captured from {event.snapshot.frontmost_app}.",
             )
 
-        combined = f"{text}\n{event.screen_context}".strip()
-
-        # 1. Crash / exception stack traces -> GitHub / Linear issue ticket!
-        if _STACK_TRACE_RE.search(text):
-            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            err_line = next(
-                (ln for ln in reversed(lines) if "Error" in ln or "Exception" in ln or "PANIC" in ln or "fault" in ln),
-                lines[-1] if lines else "Runtime Crash",
-            )
-            title = f"Fix {err_line[:72]}"
-            md_body = (
-                f"## Observed Error ({event.snapshot.frontmost_app})\n"
-                f"```text\n{text[:1200]}\n```\n\n"
-                "## Next Steps\n- Reproduce locally and add regression test."
-            )
-            return RouteDecision(
-                intent=IntentType.ISSUE_TICKET,
-                confidence=0.90,
-                reasoning="Contains crash stack trace or runtime exception signature.",
-                title=title,
-                summary=err_line[:120],
-                body=md_body,
-            )
-
-        # 2. Normal code snippets -> Ignore
-        if event.snapshot.frontmost_app in {"Cursor", "Code", "Xcode", "Terminal", "iTerm2"} and _CODE_SIGNAL_RE.search(text):
-            return RouteDecision(
-                intent=IntentType.IGNORE,
-                confidence=0.95,
-                reasoning="Source code copied from developer tool.",
-            )
-        if _CODE_SIGNAL_RE.search(text):
-            return RouteDecision(
-                intent=IntentType.IGNORE,
-                confidence=0.9,
-                reasoning="Looks like code or structured syntax rather than a message.",
-            )
-
-        emails = _EMAIL_ADDRESS_RE.findall(combined)
-        recipient = emails[0] if emails else ""
-
-        # 3. Email draft / send
-        if _EMAIL_TRIGGER_RE.search(text) or (recipient and any(w in text.lower() for w in ("send", "share", "reply", "forward", "please"))):
-            intent = IntentType.EMAIL_SEND if _SEND_NOW_RE.search(text) else IntentType.EMAIL_DRAFT
-            first_line = " ".join(text.splitlines()[0].split())
-            subject_seed = re.sub(
-                r"^(hi|hey|hello)\s+\w+[,!\s]*",
-                "",
-                first_line,
-                flags=re.IGNORECASE,
-            ).strip(" .,:;-")
-            subject = (subject_seed[:60] or "Follow-up")
-            greeting = f"Hi {recipient.split('@')[0].capitalize()}," if "@" in recipient else "Hi,"
-            draft_body = (
-                f"{greeting}\n\n"
-                f"Following up on your message:\n> {first_line}\n\n"
-                f"I'm on it and will share the update shortly.\n\nBest,"
-            )
-            return RouteDecision(
-                intent=intent,
-                confidence=0.88,
-                reasoning="Message contains email cues or recipient address.",
-                title=subject,
-                summary=first_line[:100],
-                recipient=recipient,
-                subject=f"Re: {subject}" if not subject.lower().startswith("re:") else subject,
-                body=draft_body,
-            )
-
-        # 4. Explicit To-Do / Reminder in user instruction takes priority over background clipboard words
-        first_line_text = text.splitlines()[0] if text else ""
-        if first_line_text.lower().startswith("user instruction:") and _TODO_RE.search(first_line_text):
-            cleaned_instr = re.sub(
-                r"^user instruction:\s*(todo:?|to-do:?|action item:?|remind me to|don't forget to)\s*",
-                "",
-                first_line_text,
-                flags=re.IGNORECASE,
-            ).strip(" .")
-            return RouteDecision(
-                intent=IntentType.TODO_TASK,
-                confidence=0.89,
-                reasoning="Explicit user instruction requests a reminder/to-do.",
-                title=cleaned_instr[:90] or first_line_text[:90],
-                summary=text[:140],
-            )
-
-        # 5. Calendar scheduling
-        if _CALENDAR_RE.search(text) and any(w in text.lower() for w in ("schedule", "meeting", "sync", "call", "invite")):
+        if _CALENDAR_RE.search(text):
             clean_title = " ".join(text.split())[:72]
+            due_match = _DUE_PHRASE_RE.search(text)
             return RouteDecision(
                 intent=IntentType.CALENDAR_EVENT,
-                confidence=0.84,
+                confidence=0.85,
                 reasoning="Contains scheduling/meeting phrasing.",
                 title=clean_title,
                 summary=clean_title,
+                due_date=due_match.group(1).strip() if due_match else "",
             )
 
-        # 6. To-Do / Reminder
         if _TODO_RE.search(text):
             cleaned = re.sub(
-                r"^(todo:?|to-do:?|action item:?|remind me to|don't forget to)\s*",
+                r"^(todo:?|to-do:?|action item:?|remind me(?:\s+to)?|don't forget to)\s*",
                 "",
                 " ".join(text.split()),
                 flags=re.IGNORECASE,
             ).strip(" .")
+            due_match = _DUE_PHRASE_RE.search(text)
             return RouteDecision(
                 intent=IntentType.TODO_TASK,
                 confidence=0.86,
-                reasoning="Contains explicit task/reminder phrasing.",
+                reasoning="Contains task/reminder phrasing.",
                 title=cleaned[:90] or text[:90],
                 summary=text[:140],
-            )
-
-        # 6. Instant Chat Reply (copy from Slack/WhatsApp/Messages -> ready-to-paste Cmd+V reply!)
-        if event.snapshot.frontmost_app in _CHAT_APPS and _CHAT_REPLY_CUE_RE.search(text):
-            reply = "Got it — checking on this right now and will get back to you shortly!"
-            return RouteDecision(
-                intent=IntentType.CHAT_REPLY,
-                confidence=0.85,
-                reasoning=f"Conversational message copied from {event.snapshot.frontmost_app}.",
-                title="Quick Chat Reply",
-                summary=text[:90],
-                body=reply,
-            )
-
-        if not raw_text and event.snapshot.image_path:
-            return RouteDecision(
-                intent=IntentType.NOTE,
-                confidence=0.82,
-                reasoning="Clipboard screenshot captured in offline rules mode.",
-                title="Clipboard Screenshot",
-                summary=ocr_text[:120] if ocr_text else f"Screenshot from {event.snapshot.frontmost_app}",
-                body=f"{ocr_text}\n\n![Screenshot]({event.snapshot.image_path})".strip()
-                if ocr_text
-                else f"![Screenshot]({event.snapshot.image_path})",
+                due_date=due_match.group(1).strip() if due_match else "",
             )
 
         return RouteDecision(
             intent=IntentType.IGNORE,
             confidence=0.85,
-            reasoning="General copied text with no clear email, chat, task, bug, or meeting intent.",
+            reasoning="General copied text with no explicit request.",
         )
 
 
