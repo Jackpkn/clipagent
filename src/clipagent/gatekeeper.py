@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 import hashlib
 from pathlib import Path
-import re
 
 from clipagent.models import ClipboardSnapshot, GateVerdict
 
@@ -21,22 +21,8 @@ DEFAULT_BLOCKED_APPS = frozenset(
         "Bitwarden",
         "Keychain Access",
         "Passwords",
-        "Mail",
     }
 )
-
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-)
-
-_OTP_PATTERN = re.compile(r"^\d{4,8}$")
-_BARE_URL_PATTERN = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
 
 def _digest(text: str) -> str:
@@ -51,18 +37,27 @@ def _image_digest(image_path: str) -> str:
 
 
 class Gatekeeper:
-    """Local privacy and noise filter running before any LLM or MCP call."""
+    """Minimal password-manager & muted-app filter — never blocks URLs, Mail, numbers, or normal copies."""
 
     def __init__(
         self,
         *,
-        min_length: int = 16,
         blocked_apps: set[str] | frozenset[str] = DEFAULT_BLOCKED_APPS,
+        custom_ignored_apps: Iterable[str] = (),
     ) -> None:
-        self._min_length = min_length
-        self._blocked_apps = frozenset(blocked_apps)
+        self._base_blocked_apps = frozenset(blocked_apps)
+        self._custom_ignored_apps = frozenset(
+            str(a).strip() for a in custom_ignored_apps if str(a).strip()
+        )
+        self._blocked_apps = self._base_blocked_apps | self._custom_ignored_apps
         self._self_write_hashes: set[str] = set()
         self._last_allowed_hash: str | None = None
+
+    def set_custom_ignored_apps(self, apps: Iterable[str]) -> None:
+        self._custom_ignored_apps = frozenset(
+            str(a).strip() for a in apps if str(a).strip()
+        )
+        self._blocked_apps = self._base_blocked_apps | self._custom_ignored_apps
 
     def mark_self_write(self, text: str) -> None:
         normalized = text.strip()
@@ -78,19 +73,15 @@ class Gatekeeper:
         if CONCEALED_PASTEBOARD_TYPES.intersection(snapshot.types):
             return GateVerdict(allowed=False, reason="concealed_type")
 
-        if snapshot.frontmost_app in self._blocked_apps:
+        app_name = snapshot.frontmost_app.strip()
+        if app_name in self._blocked_apps or any(
+            b.lower() == app_name.lower() for b in self._blocked_apps
+        ):
             return GateVerdict(allowed=False, reason="blocked_app")
 
         text = snapshot.text.strip()
         if not text:
             if snapshot.image_path:
-                ocr = snapshot.ocr_text.strip()
-                if ocr:
-                    if _OTP_PATTERN.match(ocr):
-                        return GateVerdict(allowed=False, reason="otp_code")
-                    for pattern in _SECRET_PATTERNS:
-                        if pattern.search(ocr):
-                            return GateVerdict(allowed=False, reason="secret_detected")
                 img_hash = _image_digest(snapshot.image_path)
                 if not allow_duplicate and img_hash == self._last_allowed_hash:
                     return GateVerdict(allowed=False, reason="duplicate")
@@ -102,19 +93,6 @@ class Gatekeeper:
         if text_hash in self._self_write_hashes:
             self._self_write_hashes.discard(text_hash)
             return GateVerdict(allowed=False, reason="self_write")
-
-        if _OTP_PATTERN.match(text):
-            return GateVerdict(allowed=False, reason="otp_code")
-
-        for pattern in _SECRET_PATTERNS:
-            if pattern.search(text):
-                return GateVerdict(allowed=False, reason="secret_detected")
-
-        if len(text) < self._min_length:
-            return GateVerdict(allowed=False, reason="too_short")
-
-        if _BARE_URL_PATTERN.match(text):
-            return GateVerdict(allowed=False, reason="bare_url")
 
         if not allow_duplicate and text_hash == self._last_allowed_hash:
             return GateVerdict(allowed=False, reason="duplicate")
