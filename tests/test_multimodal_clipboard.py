@@ -26,7 +26,6 @@ class MultimodalClipboardTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_dir = Path(self._tmp.name)
         self.png_path = self.tmp_dir / "screenshot.png"
-        # Minimal valid 1x1 PNG header bytes
         self.png_bytes = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
@@ -44,11 +43,13 @@ class MultimodalClipboardTests(unittest.TestCase):
                 "frontmost_app": "Preview",
                 "image_path": str(self.png_path),
                 "image_mime_type": "image/png",
+                "ocr_text": "Deploy v2",
             }
         )
         snap = parse_probe_payload(raw)
         self.assertEqual(snap.image_path, str(self.png_path))
         self.assertEqual(snap.image_mime_type, "image/png")
+        self.assertEqual(snap.ocr_text, "Deploy v2")
 
     def test_gatekeeper_allows_screenshot_images_while_blocking_concealed_and_duplicates(self) -> None:
         gate = Gatekeeper()
@@ -64,12 +65,10 @@ class MultimodalClipboardTests(unittest.TestCase):
         self.assertTrue(first.allowed)
         self.assertEqual(first.reason, "passed_image")
 
-        # Duplicate screenshot bytes blocked
         second = gate.evaluate(img_snap)
         self.assertFalse(second.allowed)
         self.assertEqual(second.reason, "duplicate")
 
-        # Concealed image blocked
         concealed = ClipboardSnapshot(
             change_count=3,
             text="",
@@ -94,7 +93,7 @@ class MultimodalClipboardTests(unittest.TestCase):
             double_copy=True,
             image_single_copy=True,
         )
-        self.assertIsNone(tracker.poll())  # baseline
+        self.assertIsNone(tracker.poll())
         polled = tracker.poll()
         self.assertIsNotNone(polled)
         assert polled is not None
@@ -102,27 +101,26 @@ class MultimodalClipboardTests(unittest.TestCase):
         self.assertEqual(mode, "image_copy")
         self.assertEqual(snap.image_path, str(self.png_path))
 
-    def test_vertex_router_embeds_inline_png_base64_and_profile_style_memory(self) -> None:
+    def test_vertex_router_embeds_inline_png_base64(self) -> None:
         backend = VertexRouterBackend(model="gemini-4-argon", api_key="test-key")
         event = EnrichedEvent(
             snapshot=ClipboardSnapshot(
                 change_count=5,
-                text="",
+                text="User instruction: explain this screenshot",
                 types=("public.png",),
                 frontmost_app="Chrome",
                 image_path=str(self.png_path),
                 image_mime_type="image/png",
+                ocr_text="Conference Flyer",
             ),
-            screen_context="[Chrome] Conference Flyer",
-            trigger_mode="image_copy",
-            profile_context="Name: Pawan | Sign-off: Best, Pawan",
+            trigger_mode="inline_prompt",
         )
-        body = json.loads(backend._build_event_request_body(event).decode("utf-8"))
+        body = json.loads(backend._build_event_request_body(event, enable_google_search=False).decode("utf-8"))
         parts = body["contents"][0]["parts"]
         self.assertEqual(len(parts), 2)
         self.assertEqual(parts[0]["inlineData"]["mimeType"], "image/png")
         self.assertEqual(base64.b64decode(parts[0]["inlineData"]["data"]), self.png_bytes)
-        self.assertIn("Name: Pawan", parts[1]["text"])
+        self.assertIn("Conference Flyer", parts[1]["text"])
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ class CompanionAppBundleTests(unittest.TestCase):
             fake_apng = root / "companion.apng"
             fake_apng.write_bytes(b"\x89PNG\r\n\x1a\n-test")
 
-            out_app = root / "ClipAgent.app"
+            out_app = root / "Tori.app"
             built = build_companion_app_bundle(
                 out_app,
                 companion_bin=fake_companion_bin,
@@ -39,13 +39,14 @@ class CompanionAppBundleTests(unittest.TestCase):
             self.assertTrue(plist_path.is_file())
             info = plistlib.loads(plist_path.read_bytes())
             self.assertTrue(info["LSUIElement"])
-            self.assertEqual(info["CFBundleExecutable"], "ClipAgent")
-            self.assertEqual(info["CFBundleIdentifier"], "com.clipagent.companion")
-            self.assertEqual(info["ClipAgentBinPath"], str(fake_cli_bin.resolve()))
+            self.assertEqual(info["CFBundleDisplayName"], "Tori")
+            self.assertEqual(info["CFBundleExecutable"], "Tori")
+            self.assertEqual(info["CFBundleIdentifier"], "app.tori.companion")
+            self.assertEqual(info["ToriBinPath"], str(fake_cli_bin.resolve()))
             self.assertIn("NSMicrophoneUsageDescription", info)
             self.assertIn("NSSpeechRecognitionUsageDescription", info)
 
-            exec_path = out_app / "Contents" / "MacOS" / "ClipAgent"
+            exec_path = out_app / "Contents" / "MacOS" / "Tori"
             self.assertTrue(exec_path.is_file())
             self.assertTrue(os.access(exec_path, os.X_OK))
             self.assertTrue((out_app / "Contents" / "Resources" / "companion.gif").is_file())

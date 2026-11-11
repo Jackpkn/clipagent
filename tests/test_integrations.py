@@ -1,4 +1,7 @@
 from datetime import datetime, timezone
+import os
+from pathlib import Path
+import tempfile
 import unittest
 import urllib.parse
 
@@ -6,28 +9,17 @@ from clipagent.integrations import (
     build_apple_calendar_script,
     build_gmail_compose_url,
     build_google_calendar_url,
+    escape_applescript,
+    extract_first_email,
+    list_recent_local_files,
     parse_event_window,
+    resolve_local_attachment,
 )
 
 
 class IntegrationsTests(unittest.TestCase):
-    def test_build_gmail_compose_url_encodes_recipient_subject_and_multiline_body(self) -> None:
-        url = build_gmail_compose_url(
-            recipient="legal@acme.io",
-            subject="Re: Signed NDA & Terms",
-            body="Hi team,\n\nAttached is the NDA.\nBest, Pawan",
-        )
-        parsed = urllib.parse.urlparse(url)
-        self.assertEqual(parsed.netloc, "mail.google.com")
-        params = urllib.parse.parse_qs(parsed.query)
-        self.assertEqual(params["view"], ["cm"])
-        self.assertEqual(params["fs"], ["1"])
-        self.assertEqual(params["to"], ["legal@acme.io"])
-        self.assertEqual(params["su"], ["Re: Signed NDA & Terms"])
-        self.assertIn("Attached is the NDA.", params["body"][0])
-
     def test_parse_event_window_handles_tomorrow_clock_time_and_iso_dates(self) -> None:
-        anchor = datetime(2026, 11, 7, 14, 0, tzinfo=timezone.utc)  # Saturday
+        anchor = datetime(2026, 11, 7, 14, 0, tzinfo=timezone.utc)
         start, end = parse_event_window("tomorrow at 3:30pm", now=anchor, duration_minutes=45)
         self.assertEqual((start.year, start.month, start.day, start.hour, start.minute), (2026, 11, 8, 15, 30))
         self.assertEqual(int((end - start).total_seconds()), 45 * 60)
@@ -40,7 +32,7 @@ class IntegrationsTests(unittest.TestCase):
         anchor = datetime(2026, 11, 7, 10, 0, tzinfo=timezone.utc)
         url = build_google_calendar_url(
             title="Design Sync with Priya",
-            details="Review clipagent menu bar UX",
+            details="Review clipagent UX",
             due_date="2026-11-08 16:00",
             now=anchor,
         )
@@ -66,6 +58,60 @@ class IntegrationsTests(unittest.TestCase):
         self.assertIn("+ 7200", script)
         self.assertIn("+ 1800", script)
         self.assertIn('Sync \\"Q4\\" Plan', script)
+        self.assertEqual(escape_applescript('a"b\\c'), 'a\\"b\\\\c')
+
+    def test_build_gmail_compose_url_and_general_local_file_resolver(self) -> None:
+        self.assertEqual(
+            extract_first_email("Send deck to chris.d@iserveworld.com right now"),
+            "chris.d@iserveworld.com",
+        )
+        gmail_url = build_gmail_compose_url(
+            to="chris.d@iserveworld.com",
+            subject="Forward Deployed AI Engineer (#C3) — Pawan Kumar",
+            body="Hey Chris,\n\nI've attached my profile.",
+        )
+        parsed = urllib.parse.urlparse(gmail_url)
+        self.assertEqual(parsed.netloc, "mail.google.com")
+        params = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(params["view"], ["cm"])
+        self.assertEqual(params["fs"], ["1"])
+        self.assertEqual(params["to"], ["chris.d@iserveworld.com"])
+        self.assertIn("Forward Deployed AI Engineer", params["su"][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "Downloads"
+            docs = root / "Documents"
+            downloads.mkdir()
+            docs.mkdir()
+
+            # Arbitrary filenames of any type (no hardcoded "cv" required!)
+            diagram = docs / "Q4_Architecture_Diagram.png"
+            diagram.write_bytes(b"\x89PNG\r\n\x1a\n")
+            os.utime(diagram, (1_700_000_000, 1_700_000_000))
+
+            profile_pdf = downloads / "PK_SWE_2026_Final.pdf"
+            profile_pdf.write_bytes(b"%PDF-1.4")
+            os.utime(profile_pdf, (1_750_000_000, 1_750_000_000))
+
+            recent = list_recent_local_files([downloads, docs], limit=10)
+            self.assertEqual(recent, [profile_pdf.resolve(), diagram.resolve()])
+
+            # 1. Exact path selected semantically by Gemini from Available Local Files
+            resolved_exact = resolve_local_attachment(
+                attachment_path=str(profile_pdf),
+                search_dirs=[downloads, docs],
+                runner=lambda _: (1, ""),
+            )
+            self.assertEqual(resolved_exact, profile_pdf.resolve())
+
+            # 2. General Spotlight / keyword fallback for any file format
+            resolved_query = resolve_local_attachment(
+                attachment_query="Architecture Diagram",
+                search_dirs=[downloads, docs],
+                runner=lambda _: (1, ""),
+            )
+            self.assertEqual(resolved_query, diagram.resolve())
 
 
 if __name__ == "__main__":

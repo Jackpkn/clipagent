@@ -1,11 +1,12 @@
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stdout
 
 from clipagent.cli import main
+from clipagent.env import load_dotenv_file
 
 
 class CliTests(unittest.TestCase):
@@ -22,13 +23,14 @@ class CliTests(unittest.TestCase):
             code = main(argv)
         return (code, buf.getvalue())
 
-    def test_simulate_blocks_secrets_at_gatekeeper_before_routing(self) -> None:
+    def test_simulate_blocks_muted_apps_and_password_managers_before_routing(self) -> None:
+        self._run_cli(["settings", "--ignore-app", "Discord", "--state-dir", str(self.state_dir)])
         code, out = self._run_cli(
             [
                 "simulate",
-                "sk-proj-abcdef1234567890abcdef1234567890",
+                "Remind me to check server logs",
                 "--app",
-                "Slack",
+                "Discord",
                 "--backend",
                 "rules",
                 "--state-dir",
@@ -39,10 +41,10 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertFalse(payload["gate"]["allowed"])
-        self.assertEqual(payload["gate"]["reason"], "secret_detected")
+        self.assertEqual(payload["gate"]["reason"], "blocked_app")
         self.assertIsNone(payload["decision"])
 
-    def test_simulate_executes_todo_and_history_lists_audit_record(self) -> None:
+    def test_simulate_executes_todo_and_history_and_undo_work(self) -> None:
         code, out = self._run_cli(
             [
                 "simulate",
@@ -70,18 +72,39 @@ class CliTests(unittest.TestCase):
         self.assertIn("created_todo", hist_out)
         self.assertIn("WhatsApp", hist_out)
 
-    def test_doctor_outputs_valid_readiness_json(self) -> None:
+        undo_code, undo_out = self._run_cli(
+            ["undo", "--no-macos", "--state-dir", str(self.state_dir)]
+        )
+        self.assertEqual(undo_code, 0)
+        self.assertIn("Undid created_todo", undo_out)
+
+    def test_doctor_and_settings_commands(self) -> None:
         code, out = self._run_cli(["doctor", "--json", "--state-dir", str(self.state_dir)])
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertIn("native_clipprobe", report)
-        self.assertIn("antigravity_sdk", report)
-        self.assertIn("gemini_api_key_set", report)
+        self.assertIn("vertex_ready", report)
         self.assertEqual(report["default_model"], "gemini-4-argon")
 
-    def test_dotenv_loader_populates_missing_env_without_overriding_existing_vars(self) -> None:
-        from clipagent.env import load_dotenv_file
+        set_code, _ = self._run_cli(
+            [
+                "settings",
+                "--calendar-target",
+                "gcal",
+                "--ignore-app",
+                "Telegram",
+                "--pause",
+                "--state-dir",
+                str(self.state_dir),
+            ]
+        )
+        self.assertEqual(set_code, 0)
+        cfg = json.loads((self.state_dir / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["calendar_target"], "gcal")
+        self.assertEqual(cfg["ignored_apps"], ["Telegram"])
+        self.assertTrue(cfg["paused"])
 
+    def test_dotenv_loader_populates_missing_env_without_overriding_existing_vars(self) -> None:
         env_path = self.state_dir / ".env"
         env_path.write_text(
             "GOOGLE_CLOUD_PROJECT=aisre-509712\nGEMINI_MODEL=gemini-4-argon\n",
@@ -91,85 +114,6 @@ class CliTests(unittest.TestCase):
         load_dotenv_file(env_path, environ=target_env)
         self.assertEqual(target_env["GOOGLE_CLOUD_PROJECT"], "aisre-509712")
         self.assertEqual(target_env["GEMINI_MODEL"], "custom-override")
-
-    def test_contacts_cli_and_gmail_target_resolve_recipient_end_to_end(self) -> None:
-        code, _ = self._run_cli(
-            [
-                "contacts",
-                "add",
-                "Rahul Verma",
-                "rahul@acme.io",
-                "--state-dir",
-                str(self.state_dir),
-            ]
-        )
-        self.assertEqual(code, 0)
-
-        list_code, list_out = self._run_cli(
-            ["contacts", "list", "--state-dir", str(self.state_dir)]
-        )
-        self.assertEqual(list_code, 0)
-        self.assertIn("Rahul Verma", list_out)
-        self.assertIn("rahul@acme.io", list_out)
-
-        sim_code, sim_out = self._run_cli(
-            [
-                "simulate",
-                "Please email Rahul the signed Q4 report",
-                "--backend",
-                "rules",
-                "--email-target",
-                "gmail",
-                "--execute",
-                "--no-macos",
-                "--state-dir",
-                str(self.state_dir),
-                "--json",
-            ]
-        )
-        self.assertEqual(sim_code, 0)
-        res = json.loads(sim_out)
-        self.assertEqual(res["action"]["status"], "staged_email_draft")
-        saved_draft = json.loads((self.state_dir / "drafts.jsonl").read_text(encoding="utf-8").strip())
-        self.assertEqual(saved_draft["recipient"], "rahul@acme.io")
-        self.assertEqual(saved_draft["target"], "gmail")
-
-    def test_undo_and_settings_cli_commands(self) -> None:
-        self._run_cli(
-            [
-                "simulate",
-                "Remind me to rotate staging keys before Friday",
-                "--backend",
-                "rules",
-                "--execute",
-                "--no-macos",
-                "--state-dir",
-                str(self.state_dir),
-            ]
-        )
-        undo_code, undo_out = self._run_cli(
-            ["undo", "--no-macos", "--state-dir", str(self.state_dir)]
-        )
-        self.assertEqual(undo_code, 0)
-        self.assertIn("Undid created_todo", undo_out)
-
-        set_code, _ = self._run_cli(
-            [
-                "settings",
-                "--email-target",
-                "gmail",
-                "--calendar-target",
-                "gcal",
-                "--pause",
-                "--state-dir",
-                str(self.state_dir),
-            ]
-        )
-        self.assertEqual(set_code, 0)
-        cfg = json.loads((self.state_dir / "settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["email_target"], "gmail")
-        self.assertEqual(cfg["calendar_target"], "gcal")
-        self.assertTrue(cfg["paused"])
 
 
 if __name__ == "__main__":

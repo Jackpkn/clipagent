@@ -15,7 +15,7 @@ class CompanionBinaryTests(unittest.TestCase):
         self.thinking_apng_path = self.repo_root / "assets" / "companion_thinking.apng"
         self.done_apng_path = self.repo_root / "assets" / "companion_done.apng"
 
-    def test_assets_and_swift_source_exist(self) -> None:
+    def test_assets_and_swift_source_exist_and_have_no_legacy_bloat(self) -> None:
         self.assertTrue(self.swift_src.exists(), "native/companion.swift should exist")
         for path in (
             self.gif_path,
@@ -28,23 +28,52 @@ class CompanionBinaryTests(unittest.TestCase):
             self.assertGreater(path.stat().st_size, 10_000, f"{path.name} should be non-trivial")
 
         src_text = self.swift_src.read_text(encoding="utf-8")
-        self.assertIn("FirstMouseHostingView", src_text)
-        self.assertIn("PromptNSTextField", src_text)
-        self.assertIn("typingGazeProgress", src_text)
-        self.assertIn("keystrokeBounce", src_text)
-        self.assertIn("ActiveCapsuleBorder", src_text)
-        self.assertIn("readSelectedTextFromApp", src_text)
-        self.assertIn("ExpandedDoneCardView", src_text)
-        self.assertIn("HistoryDrawerView", src_text)
-        self.assertIn("enableCompanionDragAndDrop", src_text)
-        self.assertIn("companion_typing", src_text)
-        self.assertIn("companion_thinking", src_text)
-        self.assertIn("companion_done", src_text)
-        self.assertIn("QuickActionChip", src_text)
-        self.assertIn("submitRefinement", src_text)
-        self.assertIn("VoiceDictationController", src_text)
-        self.assertIn("historySearchQuery", src_text)
-        self.assertIn("togglePinHistoryItem", src_text)
+        for expected in (
+            "FirstMouseHostingView",
+            "FirstMouseTextField",
+            "PromptNSTextField",
+            "OutputReaderPanel",
+            "OutputReaderView",
+            "MarkdownDocumentView",
+            "parseMarkdownBlocks",
+            "styledInlineMarkdown",
+            "ReaderLayoutMetrics",
+            "estimateIdealReaderSize",
+            "fitReaderPanel",
+            "minimizeReader",
+            "reopenReader",
+            "VoiceDictationController",
+            "CopyNudgeItem",
+            "NudgeMicroAction",
+            "--ask-first",
+            "override func hitTest",
+            "viewDidMoveToWindow",
+            "ignoringOtherApps: true",
+            "muteApp",
+            "unmuteAllApps",
+            "triggerSmartExplain",
+            "triggerSmartRemindMe",
+            "triggerExplainScreen",
+            "Pause Tori",
+            "Quit Tori",
+        ):
+            self.assertIn(expected, src_text)
+
+        for removed_bloat in (
+            "ExpandedDoneCardView",
+            "HistoryDrawerView",
+            "QuickActionChip",
+            "ApprovalRequestItem",
+            "readSelectedTextFromApp",
+            "enableCompanionDragAndDrop",
+            "clipboardPollTimer",
+            "Ask ClipAgent",
+            "Pause ClipAgent",
+            "Quit ClipAgent",
+            "⌥Space",
+            "Color.black.opacity(0.26)",
+        ):
+            self.assertNotIn(removed_bloat, src_text)
 
         probe_src = (self.repo_root / "native" / "clipprobe.swift").read_text(encoding="utf-8")
         self.assertIn("VNRecognizeTextRequest", probe_src)
@@ -63,6 +92,8 @@ class CompanionBinaryTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
         self.assertIn("COMPANION_SELF_TEST_OK", proc.stdout)
+        self.assertIn("UI_CLICK_HITTEST_OK", proc.stdout)
+        self.assertIn("READER_MARKDOWN_OK", proc.stdout)
 
 
 if __name__ == "__main__":
