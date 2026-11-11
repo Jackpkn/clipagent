@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
 import re
+import subprocess
 import urllib.parse
 
 _ISO_DATETIME_RE = re.compile(
@@ -24,57 +28,6 @@ _WEEKDAYS = {
 
 def escape_applescript(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def build_gmail_compose_url(
-    *,
-    recipient: str = "",
-    subject: str = "",
-    body: str = "",
-) -> str:
-    query: dict[str, str] = {"view": "cm", "fs": "1"}
-    if recipient.strip():
-        query["to"] = recipient.strip()
-    if subject.strip():
-        query["su"] = subject.strip()
-    if body.strip():
-        query["body"] = body.strip()
-    encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
-    return f"https://mail.google.com/mail/?{encoded}"
-
-
-def build_github_issue_url(
-    *,
-    repo: str = "",
-    title: str,
-    body: str = "",
-) -> str:
-    """Builds a browser-ready GitHub new-issue URL (supports owner/repo or global fallback)."""
-    query: dict[str, str] = {"title": (title or "Bug Report").strip()}
-    if body.strip():
-        query["body"] = body.strip()
-    encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
-    clean_repo = repo.strip().strip("/")
-    if clean_repo and "/" in clean_repo:
-        return f"https://github.com/{clean_repo}/issues/new?{encoded}"
-    return f"https://github.com/issues?{encoded}"
-
-
-def build_linear_issue_url(
-    *,
-    team: str = "",
-    title: str,
-    description: str = "",
-) -> str:
-    """Builds a browser-ready Linear new-issue URL."""
-    query: dict[str, str] = {"title": (title or "Bug Report").strip()}
-    if description.strip():
-        query["description"] = description.strip()
-    encoded = urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
-    clean_team = team.strip().strip("/")
-    if clean_team:
-        return f"https://linear.app/{clean_team}/issue/new?{encoded}"
-    return f"https://linear.app/new?{encoded}"
 
 
 def _extract_clock_hm(text: str) -> tuple[int, int] | None:
@@ -213,3 +166,258 @@ def build_apple_calendar_script(
         "  end if\n"
         "end tell"
     )
+
+
+_EMAIL_RE = re.compile(r"\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b")
+
+_QUERY_STOPWORDS = {
+    "my",
+    "the",
+    "a",
+    "an",
+    "file",
+    "attach",
+    "attached",
+    "attachment",
+    "find",
+    "locate",
+    "send",
+    "please",
+    "with",
+    "and",
+    "to",
+    "in",
+    "from",
+}
+
+_TEMP_DOWNLOAD_SUFFIXES = {".crdownload", ".download", ".part", ".tmp"}
+
+_SKIP_DIR_NAMES = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".Trash",
+    "Library",
+    "build",
+    "dist",
+}
+
+
+def extract_first_email(text: str) -> str:
+    match = _EMAIL_RE.search(text or "")
+    return match.group(1) if match else ""
+
+
+def build_gmail_compose_url(
+    *,
+    to: str = "",
+    subject: str = "",
+    body: str = "",
+) -> str:
+    params: list[tuple[str, str]] = [
+        ("view", "cm"),
+        ("fs", "1"),
+    ]
+    if to.strip():
+        params.append(("to", to.strip()))
+    if subject.strip():
+        params.append(("su", subject.strip()))
+    if body.strip():
+        params.append(("body", body.strip()))
+    encoded = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    return f"https://mail.google.com/mail/?{encoded}"
+
+
+def _tokenize_words(text: str) -> list[str]:
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return [tok for tok in re.split(r"[^a-zA-Z0-9]+", camel_split.lower()) if tok]
+
+
+def default_attachment_search_dirs(home: Path | None = None) -> list[Path]:
+    base = home or Path.home()
+    return [
+        base / "Downloads",
+        base / "Documents",
+        base / "Desktop",
+    ]
+
+
+def _walk_shallow_candidates(roots: Sequence[Path], max_depth: int = 3) -> list[Path]:
+    results: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        root_str = str(root)
+        for dirpath, dirnames, filenames in os.walk(root_str):
+            rel = os.path.relpath(dirpath, root_str)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not d.startswith(".")
+                and not d.endswith(".app")
+                and d not in _SKIP_DIR_NAMES
+                and depth < max_depth
+            ]
+            for fn in filenames:
+                if fn.startswith("."):
+                    continue
+                lower_fn = fn.lower()
+                if any(lower_fn.endswith(suf) for suf in _TEMP_DOWNLOAD_SUFFIXES):
+                    continue
+                results.append(Path(dirpath) / fn)
+    return results
+
+
+def list_recent_local_files(
+    search_dirs: Sequence[Path] | None = None,
+    *,
+    limit: int = 120,
+    max_depth: int = 2,
+) -> list[Path]:
+    """Return recent user files across Downloads, Documents, and Desktop so Gemini can pick any file semantically."""
+    roots = [d for d in (search_dirs if search_dirs is not None else default_attachment_search_dirs()) if d.is_dir()]
+    if not roots:
+        return []
+    scored: list[tuple[float, Path]] = []
+    seen: set[Path] = set()
+    for path in _walk_shallow_candidates(roots, max_depth=max_depth):
+        try:
+            resolved = path.resolve()
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
+            mtime = resolved.stat().st_mtime
+        except OSError:
+            continue
+        scored.append((mtime, resolved))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in scored[: max(1, limit)]]
+
+
+def _run_mdfind_query(
+    raw_query: str,
+    roots: Sequence[Path],
+    runner: Callable[[list[str]], tuple[int, str]] | None = None,
+) -> list[Path]:
+    clean = " ".join(t for t in _tokenize_words(raw_query) if t not in _QUERY_STOPWORDS).strip()
+    if not clean or not roots:
+        return []
+    cmd: list[str] = ["/usr/bin/mdfind"]
+    for r in roots:
+        cmd.extend(["-onlyin", str(r)])
+    cmd.append(clean)
+
+    try:
+        if runner is not None:
+            rc, out = runner(cmd)
+        else:
+            if not Path("/usr/bin/mdfind").is_file():
+                return []
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            rc = proc.returncode
+            out = proc.stdout or ""
+    except Exception:
+        return []
+
+    if rc != 0 or not out.strip():
+        return []
+    found: list[Path] = []
+    for line in out.splitlines():
+        p = Path(line.strip())
+        if p.is_file() and not p.name.startswith("."):
+            found.append(p)
+    return found
+
+
+def resolve_local_attachment(
+    *,
+    attachment_path: str = "",
+    attachment_query: str = "",
+    search_dirs: Sequence[Path] | None = None,
+    runner: Callable[[list[str]], tuple[int, str]] | None = None,
+) -> Path | None:
+    """Resolve an exact file path chosen by Gemini, or fall back to general Spotlight + filename search."""
+    roots = [d for d in (search_dirs if search_dirs is not None else default_attachment_search_dirs()) if d.is_dir()]
+
+    raw_path = (attachment_path or "").strip()
+    if raw_path:
+        expanded = Path(raw_path).expanduser()
+        try:
+            if expanded.is_file():
+                resolved = expanded.resolve()
+                allowed_bases = [*(r.resolve() for r in roots), Path.home().resolve()]
+                if any(resolved == b or b in resolved.parents for b in allowed_bases):
+                    return resolved
+        except OSError:
+            pass
+        if not attachment_query:
+            attachment_query = expanded.name
+
+    raw_q = (attachment_query or "").strip()
+    if not raw_q or not roots:
+        return None
+
+    query_tokens = [t for t in _tokenize_words(raw_q) if t not in _QUERY_STOPWORDS]
+    if not query_tokens:
+        query_tokens = _tokenize_words(raw_q)
+    if not query_tokens:
+        return None
+
+    mdfind_hits = _run_mdfind_query(raw_q, roots, runner=runner)
+    mdfind_set: set[Path] = set()
+    candidates: dict[Path, None] = {}
+    for p in mdfind_hits:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        mdfind_set.add(rp)
+        candidates[rp] = None
+    for p in _walk_shallow_candidates(roots, max_depth=3):
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        candidates[rp] = None
+
+    best_key: tuple[int, float] | None = None
+    best_path: Path | None = None
+    q_lower = raw_q.lower()
+
+    for path in candidates:
+        name_lower = path.name.lower()
+        file_tokens = set(_tokenize_words(path.stem)) | set(_tokenize_words(path.suffix))
+        matched_token_count = sum(
+            1 for qt in query_tokens if qt in file_tokens or (len(qt) >= 3 and qt in name_lower)
+        )
+        in_spotlight = path in mdfind_set
+
+        if matched_token_count == 0 and not in_spotlight:
+            continue
+
+        score = matched_token_count * 30 + (20 if in_spotlight else 0)
+        if name_lower == q_lower or path.stem.lower() == q_lower:
+            score += 60
+
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+
+        candidate_key = (score, mtime)
+        if best_key is None or candidate_key > best_key:
+            best_key = candidate_key
+            best_path = path
+
+    return best_path
