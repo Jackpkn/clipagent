@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
+DEFAULT_STATE_DIR_STR = "~/.tori"
 VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
 
 DEFAULT_USER_SETTINGS: dict[str, Any] = {
@@ -13,6 +15,34 @@ DEFAULT_USER_SETTINGS: dict[str, Any] = {
 }
 
 
+def default_state_dir(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".tori"
+
+
+def migrate_legacy_state_dir_if_needed(state_dir: Path, *, home: Path | None = None) -> None:
+    base_home = (home or Path.home()).expanduser()
+    try:
+        target = state_dir.expanduser().resolve()
+        canonical_tori = (base_home / ".tori").resolve()
+        legacy_dir = (base_home / ".clipagent").resolve()
+    except OSError:
+        return
+    if target != canonical_tori or not legacy_dir.is_dir():
+        return
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for src in legacy_dir.iterdir():
+            if not src.is_file():
+                continue
+            if src.suffix not in {".json", ".jsonl"}:
+                continue
+            dst = target / src.name
+            if not dst.exists():
+                shutil.copy2(src, dst)
+    except OSError:
+        pass
+
+
 def settings_file_path(state_dir: Path) -> Path:
     return state_dir / "settings.json"
 
@@ -20,7 +50,8 @@ def settings_file_path(state_dir: Path) -> Path:
 def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
     base = dict(DEFAULT_USER_SETTINGS)
     base["ignored_apps"] = []
-    root = state_dir or (Path.home() / ".clipagent")
+    root = (state_dir or default_state_dir()).expanduser()
+    migrate_legacy_state_dir_if_needed(root)
     path = settings_file_path(root)
     if not path.is_file():
         return base
@@ -52,7 +83,8 @@ def save_user_settings(
     unignore_app: str | None = None,
     clear_ignored_apps: bool = False,
 ) -> dict[str, Any]:
-    root = state_dir or (Path.home() / ".clipagent")
+    root = (state_dir or default_state_dir()).expanduser()
+    migrate_legacy_state_dir_if_needed(root)
     current = load_user_settings(root)
     if paused is not None:
         current["paused"] = bool(paused)

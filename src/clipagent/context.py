@@ -5,6 +5,8 @@ import re
 import subprocess
 from typing import Callable
 
+from clipagent.settings import default_state_dir
+
 ScreenCaptureRunner = Callable[[list[str]], int]
 
 _SCREEN_LOOK_CUE_RE = re.compile(
@@ -41,7 +43,7 @@ def capture_active_screen_image(
     runner: ScreenCaptureRunner | None = None,
 ) -> str:
     """Capture a silent macOS screenshot of the current screen for zero-copy vision routing."""
-    root = (state_dir or (Path.home() / ".clipagent")).expanduser()
+    root = (state_dir or default_state_dir()).expanduser()
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError:
