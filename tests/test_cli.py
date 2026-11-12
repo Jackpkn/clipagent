@@ -104,6 +104,18 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cfg["ignored_apps"], ["Telegram"])
         self.assertTrue(cfg["paused"])
 
+        # Bare `tori settings` (no flags) reads settings without touching/creating settings.json on empty dir
+        from clipagent.cli import build_parser
+
+        parsed = build_parser().parse_args(["settings"])
+        self.assertEqual(parsed.state_dir, "~/.tori")
+        empty_dir = self.state_dir / "readonly_check"
+        empty_dir.mkdir()
+        ro_code, ro_out = self._run_cli(["settings", "--state-dir", str(empty_dir)])
+        self.assertEqual(ro_code, 0)
+        self.assertFalse((empty_dir / "settings.json").exists())
+        self.assertFalse(json.loads(ro_out)["paused"])
+
     def test_dotenv_loader_populates_missing_env_without_overriding_existing_vars(self) -> None:
         env_path = self.state_dir / ".env"
         env_path.write_text(

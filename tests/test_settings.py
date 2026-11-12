@@ -3,7 +3,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from clipagent.settings import load_user_settings, save_user_settings
+from clipagent.settings import (
+    DEFAULT_STATE_DIR_STR,
+    default_state_dir,
+    load_user_settings,
+    migrate_legacy_state_dir_if_needed,
+    save_user_settings,
+)
 
 
 class SettingsTests(unittest.TestCase):
@@ -40,6 +46,29 @@ class SettingsTests(unittest.TestCase):
             cleared = load_user_settings(state_dir)
             self.assertFalse(cleared["paused"])
             self.assertEqual(cleared["ignored_apps"], [])
+
+    def test_default_state_dir_is_tori_and_migrates_legacy_clipagent_once(self) -> None:
+        self.assertEqual(DEFAULT_STATE_DIR_STR, "~/.tori")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            legacy = fake_home / ".clipagent"
+            legacy.mkdir()
+            (legacy / "settings.json").write_text(
+                json.dumps({"paused": False, "calendar_target": "gcal", "ignored_apps": ["Slack"]}),
+                encoding="utf-8",
+            )
+            (legacy / "ui_state.json").write_text(
+                json.dumps({"x": 386, "y": 737, "show_owl": True}),
+                encoding="utf-8",
+            )
+            tori_dir = default_state_dir(fake_home)
+            self.assertEqual(tori_dir, fake_home / ".tori")
+            migrate_legacy_state_dir_if_needed(tori_dir, home=fake_home)
+            self.assertTrue((tori_dir / "settings.json").is_file())
+            self.assertTrue((tori_dir / "ui_state.json").is_file())
+            loaded = load_user_settings(tori_dir)
+            self.assertEqual(loaded["calendar_target"], "gcal")
+            self.assertEqual(loaded["ignored_apps"], ["Slack"])
 
 
 if __name__ == "__main__":

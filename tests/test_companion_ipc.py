@@ -94,13 +94,32 @@ class CompanionIPCTests(unittest.TestCase):
         self.assertIsNotNone(nudge)
         assert nudge is not None
         self.assertEqual(nudge["title"], "Copied in Chrome")
+        self.assertEqual(nudge["subtitle"], "Kubernetes pod lifecycle")
         self.assertTrue(nudge["can_mute_app"])
-        self.assertEqual([a["label"] for a in nudge["micro_actions"]], ["Explain", "Remind me"])
+        self.assertEqual(nudge["micro_actions"], [])
 
-        # Copying from Tori's own Reader Window should never trigger a redundant nudge
+        # Re-copying the exact same text on a new Cmd+C (change_count=3) MUST still surface the Ask bar!
+        nudge_repeat = build_copy_nudge_event(
+            ClipboardSnapshot(change_count=3, text="Kubernetes pod lifecycle", frontmost_app="Chrome"),
+            gatekeeper=gate,
+        )
+        self.assertIsNotNone(nudge_repeat)
+
+        # Copying from Tori's own Reader Window (app="Tori" or app.tori.self-copy marker) never triggers a prompt
         self.assertIsNone(
             build_copy_nudge_event(
-                ClipboardSnapshot(change_count=3, text="let x = 1", frontmost_app="Tori"),
+                ClipboardSnapshot(change_count=4, text="let x = 1", frontmost_app="Tori"),
+                gatekeeper=gate,
+            )
+        )
+        self.assertIsNone(
+            build_copy_nudge_event(
+                ClipboardSnapshot(
+                    change_count=5,
+                    text="let x = 1",
+                    types=("public.utf8-plain-text", "app.tori.self-copy"),
+                    frontmost_app="Chrome",
+                ),
                 gatekeeper=gate,
             )
         )
@@ -245,6 +264,69 @@ class CompanionIPCTests(unittest.TestCase):
             self.assertIn("Revealed Pawan_Kumar_2026_Final.pdf in Finder", str(ev["subtitle"]))
             self.assertIn(["/usr/bin/open", "-R", str(arbitrary_file.resolve())], os_calls)
             self.assertTrue(any("mail.google.com/mail/?view=cm" in c[1] for c in os_calls if len(c) > 1))
+
+    def test_agentic_run_command_feeds_return_back_to_gemini_and_explains_output(self) -> None:
+        import json as _json
+
+        from clipagent.router import GeminiRouterBackend
+
+        prompts_seen: list[str] = []
+
+        def _agentic_gemini_transport(prompt: str) -> str:
+            prompts_seen.append(prompt)
+            if "[Command Execution Observation #1]" not in prompt:
+                return _json.dumps(
+                    {
+                        "intent": "run_command",
+                        "confidence": 0.96,
+                        "reasoning": "Check Desktop first for pawan_cv.",
+                        "title": "Check Desktop for pawan_cv",
+                        "command": "ls ~/Desktop/pawan_cv*",
+                    }
+                )
+            return _json.dumps(
+                {
+                    "intent": "answer",
+                    "confidence": 0.98,
+                    "reasoning": "Inspected command output and found no pawan_cv on Desktop, explaining what returned.",
+                    "title": "Desktop Check Result",
+                    "summary": "No pawan_cv on Desktop; found Pawan_Kumar_Resume.pdf in Downloads.",
+                    "body": "The command returned `zsh: no matches found: ~/Desktop/pawan_cv*` (exit 1) — there is no `pawan_cv` on your Desktop.\n\nYour resume is in Downloads at `/Users/pawankumar/Downloads/Pawan_Kumar_Resume.pdf`.",
+                }
+            )
+
+        ran_cmds: list[list[str]] = []
+        executor = ActionExecutor(
+            state_dir=self.state_dir,
+            command_runner=lambda cmd: (
+                ran_cmds.append(cmd) or 1,
+                "zsh: no matches found: /Users/pawankumar/Desktop/pawan_cv*",
+            ),
+            macos_integrations=False,
+            suppress_os_notifications=True,
+        )
+        router = IntentRouter(backend=GeminiRouterBackend(api_key="fake", transport=_agentic_gemini_transport))
+        done_events: list[dict[str, object]] = []
+
+        res = run_inline_prompt(
+            "find pawan_cv on desktop",
+            probe=_StaticProbe(ClipboardSnapshot(change_count=9, text="", frontmost_app="ChatGPT")),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            on_result=lambda d, a: done_events.append(format_done_event(d, a)),
+        )
+
+        self.assertEqual(len(ran_cmds), 1)
+        self.assertEqual(len(prompts_seen), 2)
+        self.assertIn("[Command Execution Observation #1]", prompts_seen[1])
+        self.assertIn("Exit Code: 1", prompts_seen[1])
+        self.assertIn("no matches found", prompts_seen[1])
+        self.assertEqual(res["decision"]["intent"], "answer")
+        self.assertEqual(done_events[-1]["status"], "answered")
+        self.assertEqual(done_events[-1]["title"], "Desktop Check Result")
+        self.assertIn("no `pawan_cv` on your Desktop", str(done_events[-1]["body"]))
+        self.assertNotIn("Found: ", str(done_events[-1]["body"]))
 
 
 if __name__ == "__main__":

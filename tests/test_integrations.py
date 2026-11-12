@@ -113,6 +113,29 @@ class IntegrationsTests(unittest.TestCase):
             )
             self.assertEqual(resolved_query, diagram.resolve())
 
+            # 3. Cache/plugin/test files on Desktop must NEVER pollute or outrank real user documents
+            desktop = root / "Desktop"
+            bogus_dir = desktop / "codex_export" / "plugins" / "cache" / "codex-slides" / "src"
+            bogus_dir.mkdir(parents=True)
+            bogus_js = bogus_dir / "workflowResume.test.mjs"
+            bogus_js.write_text("export const test = true;\n", encoding="utf-8")
+            os.utime(bogus_js, (1_900_000_000, 1_900_000_000))
+
+            real_resume = downloads / "Pawan_Kumar_Resume.pdf"
+            real_resume.write_bytes(b"%PDF-1.4")
+            os.utime(real_resume, (1_800_000_000, 1_800_000_000))
+
+            recent_filtered = list_recent_local_files([downloads, docs, desktop], limit=20)
+            self.assertIn(real_resume.resolve(), recent_filtered)
+            self.assertNotIn(bogus_js.resolve(), recent_filtered)
+
+            resolved_resume = resolve_local_attachment(
+                attachment_query="pawan cv resume",
+                search_dirs=[downloads, docs, desktop],
+                runner=lambda _: (0, f"{bogus_js}\n"),
+            )
+            self.assertEqual(resolved_resume, real_resume.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
