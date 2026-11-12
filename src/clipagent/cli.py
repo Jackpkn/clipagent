@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import signal
+import socket
 import sys
 import time
 from typing import Any, Callable
@@ -18,6 +20,7 @@ from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_
 from clipagent.companion_ipc import (
     CompanionIPCServer,
     build_copy_nudge_event,
+    execute_agentic_route,
     format_done_event,
     run_inline_prompt,
 )
@@ -35,7 +38,14 @@ from clipagent.router import (
     VertexRouterBackend,
     has_vertex_adc_file,
 )
-from clipagent.settings import load_user_settings, save_user_settings
+from clipagent.settings import (
+    DEFAULT_STATE_DIR_STR,
+    default_state_dir,
+    load_user_settings,
+    migrate_legacy_state_dir_if_needed,
+    save_user_settings,
+    settings_file_path,
+)
 
 
 def _probe_http(url: str, timeout: float = 0.4) -> bool:
@@ -91,7 +101,7 @@ def _resolve_runtime_settings(
 
 
 def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
-    root = state_dir or (Path.home() / ".clipagent")
+    root = (state_dir or default_state_dir()).expanduser()
     probe_bin = default_probe_binary_path()
     api_key = os.environ.get("GEMINI_API_KEY", "")
     vertex_adc = has_vertex_adc_file()
@@ -144,8 +154,13 @@ def _process_snapshot(
         on_thinking("Reading screenshot…" if snapshot.has_image else "Thinking…")
 
     enriched = EnrichedEvent(snapshot=snapshot, trigger_mode=trigger_mode)
-    decision = router.route(enriched)
-    action = executor.execute(decision, source_app=snapshot.frontmost_app)
+    decision, action = execute_agentic_route(
+        enriched,
+        router=router,
+        executor=executor,
+        source_app=snapshot.frontmost_app,
+        on_thinking=on_thinking,
+    )
     if on_result is not None:
         on_result(decision, action)
     return {
@@ -185,6 +200,63 @@ def _print_pipeline_summary(result: dict[str, Any], *, as_json: bool = False) ->
     print(f"  -> {act['status']}: {act['detail']}")
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _claim_watcher_pid_file(state_dir: Path) -> Path:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = state_dir / "watcher.pid"
+    my_pid = os.getpid()
+    if pid_file.is_file():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            old_pid = 0
+        if old_pid > 1 and old_pid != my_pid and _pid_is_alive(old_pid):
+            try:
+                os.kill(old_pid, signal.SIGTERM)
+                for _ in range(8):
+                    if not _pid_is_alive(old_pid):
+                        break
+                    time.sleep(0.02)
+            except OSError:
+                pass
+    try:
+        pid_file.write_text(f"{my_pid}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return pid_file
+
+
+def _notify_running_watcher_settings_changed(state_dir: Path) -> None:
+    sock_path = state_dir.expanduser() / "companion.sock"
+    if not sock_path.exists():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.35)
+            sock.connect(str(sock_path))
+            sock.sendall(b'{"type":"reload_settings"}\n')
+    except OSError:
+        pass
+
+
+def _settings_mtime(state_dir: Path) -> float:
+    try:
+        return settings_file_path(state_dir).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 async def _watch_loop(args: argparse.Namespace) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
@@ -192,7 +264,14 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         sys.stderr.reconfigure(line_buffering=True)
 
     state_dir = Path(args.state_dir).expanduser()
+    migrate_legacy_state_dir_if_needed(state_dir)
+    pid_file = _claim_watcher_pid_file(state_dir)
+    my_pid_str = str(os.getpid())
+    parent_pid = getattr(args, "parent_pid", None)
+    last_liveness_check = time.monotonic()
+
     rt = _resolve_runtime_settings(state_dir, args.calendar_target)
+    last_seen_settings_mtime = _settings_mtime(state_dir)
     cmd_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     ipc: CompanionIPCServer | None = None
     if getattr(args, "companion_sock", None):
@@ -242,15 +321,55 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         )
 
         while True:
+            now_mono = time.monotonic()
+            if now_mono - last_liveness_check >= 1.5:
+                last_liveness_check = now_mono
+                if parent_pid is not None and not _pid_is_alive(int(parent_pid)):
+                    break
+                try:
+                    owner = pid_file.read_text(encoding="utf-8").strip()
+                    if owner and owner != my_pid_str:
+                        break
+                except OSError:
+                    pass
+                cur_mtime = _settings_mtime(state_dir)
+                if cur_mtime != last_seen_settings_mtime:
+                    last_seen_settings_mtime = cur_mtime
+                    synced = _resolve_runtime_settings(state_dir, args.calendar_target)
+                    gatekeeper.set_custom_ignored_apps(synced["ignored_apps"])
+                    executor.set_targets(calendar_target=synced["calendar_target"])
+                    if ipc is not None:
+                        ipc.broadcast(
+                            {
+                                "type": "status",
+                                "paused": bool(synced["paused"]),
+                                "muted_apps": list(synced["ignored_apps"]),
+                            }
+                        )
+
             while not cmd_queue.empty():
                 try:
                     cmd = cmd_queue.get_nowait()
                 except queue.Empty:
                     break
                 cmd_type = str(cmd.get("type") or "")
-                if cmd_type == "toggle_pause":
+                if cmd_type == "reload_settings":
+                    last_seen_settings_mtime = _settings_mtime(state_dir)
+                    synced = _resolve_runtime_settings(state_dir, args.calendar_target)
+                    gatekeeper.set_custom_ignored_apps(synced["ignored_apps"])
+                    executor.set_targets(calendar_target=synced["calendar_target"])
+                    if ipc is not None:
+                        ipc.broadcast(
+                            {
+                                "type": "status",
+                                "paused": bool(synced["paused"]),
+                                "muted_apps": list(synced["ignored_apps"]),
+                            }
+                        )
+                elif cmd_type == "toggle_pause":
                     cur = load_user_settings(state_dir)
                     updated = save_user_settings(state_dir, paused=not bool(cur["paused"]))
+                    last_seen_settings_mtime = _settings_mtime(state_dir)
                     if ipc is not None:
                         ipc.broadcast(
                             {
@@ -370,8 +489,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             ipc.broadcast(nudge_ev)
                         if not args.json:
                             print(
-                                f"[Nudge] app={nudge_ev['source_app']} | {nudge_ev['title']} "
-                                f"| actions={[a['label'] for a in nudge_ev['micro_actions']]}"
+                                f"[Copy -> Ask] app={nudge_ev['source_app']} | {nudge_ev['title']} "
+                                f"| {nudge_ev['subtitle']}"
                             )
                 else:
                     try:
@@ -401,8 +520,25 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             )
             await asyncio.sleep(args.interval)
     finally:
+        still_owner = True
+        try:
+            current_owner = pid_file.read_text(encoding="utf-8").strip()
+            if current_owner == my_pid_str:
+                pid_file.unlink(missing_ok=True)
+            elif current_owner:
+                still_owner = False
+        except OSError:
+            pass
         if ipc is not None:
-            ipc.close()
+            if still_owner:
+                ipc.close()
+            else:
+                ipc._closed = True
+                if ipc._server_sock is not None:
+                    try:
+                        ipc._server_sock.close()
+                    except OSError:
+                        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -413,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     doc = sub.add_parser("doctor", help="Check native Swift clipprobe and Vertex Argon 4 readiness")
-    doc.add_argument("--state-dir", default="~/.clipagent")
+    doc.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
     doc.add_argument("--json", action="store_true")
 
     sim = sub.add_parser("simulate", help="Test a sample string through the router")
@@ -425,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     sim.add_argument("--execute", action="store_true")
     sim.add_argument("--no-macos", action="store_true")
-    sim.add_argument("--state-dir", default="~/.clipagent")
+    sim.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
     sim.add_argument("--json", action="store_true")
 
     sim_img = sub.add_parser("simulate-image", help="Test a screenshot/image through multimodal routing")
@@ -437,7 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
     sim_img.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     sim_img.add_argument("--execute", action="store_true")
     sim_img.add_argument("--no-macos", action="store_true")
-    sim_img.add_argument("--state-dir", default="~/.clipagent")
+    sim_img.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
     sim_img.add_argument("--json", action="store_true")
 
     once = sub.add_parser("once", help="Read the live macOS clipboard once and run")
@@ -447,7 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
     once.add_argument("--calendar-target", choices=["auto", "apple-calendar", "gcal", "both"], default="auto")
     once.add_argument("--dry-run", action="store_true")
     once.add_argument("--no-macos", action="store_true")
-    once.add_argument("--state-dir", default="~/.clipagent")
+    once.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
     once.add_argument("--json", action="store_true")
 
     watch = sub.add_parser("watch", help="Watch macOS clipboard and gently ask on copies & screenshots")
@@ -462,16 +598,17 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--no-macos", action="store_true")
     watch.add_argument("--interval", type=float, default=0.08)
     watch.add_argument("--companion-sock", default=None)
-    watch.add_argument("--state-dir", default="~/.clipagent")
+    watch.add_argument("--parent-pid", type=int, default=None)
+    watch.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
     watch.add_argument("--json", action="store_true")
 
     hist = sub.add_parser("history", help="Show recent Tori audit log entries")
-    hist.add_argument("--state-dir", default="~/.clipagent")
+    hist.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
     hist.add_argument("--limit", type=int, default=10)
 
     undo = sub.add_parser("undo", help="Undo the most recent Tori action")
     undo.add_argument("--no-macos", action="store_true")
-    undo.add_argument("--state-dir", default="~/.clipagent")
+    undo.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
 
     settings = sub.add_parser("settings", help="Configure calendar target, muted apps, and pause state")
     settings.add_argument("--calendar-target", choices=["apple-calendar", "gcal", "both"], default=None)
@@ -481,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     pause_grp = settings.add_mutually_exclusive_group()
     pause_grp.add_argument("--pause", action="store_true")
     pause_grp.add_argument("--resume", action="store_true")
-    settings.add_argument("--state-dir", default="~/.clipagent")
+    settings.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
 
     build_app = sub.add_parser("build-app", help="Package Tori.app floating companion bundle")
     build_app.add_argument("--output", default=None)
@@ -605,6 +742,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "settings":
         state_dir = Path(args.state_dir).expanduser()
         paused_val: bool | None = True if args.pause else (False if args.resume else None)
+        has_mutations = any(
+            [
+                paused_val is not None,
+                args.calendar_target is not None,
+                args.ignore_app is not None,
+                args.unignore_app is not None,
+                bool(args.clear_ignored_apps),
+            ]
+        )
+        if not has_mutations:
+            current = load_user_settings(state_dir)
+            print(json.dumps(current, indent=2))
+            return 0
         updated = save_user_settings(
             state_dir,
             paused=paused_val,
@@ -613,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
             unignore_app=args.unignore_app,
             clear_ignored_apps=bool(args.clear_ignored_apps),
         )
+        _notify_running_watcher_settings_changed(state_dir)
         print(json.dumps(updated, indent=2))
         return 0
 
