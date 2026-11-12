@@ -29,9 +29,26 @@ _UNSAFE_COMMAND_RE = re.compile(
     r"|(?:\bmkfs\b)|(?:\bdd\s+if=)|(?:\bshutdown\b)|(?:\breboot\b)|(?::\(\)\s*\{)"
 )
 
+_SENSITIVE_COMMAND_RE = re.compile(
+    r"(?:\b(?:rm|rmdir|mv|shred|unlink|kill|killall|pkill|sudo|chmod|chown|chgrp|launchctl)\b)"
+    r"|(?:\bgit\s+(?:push|reset|clean|rebase|checkout\s+--|restore\b|branch\s+-[dD]))"
+    r"|(?:\b(?:brew|pip|pip3|npm|pnpm|yarn|cargo|gem)\s+(?:install|uninstall|remove|upgrade))"
+    r"|(?:\bdefaults\s+(?:write|delete)\b)"
+    r"|(?:\btee\b)"
+    r"|(?:(?:^|[\s;|&)])>>?\s*(?!/dev/null\b)[~./a-zA-Z0-9_$-])"
+)
+
 
 def is_unsafe_shell_command(cmd: str) -> bool:
     return bool(_UNSAFE_COMMAND_RE.search(cmd.strip()))
+
+
+def requires_shell_confirmation(cmd: str) -> bool:
+    cleaned = cmd.strip()
+    if not cleaned or is_unsafe_shell_command(cleaned):
+        return False
+    scrubbed = re.sub(r"(?:[12&]?>\s*/dev/null|2>&1)", " ", cleaned)
+    return bool(_SENSITIVE_COMMAND_RE.search(scrubbed))
 
 
 def escape_applescript_string(value: str) -> str:
@@ -362,6 +379,7 @@ class ActionExecutor:
         *,
         source_app: str = "macOS",
         notify: bool = False,
+        pause_on_sensitive: bool = False,
     ) -> ActionResult:
         now = datetime.now(timezone.utc).isoformat()
         cmd_str = (decision.command or decision.body or "").strip()
@@ -372,6 +390,19 @@ class ActionExecutor:
                 status="blocked_unsafe_command",
                 intent=decision.intent,
                 detail=f"Blocked unsafe command: `{cmd_str}`",
+            )
+        if pause_on_sensitive and requires_shell_confirmation(cmd_str):
+            return ActionResult(
+                executed=False,
+                status="awaiting_command_approval",
+                intent=decision.intent,
+                requires_approval=True,
+                detail=f"Awaiting confirmation to run `{cmd_str}`",
+                metadata={
+                    "command": cmd_str,
+                    "title": label,
+                    "reasoning": decision.reasoning.strip(),
+                },
             )
         exit_code = 0
         cmd_output = ""

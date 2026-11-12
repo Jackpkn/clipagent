@@ -14,6 +14,8 @@ import urllib.request
 from clipagent.integrations import extract_first_email, list_recent_local_files
 from clipagent.models import EnrichedEvent, IntentType, RouteDecision
 
+StreamPreviewCallback = Callable[[str, str], None]
+
 DEFAULT_GEMINI_MODEL = "gemini-4-argon"
 DEFAULT_VERTEX_PROJECT = "aisre-509712"
 DEFAULT_VERTEX_LOCATION = "global"
@@ -175,6 +177,149 @@ def extract_candidate_json_text(response_body: dict[str, Any]) -> str:
     return f"{chosen_text.rstrip()}\n\nSources: {', '.join(sources[:4])}"
 
 
+_SIMPLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+}
+
+
+def _decode_partial_json_string_field(src: str, key: str) -> str | None:
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"', src)
+    if match is None:
+        return None
+    out: list[str] = []
+    idx = match.end()
+    length = len(src)
+    while idx < length:
+        ch = src[idx]
+        if ch == '"':
+            break
+        if ch != "\\":
+            out.append(ch)
+            idx += 1
+            continue
+        if idx + 1 >= length:
+            break
+        esc = src[idx + 1]
+        if esc in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[esc])
+            idx += 2
+        elif esc == "u":
+            if idx + 6 > length:
+                break
+            hex_part = src[idx + 2 : idx + 6]
+            try:
+                out.append(chr(int(hex_part, 16)))
+            except ValueError:
+                break
+            idx += 6
+        else:
+            out.append(esc)
+            idx += 2
+    raw_decoded = "".join(out)
+    return raw_decoded.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def extract_partial_answer_stream(partial_text: str) -> tuple[str, str] | None:
+    cleaned = _strip_json_fences(partial_text)
+    if not cleaned:
+        return None
+    brace_pos = cleaned.find("{")
+    if brace_pos != -1:
+        json_slice = cleaned[brace_pos:]
+        intent_match = re.search(r'"intent"\s*:\s*"([a-zA-Z_]+)"', json_slice)
+        if intent_match is None or intent_match.group(1).lower() != "answer":
+            return None
+        body = _decode_partial_json_string_field(json_slice, "body")
+        if body is None or len(body.strip()) < 3:
+            return None
+        title = (_decode_partial_json_string_field(json_slice, "title") or "").strip() or "Answer"
+        return (title[:72], body)
+    if not cleaned.startswith("`") and len(cleaned) >= 18 and '"intent"' not in cleaned:
+        return ("Answer", cleaned)
+    return None
+
+
+def consume_vertex_sse_stream(
+    raw_lines: Any,
+    *,
+    on_stream_preview: StreamPreviewCallback | None = None,
+    throttle_sec: float = 0.04,
+) -> str:
+    acc_text: list[str] = []
+    thought_fallback: list[str] = []
+    sources: list[str] = []
+    last_emit = 0.0
+    last_emitted_len = 0
+
+    for raw_line in raw_lines:
+        line = (
+            raw_line.decode("utf-8", errors="replace")
+            if isinstance(raw_line, (bytes, bytearray))
+            else str(raw_line)
+        ).strip()
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        candidates = chunk.get("candidates") or []
+        if not candidates or not isinstance(candidates[0], dict):
+            continue
+        cand = candidates[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        for part in parts:
+            if not isinstance(part, dict) or not part.get("text"):
+                continue
+            txt = str(part["text"])
+            if part.get("thought"):
+                thought_fallback.append(txt)
+            else:
+                acc_text.append(txt)
+
+        g_chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
+        for gch in g_chunks:
+            web = gch.get("web") if isinstance(gch, dict) else None
+            if isinstance(web, dict):
+                label = str(web.get("title") or web.get("uri") or "").strip()
+                if label and label not in sources:
+                    sources.append(label)
+
+        if on_stream_preview is not None and acc_text:
+            joined = "".join(acc_text)
+            now_mono = time.monotonic()
+            if len(joined) != last_emitted_len and (now_mono - last_emit >= throttle_sec):
+                preview = extract_partial_answer_stream(joined)
+                if preview is not None:
+                    on_stream_preview(preview[0], preview[1])
+                    last_emit = now_mono
+                    last_emitted_len = len(joined)
+
+    chosen_text = "".join(acc_text) or "".join(thought_fallback)
+    if on_stream_preview is not None and chosen_text:
+        preview = extract_partial_answer_stream(chosen_text)
+        if preview is not None:
+            on_stream_preview(preview[0], preview[1])
+
+    if not sources:
+        return chosen_text
+    parsed = _extract_json_dict(chosen_text)
+    if parsed is not None:
+        parsed["_grounding_sources"] = sources[:4]
+        return json.dumps(parsed, ensure_ascii=False)
+    return f"{chosen_text.rstrip()}\n\nSources: {', '.join(sources[:4])}"
+
+
 def parse_route_decision(raw_json: str) -> RouteDecision:
     data = _extract_json_dict(raw_json)
     if data is None:
@@ -327,16 +472,26 @@ class VertexRouterBackend:
         self._token_expires_at = now + float(tok_payload.get("expires_in", 3600)) - 120.0
         return self._cached_token
 
-    def _call_adc_endpoint(self, body_bytes: bytes) -> str:
+    def _call_adc_endpoint(
+        self,
+        body_bytes: bytes,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> str:
         token = self._get_adc_access_token()
         host = (
             "https://aiplatform.googleapis.com"
             if self._location == "global"
             else f"https://{self._location}-aiplatform.googleapis.com"
         )
+        suffix = (
+            ":streamGenerateContent?alt=sse"
+            if on_stream_preview is not None
+            else ":generateContent"
+        )
         url = (
             f"{host}/v1beta1/projects/{self._project}/locations/{self._location}"
-            f"/publishers/google/models/{self._model}:generateContent"
+            f"/publishers/google/models/{self._model}{suffix}"
         )
         req = urllib.request.Request(
             url,
@@ -349,13 +504,26 @@ class VertexRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            if on_stream_preview is not None:
+                return consume_vertex_sse_stream(resp, on_stream_preview=on_stream_preview)
             return extract_candidate_json_text(json.loads(resp.read().decode("utf-8")))
 
-    def _call_express_endpoint(self, body_bytes: bytes) -> str:
-        url = (
-            f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
-            f"{self._model}:generateContent?key={self._api_key}"
-        )
+    def _call_express_endpoint(
+        self,
+        body_bytes: bytes,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> str:
+        if on_stream_preview is not None:
+            url = (
+                f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
+                f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
+            )
+        else:
+            url = (
+                f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
+                f"{self._model}:generateContent?key={self._api_key}"
+            )
         req = urllib.request.Request(
             url,
             data=body_bytes,
@@ -363,18 +531,34 @@ class VertexRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            if on_stream_preview is not None:
+                return consume_vertex_sse_stream(resp, on_stream_preview=on_stream_preview)
             return extract_candidate_json_text(json.loads(resp.read().decode("utf-8")))
 
-    def _send_body_bytes(self, body_bytes: bytes) -> str:
+    def _send_body_bytes(
+        self,
+        body_bytes: bytes,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> str:
         if has_vertex_adc_file():
             try:
+                if on_stream_preview is not None:
+                    return self._call_adc_endpoint(body_bytes, on_stream_preview=on_stream_preview)
                 return self._call_adc_endpoint(body_bytes)
             except urllib.error.HTTPError:
                 if self._api_key:
+                    if on_stream_preview is not None:
+                        return self._call_express_endpoint(
+                            body_bytes,
+                            on_stream_preview=on_stream_preview,
+                        )
                     return self._call_express_endpoint(body_bytes)
                 raise
 
         if self._api_key:
+            if on_stream_preview is not None:
+                return self._call_express_endpoint(body_bytes, on_stream_preview=on_stream_preview)
             return self._call_express_endpoint(body_bytes)
 
         raise RuntimeError(
@@ -382,7 +566,12 @@ class VertexRouterBackend:
             "or a valid Vertex Express GEMINI_API_KEY."
         )
 
-    def classify(self, event: EnrichedEvent) -> RouteDecision:
+    def classify(
+        self,
+        event: EnrichedEvent,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> RouteDecision:
         prompt = format_router_prompt(event)
         use_search = event.trigger_mode in {"inline_prompt", "voice_prompt"} and not event.snapshot.has_image
         last_err: Exception | None = None
@@ -393,13 +582,15 @@ class VertexRouterBackend:
                 else:
                     try:
                         raw = self._send_body_bytes(
-                            self._build_event_request_body(event, enable_google_search=use_search)
+                            self._build_event_request_body(event, enable_google_search=use_search),
+                            on_stream_preview=on_stream_preview,
                         )
                     except urllib.error.HTTPError as http_exc:
                         if use_search and http_exc.code == 400:
                             use_search = False
                             raw = self._send_body_bytes(
-                                self._build_event_request_body(event, enable_google_search=False)
+                                self._build_event_request_body(event, enable_google_search=False),
+                                on_stream_preview=on_stream_preview,
                             )
                         else:
                             raise
@@ -478,17 +669,32 @@ class GeminiRouterBackend:
         self._timeout = timeout
         self._transport = transport
 
-    def _send_event(self, event: EnrichedEvent, prompt: str) -> str:
+    def _send_event(
+        self,
+        event: EnrichedEvent,
+        prompt: str,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> str:
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY is not set")
         if self._api_key.startswith("AQ."):
             vb = VertexRouterBackend(model=self._model, api_key=self._api_key)
-            return vb._send_body_bytes(vb._build_event_request_body(event))
+            return vb._send_body_bytes(
+                vb._build_event_request_body(event),
+                on_stream_preview=on_stream_preview,
+            )
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent?key={self._api_key}"
-        )
+        if on_stream_preview is not None:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
+            )
+        else:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{self._model}:generateContent?key={self._api_key}"
+            )
         payload = json.dumps(
             {
                 "systemInstruction": {"parts": [{"text": ROUTER_SYSTEM_PROMPT}]},
@@ -506,14 +712,23 @@ class GeminiRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            if on_stream_preview is not None:
+                return consume_vertex_sse_stream(resp, on_stream_preview=on_stream_preview)
             body = json.loads(resp.read().decode("utf-8"))
         return extract_candidate_json_text(body)
 
-    def classify(self, event: EnrichedEvent) -> RouteDecision:
+    def classify(
+        self,
+        event: EnrichedEvent,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> RouteDecision:
         prompt = format_router_prompt(event)
         if self._transport is not None:
             return parse_route_decision(self._transport(prompt))
-        return parse_route_decision(self._send_event(event, prompt))
+        return parse_route_decision(
+            self._send_event(event, prompt, on_stream_preview=on_stream_preview)
+        )
 
 
 class RuleBasedRouterBackend:
@@ -693,8 +908,19 @@ class IntentRouter:
     def backend_name(self) -> str:
         return self._backend.name
 
-    def route(self, event: EnrichedEvent) -> RouteDecision:
-        decision = self._backend.classify(event)
+    def route(
+        self,
+        event: EnrichedEvent,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+    ) -> RouteDecision:
+        if on_stream_preview is not None:
+            try:
+                decision = self._backend.classify(event, on_stream_preview=on_stream_preview)  # type: ignore[call-arg]
+            except TypeError:
+                decision = self._backend.classify(event)
+        else:
+            decision = self._backend.classify(event)
         if decision.intent != IntentType.IGNORE and decision.confidence < self._min_confidence:
             return RouteDecision(
                 intent=IntentType.IGNORE,

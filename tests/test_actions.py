@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from clipagent.actions import ActionExecutor, escape_applescript_string
+from clipagent.actions import ActionExecutor, escape_applescript_string, requires_shell_confirmation
 from clipagent.models import IntentType, RouteDecision
 
 
@@ -178,6 +178,33 @@ class ActionExecutorTests(unittest.TestCase):
         )
         self.assertFalse(blocked_res.executed)
         self.assertEqual(blocked_res.status, "blocked_unsafe_command")
+
+        # Read-only commands (even with 2>/dev/null or 2>&1) should NOT require confirmation
+        self.assertFalse(requires_shell_confirmation("ls -la ~/Downloads 2>/dev/null"))
+        self.assertFalse(requires_shell_confirmation("mdfind -name pawan_cv 2>&1"))
+        self.assertFalse(requires_shell_confirmation("git status && lsof -i :8080"))
+
+        # Mutating / sensitive commands MUST require confirmation
+        self.assertTrue(requires_shell_confirmation("rm ~/Downloads/temp.txt"))
+        self.assertTrue(requires_shell_confirmation("mv a.pdf b.pdf"))
+        self.assertTrue(requires_shell_confirmation("killall Safari"))
+        self.assertTrue(requires_shell_confirmation("git push origin main"))
+        self.assertTrue(requires_shell_confirmation("echo secret > ~/Desktop/out.txt"))
+
+        paused_step = executor.execute_command_step(
+            RouteDecision(
+                intent=IntentType.RUN_COMMAND,
+                confidence=0.95,
+                title="Delete temp file",
+                command="rm -f /tmp/tori-nonexistent-test.txt",
+            ),
+            source_app="Tori",
+            notify=False,
+            pause_on_sensitive=True,
+        )
+        self.assertFalse(paused_step.executed)
+        self.assertTrue(paused_step.requires_approval)
+        self.assertEqual(paused_step.status, "awaiting_command_approval")
 
     def test_dry_run_and_applescript_escaping(self) -> None:
         executor = ActionExecutor(

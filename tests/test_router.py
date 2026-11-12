@@ -8,7 +8,9 @@ from clipagent.router import (
     OllamaRouterBackend,
     RuleBasedRouterBackend,
     VertexRouterBackend,
+    consume_vertex_sse_stream,
     extract_candidate_json_text,
+    extract_partial_answer_stream,
     parse_route_decision,
 )
 
@@ -205,6 +207,34 @@ class IntentRouterTests(unittest.TestCase):
         )
         self.assertEqual(attempts, 2)
         self.assertEqual(dec.intent, IntentType.TODO_TASK)
+
+    def test_sse_stream_parses_partial_answer_tokens_and_ignores_non_answer_intents(self) -> None:
+        partial_json = '{"intent": "answer", "confidence": 0.96, "title": "B-Tree Index", "body": "B-Trees keep keys sorted\\nand balanced'
+        preview = extract_partial_answer_stream(partial_json)
+        self.assertEqual(preview, ("B-Tree Index", "B-Trees keep keys sorted\nand balanced"))
+
+        non_answer_partial = '{"intent": "gmail_compose", "title": "Draft", "body": "Hey Chris'
+        self.assertIsNone(extract_partial_answer_stream(non_answer_partial))
+
+        sse_chunks = [
+            b'data: {"candidates":[{"content":{"parts":[{"text":"{\\"intent\\":\\"answer\\",\\"confidence\\":0.95,"}]}}]}\n',
+            b'\n',
+            b'data: {"candidates":[{"content":{"parts":[{"text":"\\"title\\":\\"TCP Handshake\\",\\"body\\":\\"1. SYN\\\\n"}]}}]}\n',
+            b'data: {"candidates":[{"content":{"parts":[{"text":"2. SYN-ACK\\\\n3. ACK\\"}"}]}}]}\n',
+        ]
+        streamed_events: list[tuple[str, str]] = []
+        assembled = consume_vertex_sse_stream(
+            sse_chunks,
+            on_stream_preview=lambda t, b: streamed_events.append((t, b)),
+            throttle_sec=0.0,
+        )
+        self.assertGreaterEqual(len(streamed_events), 2)
+        self.assertEqual(streamed_events[0], ("TCP Handshake", "1. SYN\n"))
+        self.assertEqual(streamed_events[-1], ("TCP Handshake", "1. SYN\n2. SYN-ACK\n3. ACK"))
+        parsed = parse_route_decision(assembled)
+        self.assertEqual(parsed.intent, IntentType.ANSWER)
+        self.assertEqual(parsed.title, "TCP Handshake")
+        self.assertEqual(parsed.body, "1. SYN\n2. SYN-ACK\n3. ACK")
 
 
 if __name__ == "__main__":
