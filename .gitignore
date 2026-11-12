@@ -7,6 +7,7 @@ __pycache__/
 dist/
 build/
 bin/clipprobe
+bin/tori-companion
 bin/clipagent-companion
 ClipAgent.app
 Tori.app
