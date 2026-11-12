@@ -187,7 +187,8 @@ class SimpleZeroBurdenFlowTests(unittest.TestCase):
         nudge = build_copy_nudge_event(short_term_snap, gatekeeper=gate)
         self.assertIsNotNone(nudge)
         assert nudge is not None
-        self.assertEqual([a["label"] for a in nudge["micro_actions"]], ["Explain", "Remind me"])
+        self.assertEqual(nudge["subtitle"], "Kubernetes")
+        self.assertEqual(nudge["micro_actions"], [])
 
 
 if __name__ == "__main__":
