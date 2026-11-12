@@ -204,7 +204,40 @@ _SKIP_DIR_NAMES = {
     "Library",
     "build",
     "dist",
+    "cache",
+    "caches",
+    ".cache",
+    "plugins",
+    "vendor",
+    "target",
+    "out",
+    "coverage",
+    "Pods",
+    "DerivedData",
+    "site-packages",
+    ".next",
+    ".nuxt",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
 }
+_SKIP_DIR_NAMES_LOWER = {name.lower() for name in _SKIP_DIR_NAMES}
+
+
+def _is_noise_path(path: Path, roots: Sequence[Path] | None = None) -> bool:
+    rel_parts: tuple[str, ...] = path.parts[:-1]
+    if roots:
+        for r in roots:
+            try:
+                rel = path.resolve().relative_to(r.resolve())
+                rel_parts = rel.parts[:-1]
+                break
+            except Exception:
+                continue
+    for part in rel_parts:
+        if part.startswith(".") or part.endswith(".app") or part.lower() in _SKIP_DIR_NAMES_LOWER:
+            return True
+    return False
 
 
 def extract_first_email(text: str) -> str:
@@ -246,7 +279,7 @@ def default_attachment_search_dirs(home: Path | None = None) -> list[Path]:
     ]
 
 
-def _walk_shallow_candidates(roots: Sequence[Path], max_depth: int = 3) -> list[Path]:
+def _walk_shallow_candidates(roots: Sequence[Path], max_depth: int = 4) -> list[Path]:
     results: list[Path] = []
     for root in roots:
         if not root.is_dir():
@@ -260,7 +293,7 @@ def _walk_shallow_candidates(roots: Sequence[Path], max_depth: int = 3) -> list[
                 for d in dirnames
                 if not d.startswith(".")
                 and not d.endswith(".app")
-                and d not in _SKIP_DIR_NAMES
+                and d.lower() not in _SKIP_DIR_NAMES_LOWER
                 and depth < max_depth
             ]
             for fn in filenames:
@@ -273,45 +306,54 @@ def _walk_shallow_candidates(roots: Sequence[Path], max_depth: int = 3) -> list[
     return results
 
 
+def _is_deep_code_artifact(path: Path, roots: Sequence[Path]) -> bool:
+    name_l = path.name.lower()
+    if ".test." in name_l or ".spec." in name_l or name_l.endswith((".map", ".lock")):
+        return True
+    for r in roots:
+        try:
+            rel = path.relative_to(r.resolve())
+            if len(rel.parts) >= 3 and path.suffix.lower() in {".mjs", ".cjs", ".js", ".ts", ".tsx", ".jsx", ".pyc"}:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def list_recent_local_files(
     search_dirs: Sequence[Path] | None = None,
     *,
-    limit: int = 120,
-    max_depth: int = 2,
+    limit: int = 180,
+    max_depth: int = 4,
 ) -> list[Path]:
     """Return recent user files across Downloads, Documents, and Desktop so Gemini can pick any file semantically."""
     roots = [d for d in (search_dirs if search_dirs is not None else default_attachment_search_dirs()) if d.is_dir()]
     if not roots:
         return []
-    scored: list[tuple[float, Path]] = []
+    scored: list[tuple[int, float, Path]] = []
     seen: set[Path] = set()
     for path in _walk_shallow_candidates(roots, max_depth=max_depth):
         try:
             resolved = path.resolve()
             if resolved in seen or not resolved.is_file():
                 continue
+            if _is_noise_path(resolved, roots):
+                continue
             seen.add(resolved)
             mtime = resolved.stat().st_mtime
         except OSError:
             continue
-        scored.append((mtime, resolved))
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [p for _, p in scored[: max(1, limit)]]
+        tier = 0 if _is_deep_code_artifact(resolved, roots) else 1
+        scored.append((tier, mtime, resolved))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [p for _, _, p in scored[: max(1, limit)]]
 
 
-def _run_mdfind_query(
-    raw_query: str,
+def _exec_mdfind_cmd(
+    cmd: list[str],
     roots: Sequence[Path],
     runner: Callable[[list[str]], tuple[int, str]] | None = None,
 ) -> list[Path]:
-    clean = " ".join(t for t in _tokenize_words(raw_query) if t not in _QUERY_STOPWORDS).strip()
-    if not clean or not roots:
-        return []
-    cmd: list[str] = ["/usr/bin/mdfind"]
-    for r in roots:
-        cmd.extend(["-onlyin", str(r)])
-    cmd.append(clean)
-
     try:
         if runner is not None:
             rc, out = runner(cmd)
@@ -334,10 +376,39 @@ def _run_mdfind_query(
         return []
     found: list[Path] = []
     for line in out.splitlines():
-        p = Path(line.strip())
-        if p.is_file() and not p.name.startswith("."):
+        raw_line = line.strip()
+        if not raw_line or raw_line.startswith("20"):
+            continue
+        p = Path(raw_line)
+        if p.is_file() and not p.name.startswith(".") and not _is_noise_path(p, roots):
             found.append(p)
     return found
+
+
+def _run_mdfind_query(
+    raw_query: str,
+    roots: Sequence[Path],
+    runner: Callable[[list[str]], tuple[int, str]] | None = None,
+) -> list[Path]:
+    tokens = [t for t in _tokenize_words(raw_query) if t not in _QUERY_STOPWORDS]
+    clean = " ".join(tokens).strip()
+    if not clean or not roots:
+        return []
+    only_args: list[str] = []
+    for r in roots:
+        only_args.extend(["-onlyin", str(r)])
+
+    hits = _exec_mdfind_cmd(["/usr/bin/mdfind", *only_args, clean], roots, runner=runner)
+    if hits or runner is not None:
+        return hits
+
+    seen: dict[Path, None] = {}
+    for tok in tokens[:3]:
+        if len(tok) < 2:
+            continue
+        for p in _exec_mdfind_cmd(["/usr/bin/mdfind", *only_args, "-name", tok], roots, runner=None):
+            seen[p] = None
+    return list(seen.keys())
 
 
 def resolve_local_attachment(
@@ -382,18 +453,21 @@ def resolve_local_attachment(
             rp = p.resolve()
         except OSError:
             rp = p
-        mdfind_set.add(rp)
-        candidates[rp] = None
-    for p in _walk_shallow_candidates(roots, max_depth=3):
+        if not _is_noise_path(rp, roots):
+            mdfind_set.add(rp)
+            candidates[rp] = None
+    for p in _walk_shallow_candidates(roots, max_depth=4):
         try:
             rp = p.resolve()
         except OSError:
             rp = p
-        candidates[rp] = None
+        if not _is_noise_path(rp, roots):
+            candidates[rp] = None
 
     best_key: tuple[int, float] | None = None
     best_path: Path | None = None
     q_lower = raw_q.lower()
+    wants_test_file = any(t in {"test", "spec"} for t in query_tokens)
 
     for path in candidates:
         name_lower = path.name.lower()
@@ -406,9 +480,16 @@ def resolve_local_attachment(
         if matched_token_count == 0 and not in_spotlight:
             continue
 
-        score = matched_token_count * 30 + (20 if in_spotlight else 0)
+        score = matched_token_count * 35 + (20 if in_spotlight else 0)
+        if len(query_tokens) > 1 and matched_token_count == len(query_tokens):
+            score += 45
         if name_lower == q_lower or path.stem.lower() == q_lower:
             score += 60
+        if not wants_test_file and _is_deep_code_artifact(path, roots):
+            score -= 50
+
+        if score <= 0:
+            continue
 
         try:
             mtime = path.stat().st_mtime
