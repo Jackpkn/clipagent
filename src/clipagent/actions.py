@@ -18,7 +18,7 @@ from clipagent.integrations import (
     resolve_local_attachment,
 )
 from clipagent.models import ActionResult, IntentType, RouteDecision
-from clipagent.settings import VALID_CALENDAR_TARGETS
+from clipagent.settings import VALID_CALENDAR_TARGETS, default_state_dir
 
 CommandRunner = Callable[[list[str]], tuple[int, str]]
 ClipboardWriter = Callable[[str], None]
@@ -77,7 +77,7 @@ class ActionExecutor:
         suppress_os_notifications: bool = False,
         dry_run: bool = False,
     ) -> None:
-        self._state_dir = state_dir or (Path.home() / ".clipagent")
+        self._state_dir = (state_dir or default_state_dir()).expanduser()
         self._runner = command_runner
         self._notification_hook = notification_hook
         self._suppress_os_notifications = suppress_os_notifications
@@ -339,48 +339,10 @@ class ActionExecutor:
             )
 
         else:  # IntentType.RUN_COMMAND
-            cmd_str = (decision.command or decision.body or "").strip()
-            label = decision.title.strip() or cmd_str[:60] or "Shell Command"
-            if is_unsafe_shell_command(cmd_str):
-                return ActionResult(
-                    executed=False,
-                    status="blocked_unsafe_command",
-                    intent=decision.intent,
-                    detail=f"Blocked unsafe command: `{cmd_str}`",
-                )
-            exit_code = 0
-            cmd_output = ""
-            if cmd_str:
-                exit_code, cmd_output = self._runner(["/bin/zsh", "-lc", cmd_str])
-            combined_out = (
-                f"{decision.body.strip()}\n\n{cmd_output.strip()}".strip()
-                if decision.body.strip() and decision.body.strip() != cmd_str and cmd_output.strip()
-                else (cmd_output.strip() or decision.body.strip() or f"$ {cmd_str} (exit {exit_code})")
-            )
-            cmds_path = self._append_jsonl(
-                "commands.jsonl",
-                {
-                    "created_at": now,
-                    "title": label,
-                    "command": cmd_str,
-                    "exit_code": exit_code,
-                    "output": combined_out,
-                    "source_app": source_app,
-                },
-            )
-            self._notify(f"Tori: {label}", combined_out[:100])
-            result = ActionResult(
-                executed=True,
-                status="executed_command",
-                intent=decision.intent,
-                detail=f"Executed `{cmd_str}` (exit {exit_code}): {combined_out[:120]}",
-                metadata={
-                    "commands_file": str(cmds_path),
-                    "command": cmd_str,
-                    "exit_code": exit_code,
-                    "output": combined_out,
-                },
-            )
+            result = self.execute_command_step(decision, source_app=source_app, notify=True)
+            if not result.executed:
+                return result
+            label = decision.title.strip() or (decision.command or "")[:60] or "Shell Command"
 
         self._append_jsonl(
             "audit.jsonl",
@@ -393,6 +355,76 @@ class ActionExecutor:
             },
         )
         return result
+
+    def execute_command_step(
+        self,
+        decision: RouteDecision,
+        *,
+        source_app: str = "macOS",
+        notify: bool = False,
+    ) -> ActionResult:
+        now = datetime.now(timezone.utc).isoformat()
+        cmd_str = (decision.command or decision.body or "").strip()
+        label = decision.title.strip() or cmd_str[:60] or "Shell Command"
+        if is_unsafe_shell_command(cmd_str):
+            return ActionResult(
+                executed=False,
+                status="blocked_unsafe_command",
+                intent=decision.intent,
+                detail=f"Blocked unsafe command: `{cmd_str}`",
+            )
+        exit_code = 0
+        cmd_output = ""
+        if cmd_str and not self._dry_run:
+            exit_code, cmd_output = self._runner(["/bin/zsh", "-lc", cmd_str])
+        raw_out = cmd_output.strip()
+        display_out = raw_out or f"$ {cmd_str} (exit {exit_code})"
+        cmds_path = self._append_jsonl(
+            "commands.jsonl",
+            {
+                "created_at": now,
+                "title": label,
+                "command": cmd_str,
+                "exit_code": exit_code,
+                "output": display_out,
+                "source_app": source_app,
+            },
+        )
+        if notify:
+            self._notify(f"Tori: {label}", display_out[:100])
+        return ActionResult(
+            executed=True,
+            status="executed_command",
+            intent=decision.intent,
+            detail=f"Executed `{cmd_str}` (exit {exit_code}): {display_out[:120]}",
+            metadata={
+                "commands_file": str(cmds_path),
+                "command": cmd_str,
+                "exit_code": exit_code,
+                "raw_output": raw_out,
+                "output": display_out,
+            },
+        )
+
+    def record_command_audit(
+        self,
+        decision: RouteDecision,
+        result: ActionResult,
+        *,
+        source_app: str = "macOS",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        label = decision.title.strip() or (decision.command or "")[:60] or "Shell Command"
+        self._append_jsonl(
+            "audit.jsonl",
+            {
+                "timestamp": now,
+                "source_app": source_app,
+                "intent": decision.intent.value,
+                "status": result.status,
+                "label": label,
+            },
+        )
 
     def undo_last_action(self) -> ActionResult:
         audit_entry = self._pop_last_jsonl("audit.jsonl")
