@@ -10,6 +10,37 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def ensure_clipprobe_binary(bin_path: Path | None = None) -> Path:
+    root = project_root()
+    target = bin_path or (root / "bin" / "clipprobe")
+    swift_src = root / "native" / "clipprobe.swift"
+    if target.is_file():
+        if bin_path is not None or not swift_src.is_file():
+            return target
+        if target.stat().st_mtime >= swift_src.stat().st_mtime:
+            return target
+    if not swift_src.is_file():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.unlink(missing_ok=True)
+    subprocess.run(
+        [
+            "/usr/bin/swiftc",
+            "-O",
+            "-target",
+            "arm64-apple-macos14.0",
+            "-module-cache-path",
+            "/tmp/swift-module-cache",
+            str(swift_src),
+            "-o",
+            str(target),
+        ],
+        check=True,
+    )
+    target.chmod(0o755)
+    return target
+
+
 def ensure_companion_binary(bin_path: Path | None = None) -> Path:
     root = project_root()
     target = bin_path or (root / "bin" / "clipagent-companion")
@@ -51,6 +82,8 @@ def build_companion_app_bundle(
 ) -> Path:
     root = project_root()
     out_app = (app_path or (root / "Tori.app")).expanduser()
+    if companion_bin is None:
+        ensure_clipprobe_binary()
     src_bin = ensure_companion_binary(companion_bin)
     default_cli = root / "bin" / "tori"
     if not default_cli.is_file():
