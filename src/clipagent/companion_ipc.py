@@ -261,8 +261,14 @@ def build_copy_nudge_event(
     *,
     gatekeeper: Gatekeeper,
 ) -> dict[str, Any] | None:
-    """Evaluate a clipboard/screenshot event locally in <1ms (zero LLM calls) and build a clean ask-first prompt."""
-    verdict = gatekeeper.evaluate(snapshot)
+    """Evaluate a clipboard/screenshot event locally in <1ms (zero LLM calls) and build a clean copy->ask event."""
+    if "app.tori.self-copy" in snapshot.types:
+        return None
+
+    # ClipboardTracker only fires when NSPasteboard changeCount genuinely incremented (explicit Cmd+C).
+    # Allow re-copying the same text while still strictly blocking concealed password-manager types,
+    # muted apps, empty clipboards, and Tori's own programmatic self-writes.
+    verdict = gatekeeper.evaluate(snapshot, allow_duplicate=True)
     if not verdict.allowed:
         return None
 
@@ -287,20 +293,7 @@ def build_copy_nudge_event(
         "title": title[:44],
         "subtitle": subtitle[:58],
         "can_mute_app": can_mute,
-        "micro_actions": [
-            {
-                "id": "explain",
-                "label": "Explain",
-                "kind": "prompt",
-                "instruction": "Explain this clearly and concisely",
-            },
-            {
-                "id": "remind_me",
-                "label": "Remind me",
-                "kind": "prompt",
-                "instruction": "Remind me",
-            },
-        ],
+        "micro_actions": [],
     }
 
 
@@ -394,8 +387,13 @@ def run_inline_prompt(
 
     trig_mode = "voice_prompt" if is_voice else "inline_prompt"
     enriched = EnrichedEvent(snapshot=synthesized, trigger_mode=trig_mode)
-    decision = router.route(enriched)
-    action = executor.execute(decision, source_app=eff_app)
+    decision, action = execute_agentic_route(
+        enriched,
+        router=router,
+        executor=executor,
+        source_app=eff_app,
+        on_thinking=on_thinking,
+    )
     if on_result is not None:
         on_result(decision, action)
     return {
@@ -410,3 +408,118 @@ def run_inline_prompt(
             "detail": action.detail,
         },
     }
+
+
+def execute_agentic_route(
+    enriched: EnrichedEvent,
+    *,
+    router: IntentRouter,
+    executor: ActionExecutor,
+    source_app: str,
+    on_thinking: Callable[[str], None] | None = None,
+    max_command_steps: int = 3,
+) -> tuple[RouteDecision, ActionResult]:
+    """Route an event and, when `run_command` is chosen, feed command returns back to Gemini to verify & explain."""
+    decision = router.route(enriched)
+    if (
+        decision.intent != IntentType.RUN_COMMAND
+        or router.backend_name == "rules"
+        or max_command_steps <= 0
+    ):
+        action = executor.execute(decision, source_app=source_app)
+        return decision, action
+
+    observations: list[str] = []
+    seen_commands: set[str] = set()
+    last_cmd_decision = decision
+    last_cmd_action: ActionResult | None = None
+    base_snap = enriched.snapshot
+
+    for step_idx in range(max_command_steps):
+        cmd_str = (decision.command or decision.body or "").strip()
+        if not cmd_str or cmd_str in seen_commands:
+            break
+        seen_commands.add(cmd_str)
+
+        if on_thinking is not None:
+            on_thinking(
+                "Running command…"
+                if step_idx == 0
+                else f"Running follow-up command ({step_idx + 1})…"
+            )
+
+        step_action = executor.execute_command_step(
+            decision,
+            source_app=source_app,
+            notify=False,
+        )
+        if not step_action.executed:
+            return decision, step_action
+
+        last_cmd_decision = decision
+        last_cmd_action = step_action
+
+        exit_code = step_action.metadata.get("exit_code", 0)
+        raw_out = str(step_action.metadata.get("raw_output") or "").strip()
+        obs_out = raw_out[:6000] if raw_out else "(command completed with empty stdout/stderr)"
+        observations.append(
+            f"[Command Execution Observation #{step_idx + 1}]\n"
+            f"Command: {cmd_str}\n"
+            f"Exit Code: {exit_code}\n"
+            f"Output:\n{obs_out}"
+        )
+
+        if on_thinking is not None:
+            on_thinking("Analyzing command output…")
+
+        obs_text = (
+            f"{base_snap.text}\n\n"
+            + "\n\n".join(observations)
+            + "\n\n[System Follow-up: Inspect what the command above actually returned. "
+            "If another shell step is needed (e.g. refining a missed search or inspecting file contents), "
+            "return `run_command` with a NEW command. Otherwise return `answer` (or `gmail_compose` / "
+            "`todo_task` / `calendar_event` / `chat_reply`) and clearly tell the user what returned in `body`.]"
+        )
+        obs_snap = ClipboardSnapshot(
+            change_count=base_snap.change_count,
+            text=obs_text,
+            types=base_snap.types,
+            frontmost_app=base_snap.frontmost_app,
+            bundle_id=base_snap.bundle_id,
+            timestamp=time.time(),
+            image_path=base_snap.image_path,
+            image_mime_type=base_snap.image_mime_type,
+            ocr_text=base_snap.ocr_text,
+        )
+        next_decision = router.route(
+            EnrichedEvent(snapshot=obs_snap, trigger_mode=enriched.trigger_mode)
+        )
+        if next_decision.intent == IntentType.IGNORE:
+            if next_decision.body.strip():
+                decision = RouteDecision(
+                    intent=IntentType.ANSWER,
+                    confidence=max(0.85, next_decision.confidence),
+                    reasoning=next_decision.reasoning or "Synthesized command result",
+                    title=next_decision.title or last_cmd_decision.title or "Command Result",
+                    summary=next_decision.summary or next_decision.body[:120],
+                    body=next_decision.body.strip(),
+                )
+            break
+        decision = next_decision
+        if decision.intent != IntentType.RUN_COMMAND:
+            break
+
+    if decision.intent == IntentType.RUN_COMMAND:
+        cmd_now = (decision.command or decision.body or "").strip()
+        if last_cmd_action is not None and (not cmd_now or cmd_now in seen_commands):
+            executor.record_command_audit(
+                last_cmd_decision,
+                last_cmd_action,
+                source_app=source_app,
+            )
+            return last_cmd_decision, last_cmd_action
+        action = executor.execute(decision, source_app=source_app)
+        return decision, action
+
+    action = executor.execute(decision, source_app=source_app)
+    return decision, action
