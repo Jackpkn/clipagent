@@ -158,10 +158,10 @@ func resolveCompanionAnimationSet(stateDir: URL) -> CompanionAnimationSet {
 // MARK: - View Model & Capsule States
 
 struct DoneResultItem: Equatable {
-    let id: UUID = UUID()
-    let title: String
-    let subtitle: String
-    let body: String
+    var id: UUID = UUID()
+    var title: String
+    var subtitle: String
+    var body: String
     var status: String
     var canUndo: Bool
 
@@ -535,6 +535,13 @@ struct CopyNudgeItem: Equatable {
     let microActions: [NudgeMicroAction]
 }
 
+struct PendingCommandPrompt: Equatable {
+    let id: UUID = UUID()
+    let title: String
+    let command: String
+    let reasoning: String
+}
+
 // MARK: - Push-to-Talk Voice Dictation Controller
 
 final class VoiceDictationController: @unchecked Sendable {
@@ -629,6 +636,7 @@ enum CapsuleMode: Equatable {
     case nudge(CopyNudgeItem)
     case prompt
     case thinking(String)
+    case confirmCommand(PendingCommandPrompt)
     case done(DoneResultItem)
 }
 
@@ -636,6 +644,7 @@ enum CapsuleMode: Equatable {
 final class CompanionViewModel: ObservableObject {
     @Published var mode: CapsuleMode = .idle
     @Published var isPaused: Bool = false
+    @Published var launchAtLogin: Bool = false
     @Published var mutedApps: [String] = []
     @Published var showOwl: Bool = true
     @Published var promptText: String = ""
@@ -647,6 +656,7 @@ final class CompanionViewModel: ObservableObject {
     @Published var copiedSourceApp: String = ""
     @Published var canMuteCopiedApp: Bool = false
     @Published var includeScreen: Bool = false
+    @Published var customImagePath: String = ""
     @Published var selectedSourceApp: String = ""
     @Published var copiedFeedback: Bool = false
     @Published var copiedCodeBlockID: Int? = nil
@@ -658,6 +668,7 @@ final class CompanionViewModel: ObservableObject {
     @Published var activeOutput: DoneResultItem? = nil
     @Published var isReaderVisible: Bool = false
     @Published var isRefiningOutput: Bool = false
+    @Published var isStreamingOutput: Bool = false
     @Published var isReaderWide: Bool = false
     @Published var happyPulse: Bool = false
     let voiceController = VoiceDictationController()
@@ -669,10 +680,12 @@ final class CompanionViewModel: ObservableObject {
     var onInsertIntoPreviousApp: ((String) -> Void)?
     var onToggleOwlPersisted: ((Bool) -> Void)?
     var onReaderNewOutput: ((DoneResultItem, Bool) -> Void)?
+    var onReaderStreamUpdated: ((DoneResultItem) -> Void)?
     var onMeasuredBodyHeight: ((UUID, CGFloat) -> Void)?
     var onReaderUserResized: (() -> Void)?
     var onReaderVisibilityChanged: ((Bool) -> Void)?
     var onToggleReaderZoom: (() -> Void)?
+    var onRequestRegionSnip: (() -> Void)?
     var onQuitRequested: (() -> Void)?
 
     private var autoCollapseTask: Task<Void, Never>?
@@ -686,7 +699,7 @@ final class CompanionViewModel: ObservableObject {
         if isListeningVoice || isListeningRefineVoice {
             return .attentive
         }
-        if isRefiningOutput {
+        if isRefiningOutput || isStreamingOutput {
             return .thinking
         }
         switch mode {
@@ -699,6 +712,8 @@ final class CompanionViewModel: ObservableObject {
             return .typing
         case .thinking:
             return .thinking
+        case .confirmCommand:
+            return .attentive
         case .done:
             return .happy
         }
@@ -706,7 +721,7 @@ final class CompanionViewModel: ObservableObject {
 
     var isExpandedSurface: Bool {
         switch mode {
-        case .prompt, .nudge:
+        case .prompt, .nudge, .confirmCommand:
             return true
         default:
             return false
@@ -734,6 +749,9 @@ final class CompanionViewModel: ObservableObject {
     }
 
     var promptPlaceholder: String {
+        if !customImagePath.isEmpty || clipboardBadge == "Region" {
+            return "Ask about this screen region…"
+        }
         if clipboardBadge == "Screenshot" {
             return "Ask about this screenshot…"
         }
@@ -780,6 +798,7 @@ final class CompanionViewModel: ObservableObject {
 
     func openPrompt() {
         autoCollapseTask?.cancel()
+        customImagePath = ""
         promptAutoFocus = true
         canMuteCopiedApp = false
         refreshClipboardBadge()
@@ -791,6 +810,25 @@ final class CompanionViewModel: ObservableObject {
         promptFocusTrigger &+= 1
     }
 
+    func openPromptWithSnippedRegion(_ imagePath: String) {
+        autoCollapseTask?.cancel()
+        customImagePath = imagePath
+        clipboardBadge = "Region"
+        clipboardPreview = "Selected screen region"
+        promptAutoFocus = true
+        canMuteCopiedApp = false
+        blinkTrigger &+= 1
+        onPromptEntered?()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            mode = .prompt
+        }
+        promptFocusTrigger &+= 1
+    }
+
+    func requestRegionSnip() {
+        onRequestRegionSnip?()
+    }
+
     func closePrompt() {
         autoCollapseTask?.cancel()
         let wasFocused = promptAutoFocus
@@ -798,6 +836,7 @@ final class CompanionViewModel: ObservableObject {
         isListeningVoice = false
         wasVoiceInput = false
         promptText = ""
+        customImagePath = ""
         promptAutoFocus = true
         canMuteCopiedApp = false
         includeScreen = false
@@ -856,12 +895,17 @@ final class CompanionViewModel: ObservableObject {
     func submitPrompt() {
         autoCollapseTask?.cancel()
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || includeScreen else {
+        let hasCustomImg = !customImagePath.isEmpty
+        guard !trimmed.isEmpty || includeScreen || hasCustomImg else {
             closePrompt()
             return
         }
-        let finalInstruction = trimmed.isEmpty ? "Explain what is on my screen clearly and concisely" : trimmed
+        let defaultScreenInstr = hasCustomImg
+            ? "Explain what is in this selected screen region clearly and concisely"
+            : "Explain what is on my screen clearly and concisely"
+        let finalInstruction = trimmed.isEmpty ? defaultScreenInstr : trimmed
         let sentScreen = includeScreen
+        let sentImagePath = customImagePath
         let sentApp = selectedSourceApp
         let sentVoice = wasVoiceInput
 
@@ -869,6 +913,7 @@ final class CompanionViewModel: ObservableObject {
         isListeningVoice = false
         wasVoiceInput = false
         promptText = ""
+        customImagePath = ""
         promptAutoFocus = true
         canMuteCopiedApp = false
         includeScreen = false
@@ -877,6 +922,8 @@ final class CompanionViewModel: ObservableObject {
         let thinkingLabel: String
         if sentVoice {
             thinkingLabel = "Processing voice command…"
+        } else if !sentImagePath.isEmpty {
+            thinkingLabel = "Reading selected region…"
         } else if sentScreen {
             thinkingLabel = "Looking at your screen…"
         } else {
@@ -890,6 +937,7 @@ final class CompanionViewModel: ObservableObject {
             "type": "prompt_submit",
             "instruction": finalInstruction,
             "include_screen": sentScreen,
+            "image_path": sentImagePath,
             "source_app": sentApp,
             "is_voice": sentVoice,
         ])
@@ -965,10 +1013,12 @@ final class CompanionViewModel: ObservableObject {
             isListeningRefineVoice = false
         }
         isRefiningOutput = false
+        isStreamingOutput = false
         refineText = ""
         isReaderVisible = false
         activeOutput = nil
         onReaderVisibilityChanged?(false)
+        sendCommand?(["type": "clear_session"])
     }
 
     func toggleReaderZoom() {
@@ -1041,6 +1091,28 @@ final class CompanionViewModel: ObservableObject {
         sendCommand?(["type": "toggle_pause"])
     }
 
+    func toggleLaunchAtLogin() {
+        launchAtLogin.toggle()
+        sendCommand?(["type": "toggle_autostart"])
+    }
+
+    func respondCommandConfirmation(approved: Bool) {
+        autoCollapseTask?.cancel()
+        if approved {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                mode = .thinking("Running command…")
+            }
+        } else {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                mode = .idle
+            }
+        }
+        sendCommand?([
+            "type": "confirm_command_response",
+            "approved": approved,
+        ])
+    }
+
     func muteApp(_ appName: String) {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1110,6 +1182,9 @@ final class CompanionViewModel: ObservableObject {
             if let muted = msg["muted_apps"] as? [String] {
                 mutedApps = muted
             }
+            if let auto = msg["autostart"] as? Bool {
+                launchAtLogin = auto
+            }
         case "nudge":
             let srcApp = (msg["source_app"] as? String) ?? "macOS"
             let hasImage = (msg["has_image"] as? Bool) ?? false
@@ -1147,19 +1222,71 @@ final class CompanionViewModel: ObservableObject {
             }
         case "thinking":
             autoCollapseTask?.cancel()
-            if isRefiningOutput && isReaderVisible {
+            if (isRefiningOutput || isStreamingOutput) && isReaderVisible {
                 break
             }
             let sub = (msg["subtitle"] as? String) ?? "Thinking…"
             withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
                 mode = .thinking(sub)
             }
+        case "stream_chunk":
+            autoCollapseTask?.cancel()
+            let chunkTitle = ((msg["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let chunkBody = (msg["body"] as? String) ?? ""
+            guard !chunkBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { break }
+            let effectiveTitle = chunkTitle.isEmpty ? "Tori" : chunkTitle
+            if isStreamingOutput, var current = activeOutput {
+                current.title = effectiveTitle
+                current.body = chunkBody
+                activeOutput = current
+                if !isReaderVisible {
+                    isReaderVisible = true
+                    onReaderVisibilityChanged?(true)
+                }
+                onReaderStreamUpdated?(current)
+            } else {
+                let wasVisible = isReaderVisible
+                let item = DoneResultItem(
+                    title: effectiveTitle,
+                    subtitle: "",
+                    body: chunkBody,
+                    status: "answered",
+                    canUndo: false
+                )
+                isStreamingOutput = true
+                isRefiningOutput = false
+                activeOutput = item
+                isReaderVisible = true
+                isReaderWide = false
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    mode = .idle
+                }
+                onReaderNewOutput?(item, wasVisible)
+                onReaderVisibilityChanged?(true)
+            }
+        case "confirm_command":
+            autoCollapseTask?.cancel()
+            isStreamingOutput = false
+            isRefiningOutput = false
+            let req = PendingCommandPrompt(
+                title: (msg["title"] as? String) ?? "Allow shell command?",
+                command: (msg["command"] as? String) ?? "",
+                reasoning: (msg["reasoning"] as? String) ?? ""
+            )
+            blinkTrigger &+= 1
+            onPassivePromptShown?()
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                mode = .confirmCommand(req)
+            }
         case "done":
             autoCollapseTask?.cancel()
+            let streamedID = isStreamingOutput ? activeOutput?.id : nil
             copiedFeedback = false
             copiedCodeBlockID = nil
             isRefiningOutput = false
+            isStreamingOutput = false
             let item = DoneResultItem(
+                id: streamedID ?? UUID(),
                 title: (msg["title"] as? String) ?? "Done",
                 subtitle: (msg["subtitle"] as? String) ?? "",
                 body: (msg["body"] as? String) ?? "",
@@ -1170,14 +1297,25 @@ final class CompanionViewModel: ObservableObject {
                 let wasVisible = isReaderVisible
                 activeOutput = item
                 isReaderVisible = true
-                isReaderWide = false
+                if streamedID == nil {
+                    isReaderWide = false
+                }
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
                     mode = .idle
                 }
                 pulseOwlHappyBriefly()
-                onReaderNewOutput?(item, wasVisible)
+                if streamedID != nil && wasVisible {
+                    onReaderStreamUpdated?(item)
+                } else {
+                    onReaderNewOutput?(item, wasVisible)
+                }
                 onReaderVisibilityChanged?(true)
             } else {
+                if streamedID != nil {
+                    isReaderVisible = false
+                    activeOutput = nil
+                    onReaderVisibilityChanged?(false)
+                }
                 if item.status == "undone", var currentOut = activeOutput, currentOut.canUndo {
                     currentOut.canUndo = false
                     activeOutput = currentOut
@@ -1199,6 +1337,7 @@ final class CompanionViewModel: ObservableObject {
         case "idle":
             autoCollapseTask?.cancel()
             isRefiningOutput = false
+            isStreamingOutput = false
             withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
                 if case .prompt = mode {
                     // Keep active typing session undisturbed
@@ -2340,7 +2479,10 @@ struct OutputReaderView: View {
                 )
                 .clipShape(shape)
                 .overlay(
-                    ActiveCapsuleBorder(isActive: viewModel.isRefiningOutput, cornerRadius: 18)
+                    ActiveCapsuleBorder(
+                        isActive: viewModel.isRefiningOutput || viewModel.isStreamingOutput,
+                        cornerRadius: 18
+                    )
                 )
                 .overlay(alignment: .bottomTrailing) {
                     ZStack(alignment: .bottomTrailing) {
@@ -2385,11 +2527,11 @@ struct OutputReaderView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if viewModel.isRefiningOutput {
+                if viewModel.isRefiningOutput || viewModel.isStreamingOutput {
                     HStack(spacing: 5) {
                         ThinkingWaveformIcon()
                             .scaleEffect(0.75)
-                        Text("Updating…")
+                        Text(viewModel.isStreamingOutput ? "Streaming…" : "Updating…")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color(red: 0.72, green: 0.80, blue: 1.0))
                     }
@@ -2643,7 +2785,7 @@ struct FloatingCompanionView: View {
     private var isCapsuleActive: Bool {
         switch viewModel.mode {
         case .idle: return false
-        case .nudge, .prompt, .thinking, .done: return true
+        case .nudge, .prompt, .thinking, .confirmCommand, .done: return true
         }
     }
 
@@ -2724,6 +2866,69 @@ struct FloatingCompanionView: View {
             .padding(.horizontal, 15)
             .frame(height: 40)
 
+        case .confirmCommand(let req):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
+                    Text(req.title.isEmpty ? "Allow shell command?" : req.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.96))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+
+                Text(req.command)
+                    .font(.system(size: 11.2, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.78, green: 0.89, blue: 1.0))
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.black.opacity(0.36))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1.0)
+                            )
+                    )
+
+                HStack(spacing: 8) {
+                    if !req.reasoning.isEmpty {
+                        Text(req.reasoning)
+                            .font(.system(size: 10.5, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.56))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: { viewModel.respondCommandConfirmation(approved: false) }) {
+                        Text("Cancel")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.84))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: { viewModel.respondCommandConfirmation(approved: true) }) {
+                        Text("Run")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.14))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color(red: 0.44, green: 0.89, blue: 0.66)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 11)
+            .frame(width: 344)
+
         case .done(let info):
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -2774,6 +2979,10 @@ struct FloatingCompanionView: View {
             }
             Divider()
         }
+        Button("Snip Screen Region") {
+            viewModel.requestRegionSnip()
+        }
+        Divider()
         Button(viewModel.isPaused ? "Resume Tori" : "Pause Tori") {
             viewModel.togglePause()
         }
@@ -2796,6 +3005,9 @@ struct FloatingCompanionView: View {
         }
         Button(viewModel.showOwl ? "Hide Owl" : "Show Owl") {
             viewModel.toggleOwlVisibility()
+        }
+        Button(viewModel.launchAtLogin ? "✓ Launch at Login" : "Launch at Login") {
+            viewModel.toggleLaunchAtLogin()
         }
         Divider()
         Button("Quit Tori") {
@@ -3102,6 +3314,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
     private var watcherProcess: Process?
     private var savedPreviousApp: NSRunningApplication?
     private var hotKeyRef: EventHotKeyRef?
+    private var snipHotKeyRef: EventHotKeyRef?
 
     init(stateDir: URL, clipagentBinPath: String?, spawnWatcher: Bool) {
         self.stateDir = stateDir
@@ -3177,6 +3390,10 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             self.lastMeasuredBodyHeight = nil
             self.fitReaderPanel(to: item, animated: wasVisible, exactBodyHeight: nil)
         }
+        viewModel.onReaderStreamUpdated = { [weak self] item in
+            guard let self = self, self.manuallySizedOutputID != item.id else { return }
+            self.fitReaderPanel(to: item, animated: false, exactBodyHeight: nil)
+        }
         viewModel.onMeasuredBodyHeight = { [weak self] id, height in
             guard let self = self,
                   height > 1.0,
@@ -3211,6 +3428,9 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         }
         viewModel.onToggleReaderZoom = { [weak self] in
             self?.toggleReaderPanelZoom()
+        }
+        viewModel.onRequestRegionSnip = { [weak self] in
+            self?.performInteractiveRegionSnip()
         }
         viewModel.onQuitRequested = {
             NSApp.terminate(nil)
@@ -3331,12 +3551,41 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             UnregisterEventHotKey(hk)
             hotKeyRef = nil
         }
+        if let shk = snipHotKeyRef {
+            UnregisterEventHotKey(shk)
+            snipHotKeyRef = nil
+        }
         ipcClient?.stop()
         stopWatcherDaemon()
     }
 
     func toggleInlinePromptFromHotkey() {
         viewModel.togglePrompt()
+    }
+
+    func triggerRegionSnipFromHotkey() {
+        performInteractiveRegionSnip()
+    }
+
+    func performInteractiveRegionSnip() {
+        captureFrontmostAppIfExternal()
+        if case .prompt = viewModel.mode {
+            viewModel.closePrompt()
+        }
+        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let snipURL = stateDir.appendingPathComponent("snip-\(Int(Date().timeIntervalSince1970 * 1000)).png")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-i", "-x", snipURL.path]
+        proc.terminationHandler = { [weak self] finished in
+            guard finished.terminationStatus == 0 else { return }
+            let size = (try? FileManager.default.attributesOfItem(atPath: snipURL.path)[.size] as? Int) ?? 0
+            guard size > 64 else { return }
+            Task { @MainActor in
+                self?.viewModel.openPromptWithSnippedRegion(snipURL.path)
+            }
+        }
+        try? proc.run()
     }
 
     private func setupFloatingPanel(persisted: CompanionUIState) {
@@ -3479,9 +3728,24 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         )
         InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, _ -> OSStatus in
+            { _, event, _ -> OSStatus in
+                var hkID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                let pressedID = (status == noErr) ? hkID.id : 1
                 Task { @MainActor in
-                    CompanionAppController.shared?.toggleInlinePromptFromHotkey()
+                    if pressedID == 2 {
+                        CompanionAppController.shared?.triggerRegionSnipFromHotkey()
+                    } else {
+                        CompanionAppController.shared?.toggleInlinePromptFromHotkey()
+                    }
                 }
                 return noErr
             },
@@ -3499,16 +3763,38 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             0,
             &hotKeyRef
         )
+        let snipHotKeyID = EventHotKeyID(signature: OSType(0x434C_4147), id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(optionKey | shiftKey),
+            snipHotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &snipHotKeyRef
+        )
     }
 
     private func resolveClipAgentCLI() -> String? {
         if let explicit = clipagentBinPath, FileManager.default.isExecutableFile(atPath: explicit) {
             return explicit
         }
+        if (Bundle.main.infoDictionary?["ToriUseBundledRuntime"] as? Bool) == true,
+           let resURL = Bundle.main.resourceURL {
+            let bundled = resURL.appendingPathComponent("runtime/bin/tori").path
+            if FileManager.default.isExecutableFile(atPath: bundled) {
+                return bundled
+            }
+        }
         for key in ["ToriBinPath", "ClipAgentBinPath"] {
             if let plistPath = Bundle.main.infoDictionary?[key] as? String,
                FileManager.default.isExecutableFile(atPath: plistPath) {
                 return plistPath
+            }
+        }
+        if let resURL = Bundle.main.resourceURL {
+            let bundledFallback = resURL.appendingPathComponent("runtime/bin/tori").path
+            if FileManager.default.isExecutableFile(atPath: bundledFallback) {
+                return bundledFallback
             }
         }
         let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
@@ -3802,6 +4088,27 @@ if cliOpts.selfTest {
         vm.promptText = ""
 
         vm.handleServerEvent([
+            "type": "stream_chunk",
+            "title": "Swift CGEvent",
+            "body": "Streaming partial explanation…",
+        ])
+        guard vm.isStreamingOutput,
+              vm.isReaderVisible,
+              let firstStreamID = vm.activeOutput?.id else {
+            fputs("Expected stream_chunk to open OutputReaderPanel immediately in streaming mode\n", stderr)
+            exit(1)
+        }
+        vm.handleServerEvent([
+            "type": "stream_chunk",
+            "title": "Swift CGEvent Command+V Paste",
+            "body": "Streaming partial explanation… plus second chunk!",
+        ])
+        guard vm.activeOutput?.id == firstStreamID else {
+            fputs("Subsequent stream_chunk must preserve activeOutput UUID\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
             "type": "done",
             "status": "answered",
             "title": "Swift CGEvent Command+V Paste",
@@ -3810,9 +4117,11 @@ if cliOpts.selfTest {
             "can_undo": false,
         ])
         guard vm.isReaderVisible,
+              !vm.isStreamingOutput,
+              vm.activeOutput?.id == firstStreamID,
               vm.activeOutput?.title == "Swift CGEvent Command+V Paste",
               case .idle = vm.mode else {
-            fputs("Expandable output should open in OutputReaderPanel while keeping Owl mode .idle\n", stderr)
+            fputs("Expandable output should finalize streamed UUID in OutputReaderPanel while keeping Owl mode .idle\n", stderr)
             exit(1)
         }
 
@@ -3833,9 +4142,47 @@ if cliOpts.selfTest {
             exit(1)
         }
 
+        var sentPayloads: [[String: Any]] = []
+        vm.sendCommand = { sentPayloads.append($0) }
+
         vm.closeReader()
-        guard !vm.isReaderVisible, vm.activeOutput == nil, !vm.isRefiningOutput else {
-            fputs("Close should clear OutputReaderPanel state\n", stderr)
+        guard !vm.isReaderVisible,
+              vm.activeOutput == nil,
+              !vm.isRefiningOutput,
+              sentPayloads.last?["type"] as? String == "clear_session" else {
+            fputs("Close should clear OutputReaderPanel state and emit clear_session\n", stderr)
+            exit(1)
+        }
+
+        vm.openPromptWithSnippedRegion("/tmp/fake-snip.png")
+        guard case .prompt = vm.mode,
+              vm.customImagePath == "/tmp/fake-snip.png",
+              vm.clipboardBadge == "Region" else {
+            fputs("openPromptWithSnippedRegion should populate customImagePath and Region badge\n", stderr)
+            exit(1)
+        }
+        vm.submitPrompt()
+        guard sentPayloads.last?["type"] as? String == "prompt_submit",
+              sentPayloads.last?["image_path"] as? String == "/tmp/fake-snip.png",
+              vm.customImagePath.isEmpty else {
+            fputs("Submitting snipped region should forward image_path and reset customImagePath\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
+            "type": "confirm_command",
+            "title": "Clean temp folder",
+            "command": "rm -rf ~/Downloads/old-build",
+            "reasoning": "Removes stale build folder",
+        ])
+        guard case .confirmCommand(let pendingCmd) = vm.mode,
+              pendingCmd.command == "rm -rf ~/Downloads/old-build" else {
+            fputs("Expected confirm_command event to enter .confirmCommand mode\n", stderr)
+            exit(1)
+        }
+        vm.respondCommandConfirmation(approved: false)
+        guard case .idle = vm.mode else {
+            fputs("Cancelling command confirmation should return capsule to .idle\n", stderr)
             exit(1)
         }
 

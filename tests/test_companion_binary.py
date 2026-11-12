@@ -8,7 +8,7 @@ class CompanionBinaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.repo_root = Path(__file__).resolve().parents[1]
         self.swift_src = self.repo_root / "native" / "companion.swift"
-        self.bin_path = self.repo_root / "bin" / "clipagent-companion"
+        self.bin_path = self.repo_root / "bin" / "tori-companion"
         self.gif_path = self.repo_root / "assets" / "companion.gif"
         self.apng_path = self.repo_root / "assets" / "companion.apng"
         self.typing_apng_path = self.repo_root / "assets" / "companion_typing.apng"
@@ -54,6 +54,13 @@ class CompanionBinaryTests(unittest.TestCase):
             "typingGazeX",
             "drawOwlEyes",
             "promptPlaceholder",
+            "PendingCommandPrompt",
+            "stream_chunk",
+            "confirm_command",
+            "Launch at Login",
+            "Snip Screen Region",
+            "clear_session",
+            "ToriUseBundledRuntime",
             "Pause Tori",
             "Quit Tori",
         ):
@@ -84,8 +91,8 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertIn("ocr_text", probe_src)
 
     def test_companion_binary_executable_and_self_test(self) -> None:
-        self.assertTrue(self.bin_path.exists(), "bin/clipagent-companion should be compiled")
-        self.assertTrue(os.access(self.bin_path, os.X_OK), "bin/clipagent-companion should be executable")
+        self.assertTrue(self.bin_path.exists(), "bin/tori-companion should be compiled")
+        self.assertTrue(os.access(self.bin_path, os.X_OK), "bin/tori-companion should be executable")
 
         proc = subprocess.run(
             [str(self.bin_path), "--self-test"],
