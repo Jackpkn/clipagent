@@ -8,7 +8,7 @@ import ImageIO
 import Speech
 import SwiftUI
 
-// MARK: - Persisted UI State (~/.clipagent/ui_state.json)
+// MARK: - Persisted UI State (~/.tori/ui_state.json)
 
 struct CompanionUIState: Codable {
     var x: Double?
@@ -54,6 +54,18 @@ final class UIStateStore {
     }
 
     func load() -> CompanionUIState {
+        let dirURL = fileURL.deletingLastPathComponent()
+        let defaultToriDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tori")
+        if dirURL.standardizedFileURL == defaultToriDir.standardizedFileURL,
+           !FileManager.default.fileExists(atPath: fileURL.path) {
+            let legacyFile = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".clipagent")
+                .appendingPathComponent("ui_state.json")
+            if FileManager.default.fileExists(atPath: legacyFile.path) {
+                try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                try? FileManager.default.copyItem(at: legacyFile, to: fileURL)
+            }
+        }
         guard let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode(CompanionUIState.self, from: data) else {
             return .default
@@ -628,9 +640,12 @@ final class CompanionViewModel: ObservableObject {
     @Published var showOwl: Bool = true
     @Published var promptText: String = ""
     @Published var promptFocusTrigger: Int = 0
-    @Published var keystrokeBounce: CGFloat = 0.0
+    @Published var promptAutoFocus: Bool = true
+    @Published var blinkTrigger: Int = 0
     @Published var clipboardBadge: String? = nil
     @Published var clipboardPreview: String = ""
+    @Published var copiedSourceApp: String = ""
+    @Published var canMuteCopiedApp: Bool = false
     @Published var includeScreen: Bool = false
     @Published var selectedSourceApp: String = ""
     @Published var copiedFeedback: Bool = false
@@ -649,6 +664,7 @@ final class CompanionViewModel: ObservableObject {
 
     var sendCommand: (([String: Any]) -> Void)?
     var onPromptEntered: (() -> Void)?
+    var onPassivePromptShown: (() -> Void)?
     var onPromptExited: (() -> Void)?
     var onInsertIntoPreviousApp: ((String) -> Void)?
     var onToggleOwlPersisted: ((Bool) -> Void)?
@@ -660,7 +676,6 @@ final class CompanionViewModel: ObservableObject {
     var onQuitRequested: (() -> Void)?
 
     private var autoCollapseTask: Task<Void, Never>?
-    private var bounceResetTask: Task<Void, Never>?
     private var happyPulseTask: Task<Void, Never>?
 
     var hasMinimizedOutput: Bool {
@@ -676,10 +691,11 @@ final class CompanionViewModel: ObservableObject {
         }
         switch mode {
         case .idle:
+            if isReaderVisible && !refineText.isEmpty {
+                return .typing
+            }
             return happyPulse ? .happy : .idle
-        case .nudge:
-            return .attentive
-        case .prompt:
+        case .nudge, .prompt:
             return .typing
         case .thinking:
             return .thinking
@@ -697,116 +713,130 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
-    var typingGazeProgress: Double {
-        guard case .prompt = mode else { return 0.0 }
-        let count = promptText.count
-        if count == 0 { return -0.35 }
-        let clamped = min(1.0, Double(count) / 36.0)
-        return clamped - 0.5
+    /// Normalized horizontal reading gaze in [-0.74, +0.74] tracking typed characters smoothly left-to-right.
+    var typingGazeX: CGFloat {
+        let activeCount: Int
+        if case .prompt = mode {
+            activeCount = promptText.count
+        } else if isReaderVisible && !refineText.isEmpty {
+            activeCount = refineText.count
+        } else {
+            return 0.0
+        }
+        if activeCount == 0 {
+            return -0.68
+        }
+        if activeCount <= 38 {
+            let progress = Double(activeCount) / 38.0
+            return CGFloat(-0.68 + progress * 1.40)
+        }
+        return CGFloat(0.62 + 0.10 * sin(Double(activeCount) * 0.45))
+    }
+
+    var promptPlaceholder: String {
+        if clipboardBadge == "Screenshot" {
+            return "Ask about this screenshot…"
+        }
+        if !clipboardPreview.isEmpty {
+            return "Ask about what you copied…"
+        }
+        return "Ask anything…"
     }
 
     func refreshClipboardBadge() {
         let pb = NSPasteboard.general
+        if let types = pb.types, types.contains(NSPasteboard.PasteboardType("app.tori.self-copy")) {
+            // Keep existing or skip Tori's own output copy
+        }
         let imgTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
         if pb.availableType(from: imgTypes) != nil {
             clipboardBadge = "Screenshot"
-            clipboardPreview = "Screenshot on clipboard"
+            clipboardPreview = "Screenshot captured"
             return
         }
         if let str = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !str.isEmpty {
             clipboardBadge = "Clip"
             let oneLine = str.replacingOccurrences(of: "\n", with: " ")
-            clipboardPreview = String(oneLine.prefix(46))
+            clipboardPreview = String(oneLine.prefix(52))
             return
         }
         clipboardBadge = nil
         clipboardPreview = ""
     }
 
-    func triggerSmartExplain() {
-        refreshClipboardBadge()
-        if clipboardBadge == nil {
-            includeScreen = true
-            promptText = "Explain what is on my screen clearly and concisely"
-        } else {
-            promptText = "Explain this clearly and concisely"
-        }
-        submitPrompt()
-    }
-
-    func triggerSmartRemindMe() {
-        refreshClipboardBadge()
-        if clipboardBadge != nil {
-            promptText = "Remind me"
-            submitPrompt()
-        } else {
-            promptText = "Remind me to "
-            promptFocusTrigger &+= 1
-        }
-    }
-
-    func triggerExplainScreen() {
-        includeScreen = true
-        promptText = "Explain what is on my screen clearly and concisely"
-        submitPrompt()
-    }
-
     func noteKeystroke() {
-        bounceResetTask?.cancel()
-        withAnimation(.spring(response: 0.13, dampingFraction: 0.42)) {
-            keystrokeBounce = -4.5
-        }
-        bounceResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 95_000_000)
-            guard !Task.isCancelled, let self = self else { return }
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.68)) {
-                self.keystrokeBounce = 0.0
-            }
+        autoCollapseTask?.cancel()
+        promptAutoFocus = true
+    }
+
+    func notePromptFocused() {
+        autoCollapseTask?.cancel()
+        if !promptAutoFocus {
+            promptAutoFocus = true
+            onPromptEntered?()
         }
     }
 
     func openPrompt() {
         autoCollapseTask?.cancel()
+        promptAutoFocus = true
+        canMuteCopiedApp = false
         refreshClipboardBadge()
+        blinkTrigger &+= 1
         onPromptEntered?()
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             mode = .prompt
         }
         promptFocusTrigger &+= 1
     }
 
     func closePrompt() {
+        autoCollapseTask?.cancel()
+        let wasFocused = promptAutoFocus
         voiceController.stopDictation()
         isListeningVoice = false
         wasVoiceInput = false
         promptText = ""
-        keystrokeBounce = 0.0
+        promptAutoFocus = true
+        canMuteCopiedApp = false
         includeScreen = false
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-            if case .prompt = mode {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            switch mode {
+            case .prompt, .nudge:
                 mode = .idle
+            default:
+                break
             }
         }
-        onPromptExited?()
+        if wasFocused {
+            onPromptExited?()
+        }
     }
 
     func togglePrompt() {
         if case .prompt = mode {
-            closePrompt()
+            if !promptAutoFocus {
+                // Was passively shown from copy -> focus it immediately instead of closing!
+                notePromptFocused()
+                promptFocusTrigger &+= 1
+            } else {
+                closePrompt()
+            }
         } else {
             openPrompt()
         }
     }
 
     func toggleVoiceDictation() {
+        autoCollapseTask?.cancel()
         if isListeningVoice {
             voiceController.stopDictation()
             isListeningVoice = false
             return
         }
         if case .prompt = mode {
-            // Already open
+            notePromptFocused()
         } else {
             openPrompt()
         }
@@ -824,6 +854,7 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func submitPrompt() {
+        autoCollapseTask?.cancel()
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || includeScreen else {
             closePrompt()
@@ -838,7 +869,8 @@ final class CompanionViewModel: ObservableObject {
         isListeningVoice = false
         wasVoiceInput = false
         promptText = ""
-        keystrokeBounce = 0.0
+        promptAutoFocus = true
+        canMuteCopiedApp = false
         includeScreen = false
         onPromptExited?()
 
@@ -951,10 +983,16 @@ final class CompanionViewModel: ObservableObject {
         onReaderUserResized?()
     }
 
-    func copyTextToClipboard(_ text: String) {
+    private func writeSelfMarkedStringToPasteboard(_ value: String) {
         let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
+        let selfMarker = NSPasteboard.PasteboardType("app.tori.self-copy")
+        pb.declareTypes([.string, selfMarker], owner: nil)
+        pb.setString(value, forType: .string)
+        pb.setData(Data([1]), forType: selfMarker)
+    }
+
+    func copyTextToClipboard(_ text: String) {
+        writeSelfMarkedStringToPasteboard(text)
         withAnimation(.easeInOut(duration: 0.15)) {
             copiedFeedback = true
         }
@@ -965,9 +1003,7 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func copyCodeSnippet(_ code: String, blockID: Int) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(code, forType: .string)
+        writeSelfMarkedStringToPasteboard(code)
         withAnimation(.easeInOut(duration: 0.15)) {
             copiedCodeBlockID = blockID
         }
@@ -1013,6 +1049,10 @@ final class CompanionViewModel: ObservableObject {
             mutedApps.append(trimmed)
             mutedApps.sort()
         }
+        canMuteCopiedApp = false
+        if case .prompt = mode, promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            closePrompt()
+        }
         sendCommand?(["type": "mute_app", "app": trimmed])
     }
 
@@ -1029,26 +1069,7 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func dismissNudge() {
-        autoCollapseTask?.cancel()
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-            if case .nudge = mode {
-                mode = .idle
-            }
-        }
-    }
-
-    func runNudgeAction(_ action: NudgeMicroAction, nudge: CopyNudgeItem) {
-        autoCollapseTask?.cancel()
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-            mode = .thinking(nudge.hasImage ? "Reading screenshot…" : "Working…")
-        }
-        sendCommand?([
-            "type": "nudge_action",
-            "action_id": action.id,
-            "kind": action.kind,
-            "instruction": action.instruction,
-            "source_app": nudge.sourceApp,
-        ])
+        closePrompt()
     }
 
     func triggerUndo() {
@@ -1090,41 +1111,39 @@ final class CompanionViewModel: ObservableObject {
                 mutedApps = muted
             }
         case "nudge":
-            switch mode {
-            case .prompt, .thinking:
+            let srcApp = (msg["source_app"] as? String) ?? "macOS"
+            let hasImage = (msg["has_image"] as? Bool) ?? false
+            let title = (msg["title"] as? String) ?? "Copied"
+            let subtitle = (msg["subtitle"] as? String) ?? ""
+            let canMute = (msg["can_mute_app"] as? Bool) ?? false
+
+            selectedSourceApp = srcApp
+            copiedSourceApp = srcApp
+            canMuteCopiedApp = canMute
+            clipboardBadge = hasImage ? "Screenshot" : "Clip"
+            let rawPreview = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            clipboardPreview = rawPreview.isEmpty ? title : rawPreview
+
+            if case .thinking = mode {
+                // Keep active Gemini request running while updating clipboard context silently.
                 break
-            case .idle, .nudge, .done:
+            }
+
+            blinkTrigger &+= 1
+            onPassivePromptShown?()
+
+            if case .prompt = mode {
+                // Already open (e.g. user clicked Owl first and then copied): keep open and reflect new copy!
+                if !promptAutoFocus && promptText.isEmpty && !isListeningVoice {
+                    schedulePassivePromptAutoHide()
+                }
+            } else {
                 autoCollapseTask?.cancel()
-                let rawActions = (msg["micro_actions"] as? [[String: Any]]) ?? []
-                let actions: [NudgeMicroAction] = rawActions.compactMap { dict in
-                    let id = (dict["id"] as? String) ?? ""
-                    let label = (dict["label"] as? String) ?? ""
-                    let kind = (dict["kind"] as? String) ?? "prompt"
-                    let instruction = (dict["instruction"] as? String) ?? ""
-                    guard !id.isEmpty, !label.isEmpty else { return nil }
-                    return NudgeMicroAction(id: id, label: label, kind: kind, instruction: instruction)
+                promptAutoFocus = false
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    mode = .prompt
                 }
-                let item = CopyNudgeItem(
-                    sourceApp: (msg["source_app"] as? String) ?? "macOS",
-                    hasImage: (msg["has_image"] as? Bool) ?? false,
-                    title: (msg["title"] as? String) ?? "Copied",
-                    subtitle: (msg["subtitle"] as? String) ?? "",
-                    canMuteApp: (msg["can_mute_app"] as? Bool) ?? false,
-                    microActions: actions
-                )
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
-                    mode = .nudge(item)
-                }
-                let currentID = item.id
-                autoCollapseTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 7_000_000_000)
-                    guard !Task.isCancelled, let self = self else { return }
-                    if case .nudge(let active) = self.mode, active.id == currentID {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
-                            self.mode = .idle
-                        }
-                    }
-                }
+                schedulePassivePromptAutoHide()
             }
         case "thinking":
             autoCollapseTask?.cancel()
@@ -1191,9 +1210,26 @@ final class CompanionViewModel: ObservableObject {
             break
         }
     }
+
+    private func schedulePassivePromptAutoHide() {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_500_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            if case .prompt = self.mode,
+               !self.promptAutoFocus,
+               self.promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !self.isListeningVoice {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    self.mode = .idle
+                    self.canMuteCopiedApp = false
+                }
+            }
+        }
+    }
 }
 
-// MARK: - Native AppKit Frosted Glass, Prompt NSTextField & Animated Views
+// MARK: - Native AppKit Frosted Glass, Prompt NSTextField & Live 3D Eye-Tracking Owl
 
 struct FrostedCapsuleGlass: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
@@ -1212,6 +1248,7 @@ struct FrostedCapsuleGlass: NSViewRepresentable {
 
 final class FirstMouseTextField: NSTextField {
     var autoFocusOnMount: Bool = true
+    var onMouseActivate: (() -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
@@ -1240,6 +1277,7 @@ final class FirstMouseTextField: NSTextField {
     }
 
     override func mouseDown(with event: NSEvent) {
+        onMouseActivate?()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         super.mouseDown(with: event)
@@ -1251,6 +1289,7 @@ struct PromptNSTextField: NSViewRepresentable {
     let focusTrigger: Int
     var placeholder: String = "Ask anything…"
     var autoFocusOnMount: Bool = true
+    var onFocus: (() -> Void)? = nil
     let onKeystroke: () -> Void
     let onSubmit: () -> Void
     let onCancel: () -> Void
@@ -1258,10 +1297,12 @@ struct PromptNSTextField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: PromptNSTextField
         var lastFocusTrigger: Int
+        var lastPlaceholder: String
 
         init(_ parent: PromptNSTextField) {
             self.parent = parent
             self.lastFocusTrigger = parent.focusTrigger
+            self.lastPlaceholder = parent.placeholder
         }
 
         func controlTextDidChange(_ obj: Notification) {
@@ -1287,9 +1328,20 @@ struct PromptNSTextField: NSViewRepresentable {
         Coordinator(self)
     }
 
+    private func styledPlaceholder(_ value: String) -> NSAttributedString {
+        NSAttributedString(
+            string: value,
+            attributes: [
+                .foregroundColor: NSColor.white.withAlphaComponent(0.46),
+                .font: NSFont.systemFont(ofSize: 13.0, weight: .regular),
+            ]
+        )
+    }
+
     func makeNSView(context: Context) -> FirstMouseTextField {
         let tf = FirstMouseTextField()
         tf.autoFocusOnMount = autoFocusOnMount
+        tf.onMouseActivate = onFocus
         tf.isBordered = false
         tf.drawsBackground = false
         tf.focusRingType = .none
@@ -1300,13 +1352,7 @@ struct PromptNSTextField: NSViewRepresentable {
         tf.cell?.usesSingleLineMode = true
         tf.cell?.wraps = false
         tf.cell?.isScrollable = true
-        tf.placeholderAttributedString = NSAttributedString(
-            string: placeholder,
-            attributes: [
-                .foregroundColor: NSColor.white.withAlphaComponent(0.46),
-                .font: NSFont.systemFont(ofSize: 13.0, weight: .regular),
-            ]
-        )
+        tf.placeholderAttributedString = styledPlaceholder(placeholder)
         tf.delegate = context.coordinator
         if autoFocusOnMount {
             DispatchQueue.main.async {
@@ -1319,6 +1365,11 @@ struct PromptNSTextField: NSViewRepresentable {
     func updateNSView(_ nsView: FirstMouseTextField, context: Context) {
         context.coordinator.parent = self
         nsView.autoFocusOnMount = autoFocusOnMount
+        nsView.onMouseActivate = onFocus
+        if context.coordinator.lastPlaceholder != placeholder {
+            context.coordinator.lastPlaceholder = placeholder
+            nsView.placeholderAttributedString = styledPlaceholder(placeholder)
+        }
         if nsView.stringValue != text {
             nsView.stringValue = text
         }
@@ -1332,8 +1383,21 @@ struct PromptNSTextField: NSViewRepresentable {
 }
 
 final class CGAnimatedImageNSView: NSView {
-    private var animationURL: URL?
-    private var playbackToken: UUID?
+    private var baseURL: URL?
+    private var baseFrames: [CGImage] = []
+    private var mood: OwlMood = .idle
+    private var targetTypingGazeX: CGFloat = -0.68
+    private var lastBlinkTrigger: Int = 0
+
+    private var curGazeX: CGFloat = 0.0
+    private var curGazeY: CGFloat = 0.0
+    private var curHappy: CGFloat = 0.0
+    private var blinkProgress: Double = -1.0
+    private var nextAutoBlinkAt: TimeInterval = CACurrentMediaTime() + 3.6
+    private var wingAccum: Double = 0.0
+    private var lastTickTime: TimeInterval = CACurrentMediaTime()
+    private var renderTimer: Timer?
+    private var currentTimerInterval: TimeInterval = 0.0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1356,42 +1420,474 @@ final class CGAnimatedImageNSView: NSView {
         nil
     }
 
-    func configure(url: URL?) {
-        guard url != animationURL else { return }
-        animationURL = url
-        let token = UUID()
-        playbackToken = token
-
-        guard let targetURL = url else {
-            layer?.contents = nil
-            return
-        }
-
-        CGAnimateImageAtURLWithBlock(targetURL as CFURL, nil) { [weak self] _, cgImage, stop in
-            guard let self = self, self.playbackToken == token else {
-                stop.pointee = true
-                return
-            }
-            self.layer?.contents = cgImage
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            ensureTimer(interval: 1.0 / 30.0)
+            renderCurrentComposite()
+        } else {
+            renderTimer?.invalidate()
+            renderTimer = nil
+            currentTimerInterval = 0.0
         }
     }
 
+    func configure(
+        baseURL: URL?,
+        mood: OwlMood = .idle,
+        typingGazeX: CGFloat = 0.0,
+        blinkTrigger: Int = 0
+    ) {
+        if baseURL != self.baseURL {
+            self.baseURL = baseURL
+            self.baseFrames = Self.loadFrames(from: baseURL)
+        }
+        let moodChanged = (mood != self.mood)
+        self.mood = mood
+        self.targetTypingGazeX = typingGazeX
+
+        if blinkTrigger != self.lastBlinkTrigger {
+            self.lastBlinkTrigger = blinkTrigger
+            self.blinkProgress = 0.0
+        } else if moodChanged && (mood == .typing || mood == .attentive) && self.blinkProgress < 0 {
+            self.blinkProgress = 0.0
+        }
+
+        if window != nil {
+            ensureTimer(interval: 1.0 / 60.0)
+            tick()
+        } else if !baseFrames.isEmpty {
+            renderCurrentComposite()
+        }
+    }
+
+    private static func loadFrames(from url: URL?) -> [CGImage] {
+        guard let u = url, let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return [] }
+        let count = CGImageSourceGetCount(src)
+        return (0..<count).compactMap { CGImageSourceCreateImageAtIndex(src, $0, nil) }
+    }
+
+    private func ensureTimer(interval: TimeInterval) {
+        guard abs(currentTimerInterval - interval) > 0.002 || renderTimer == nil else { return }
+        renderTimer?.invalidate()
+        currentTimerInterval = interval
+        lastTickTime = CACurrentMediaTime()
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        renderTimer = t
+    }
+
+    private func tick() {
+        guard !baseFrames.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        let dt = min(0.08, max(0.004, now - lastTickTime))
+        lastTickTime = now
+
+        let goalX: CGFloat
+        let goalY: CGFloat
+        let goalHappy: CGFloat
+        let showSparkles: Bool
+        let warmSparkles: Bool
+        let advanceWings: Bool
+
+        switch mood {
+        case .idle:
+            goalX = 0.0
+            goalY = 0.0
+            goalHappy = 0.0
+            showSparkles = false
+            warmSparkles = false
+            advanceWings = true
+        case .typing:
+            goalX = targetTypingGazeX
+            goalY = 0.68
+            goalHappy = 0.0
+            showSparkles = false
+            warmSparkles = false
+            advanceWings = false
+        case .attentive:
+            goalX = CGFloat(0.18 * sin(now * 2.2))
+            goalY = 0.30
+            goalHappy = 0.0
+            showSparkles = false
+            warmSparkles = false
+            advanceWings = false
+        case .thinking:
+            goalX = CGFloat(0.46 * sin(now * 2.3))
+            goalY = -0.40
+            goalHappy = 0.0
+            showSparkles = true
+            warmSparkles = false
+            advanceWings = true
+        case .happy:
+            goalX = 0.0
+            goalY = 0.0
+            goalHappy = 1.0
+            showSparkles = true
+            warmSparkles = true
+            advanceWings = true
+        }
+
+        curGazeX += (goalX - curGazeX) * CGFloat(min(1.0, dt * 16.0))
+        curGazeY += (goalY - curGazeY) * CGFloat(min(1.0, dt * 14.0))
+        curHappy += (goalHappy - curHappy) * CGFloat(min(1.0, dt * 12.0))
+
+        if blinkProgress >= 0.0 {
+            blinkProgress += dt / 0.16
+            if blinkProgress >= 1.0 {
+                blinkProgress = -1.0
+                nextAutoBlinkAt = now + Double.random(in: 3.8...5.8)
+            }
+        } else if now >= nextAutoBlinkAt && curHappy < 0.25 {
+            blinkProgress = 0.0
+        }
+
+        if advanceWings {
+            wingAccum = (wingAccum + dt * 14.5).truncatingRemainder(dividingBy: Double(baseFrames.count))
+        } else {
+            wingAccum = 0.0
+        }
+
+        renderCurrentComposite(now: now, showSparkles: showSparkles, warmSparkles: warmSparkles)
+
+        let needsFastTick = abs(goalX - curGazeX) > 0.006
+            || abs(goalY - curGazeY) > 0.006
+            || abs(goalHappy - curHappy) > 0.01
+            || blinkProgress >= 0.0
+            || showSparkles
+            || mood == .attentive
+        ensureTimer(interval: needsFastTick ? (1.0 / 60.0) : (advanceWings ? (1.0 / 15.0) : (1.0 / 8.0)))
+    }
+
+    private func renderCurrentComposite(
+        now: TimeInterval = CACurrentMediaTime(),
+        showSparkles: Bool = false,
+        warmSparkles: Bool = false
+    ) {
+        guard !baseFrames.isEmpty else { return }
+        let idx = min(baseFrames.count - 1, max(0, Int(wingAccum)))
+        let baseImg = baseFrames[idx]
+        let w = baseImg.width
+        let h = baseImg.height
+        guard w > 0, h > 0,
+              let ctx = CGContext(
+                  data: nil,
+                  width: w,
+                  height: h,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            layer?.contents = baseImg
+            return
+        }
+
+        ctx.interpolationQuality = .high
+        ctx.draw(baseImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let phase = Double(idx) / Double(max(1, baseFrames.count))
+        let bakedHoverY = (idx == 0) ? CGFloat(0.0) : CGFloat(-1.4 * sin(phase * 2.0 * .pi))
+        let blinkVal: CGFloat = blinkProgress >= 0.0
+            ? CGFloat(sin(min(1.0, max(0.0, blinkProgress)) * .pi))
+            : 0.0
+
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        Self.drawOwlEyes(
+            in: ctx,
+            leftCenter: CGPoint(x: 133.2, y: 121.4 + bakedHoverY),
+            rightCenter: CGPoint(x: 187.2, y: 121.8 + bakedHoverY),
+            radius: 17.1,
+            gazeX: curGazeX,
+            gazeY: curGazeY,
+            blink: blinkVal,
+            happy: curHappy
+        )
+        if showSparkles {
+            let sp = now * 0.95
+            let a1 = CGFloat(0.35 + 0.65 * (0.5 + 0.5 * sin(sp * 2.0 * .pi)))
+            let a2 = CGFloat(0.35 + 0.65 * (0.5 + 0.5 * sin((sp + 0.35) * 2.0 * .pi)))
+            let a3 = CGFloat(0.30 + 0.65 * (0.5 + 0.5 * sin((sp + 0.68) * 2.0 * .pi)))
+            Self.drawSparkle(in: ctx, center: CGPoint(x: 78, y: 58 + bakedHoverY * 0.5), size: 9.0 + 3.5 * a1, alpha: a1, warm: warmSparkles)
+            Self.drawSparkle(in: ctx, center: CGPoint(x: 242, y: 54 + bakedHoverY * 0.5), size: 10.0 + 4.0 * a2, alpha: a2, warm: warmSparkles)
+            Self.drawSparkle(in: ctx, center: CGPoint(x: 160, y: 36 + bakedHoverY * 0.5), size: 7.0 + 3.0 * a3, alpha: a3, warm: true)
+        }
+        ctx.restoreGState()
+
+        if let out = ctx.makeImage() {
+            layer?.contents = out
+        }
+    }
+
+    private static func drawSparkle(in ctx: CGContext, center: CGPoint, size: CGFloat, alpha: CGFloat, warm: Bool) {
+        guard alpha > 0.02, size > 0.5 else { return }
+        ctx.saveGState()
+        let glowR = size * 1.65
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let glowColor = warm
+            ? CGColor(red: 1.0, green: 0.92, blue: 0.65, alpha: alpha * 0.42)
+            : CGColor(red: 0.72, green: 0.80, blue: 1.0, alpha: alpha * 0.45)
+        if let grad = CGGradient(
+            colorsSpace: cs,
+            colors: [glowColor, CGColor(red: 1, green: 1, blue: 1, alpha: 0)] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            ctx.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: glowR, options: [])
+        }
+
+        let path = CGMutablePath()
+        let inner = size * 0.24
+        path.move(to: CGPoint(x: center.x, y: center.y - size))
+        path.addQuadCurve(to: CGPoint(x: center.x + size, y: center.y), control: CGPoint(x: center.x + inner, y: center.y - inner))
+        path.addQuadCurve(to: CGPoint(x: center.x, y: center.y + size), control: CGPoint(x: center.x + inner, y: center.y + inner))
+        path.addQuadCurve(to: CGPoint(x: center.x - size, y: center.y), control: CGPoint(x: center.x - inner, y: center.y + inner))
+        path.addQuadCurve(to: CGPoint(x: center.x, y: center.y - size), control: CGPoint(x: center.x - inner, y: center.y - inner))
+        path.closeSubpath()
+        ctx.addPath(path)
+        ctx.setFillColor(CGColor(red: 1.0, green: 0.99, blue: 0.94, alpha: alpha))
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    private static func drawOwlEyes(
+        in ctx: CGContext,
+        leftCenter: CGPoint,
+        rightCenter: CGPoint,
+        radius: CGFloat,
+        gazeX: CGFloat,
+        gazeY: CGFloat,
+        blink: CGFloat,
+        happy: CGFloat
+    ) {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        ctx.saveGState()
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+
+        for (eyeIndex, center) in [leftCenter, rightCenter].enumerated() {
+            let r = radius
+            let eyeRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+
+            let collarRect = eyeRect.insetBy(dx: -1.8, dy: -1.8)
+            ctx.saveGState()
+            ctx.addEllipse(in: collarRect)
+            ctx.setFillColor(CGColor(red: 0.86, green: 0.77, blue: 0.62, alpha: 0.95))
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            let recessRect = eyeRect.insetBy(dx: -0.7, dy: -0.7)
+            ctx.saveGState()
+            ctx.addEllipse(in: recessRect)
+            ctx.setFillColor(CGColor(red: 0.36, green: 0.23, blue: 0.14, alpha: 0.68))
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            if happy > 0.55 {
+                ctx.saveGState()
+                ctx.addEllipse(in: eyeRect)
+                ctx.clip()
+                let lidColors = [
+                    CGColor(red: 0.96, green: 0.90, blue: 0.78, alpha: 1.0),
+                    CGColor(red: 0.89, green: 0.80, blue: 0.65, alpha: 1.0),
+                    CGColor(red: 0.80, green: 0.69, blue: 0.53, alpha: 1.0),
+                ] as CFArray
+                if let lidGrad = CGGradient(colorsSpace: colorSpace, colors: lidColors, locations: [0.0, 0.74, 1.0]) {
+                    ctx.drawRadialGradient(
+                        lidGrad,
+                        startCenter: CGPoint(x: center.x, y: center.y - r * 0.25),
+                        startRadius: 0,
+                        endCenter: center,
+                        endRadius: r * 1.05,
+                        options: [.drawsAfterEndLocation]
+                    )
+                }
+                ctx.setFillColor(CGColor(red: 0.95, green: 0.66, blue: 0.60, alpha: 0.30))
+                ctx.fillEllipse(in: CGRect(x: center.x - r * 0.72, y: center.y + r * 0.12, width: r * 1.44, height: r * 0.70))
+
+                let path = CGMutablePath()
+                let arcW = r * 0.60
+                let arcY = center.y + r * 0.15
+                path.move(to: CGPoint(x: center.x - arcW, y: arcY))
+                path.addQuadCurve(
+                    to: CGPoint(x: center.x + arcW, y: arcY),
+                    control: CGPoint(x: center.x, y: center.y - r * 0.56)
+                )
+                ctx.addPath(path)
+                ctx.setStrokeColor(CGColor(red: 0.22, green: 0.12, blue: 0.07, alpha: 0.96))
+                ctx.setLineWidth(3.3)
+                ctx.setLineCap(.round)
+                ctx.strokePath()
+                ctx.restoreGState()
+                continue
+            }
+
+            ctx.saveGState()
+            ctx.addEllipse(in: eyeRect)
+            ctx.clip()
+
+            let scleraColors = [
+                CGColor(red: 0.99, green: 0.98, blue: 0.95, alpha: 1.0),
+                CGColor(red: 0.95, green: 0.92, blue: 0.86, alpha: 1.0),
+                CGColor(red: 0.80, green: 0.74, blue: 0.65, alpha: 1.0),
+            ] as CFArray
+            if let scleraGrad = CGGradient(colorsSpace: colorSpace, colors: scleraColors, locations: [0.0, 0.76, 1.0]) {
+                ctx.drawRadialGradient(
+                    scleraGrad,
+                    startCenter: CGPoint(x: center.x + gazeX * 2.0, y: center.y + gazeY * 2.0),
+                    startRadius: r * 0.1,
+                    endCenter: center,
+                    endRadius: r,
+                    options: [.drawsAfterEndLocation]
+                )
+            }
+
+            let maxShiftX = r * 0.34
+            let maxShiftY = r * 0.30
+            let convergence: CGFloat = (gazeY > 0.15) ? (eyeIndex == 0 ? 0.8 : -0.8) : 0.0
+            let irisCenter = CGPoint(
+                x: center.x + gazeX * maxShiftX + convergence,
+                y: center.y + gazeY * maxShiftY
+            )
+            let irisR = r * 0.74
+            let irisRect = CGRect(x: irisCenter.x - irisR, y: irisCenter.y - irisR, width: irisR * 2, height: irisR * 2)
+
+            ctx.setFillColor(CGColor(red: 0.16, green: 0.08, blue: 0.04, alpha: 1.0))
+            ctx.fillEllipse(in: irisRect)
+
+            ctx.saveGState()
+            ctx.addEllipse(in: irisRect.insetBy(dx: 1.1, dy: 1.1))
+            ctx.clip()
+            let irisColors = [
+                CGColor(red: 0.64, green: 0.38, blue: 0.17, alpha: 1.0),
+                CGColor(red: 0.39, green: 0.21, blue: 0.09, alpha: 1.0),
+                CGColor(red: 0.20, green: 0.10, blue: 0.05, alpha: 1.0),
+            ] as CFArray
+            if let irisGrad = CGGradient(colorsSpace: colorSpace, colors: irisColors, locations: [0.0, 0.56, 1.0]) {
+                ctx.drawRadialGradient(
+                    irisGrad,
+                    startCenter: CGPoint(x: irisCenter.x - gazeX * 1.2, y: irisCenter.y + irisR * 0.40),
+                    startRadius: irisR * 0.05,
+                    endCenter: irisCenter,
+                    endRadius: irisR,
+                    options: [.drawsAfterEndLocation]
+                )
+            }
+            ctx.restoreGState()
+
+            let pupilCenter = CGPoint(
+                x: irisCenter.x + gazeX * (r * 0.07),
+                y: irisCenter.y + gazeY * (r * 0.07)
+            )
+            let pupilR = irisR * 0.58
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.03, blue: 0.05, alpha: 1.0))
+            ctx.fillEllipse(in: CGRect(x: pupilCenter.x - pupilR, y: pupilCenter.y - pupilR, width: pupilR * 2, height: pupilR * 2))
+
+            let hl1Center = CGPoint(
+                x: irisCenter.x + irisR * 0.30 + gazeX * 0.9,
+                y: irisCenter.y - irisR * 0.30 + gazeY * 0.6
+            )
+            let hl1R = r * 0.195
+            ctx.setFillColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.97))
+            ctx.fillEllipse(in: CGRect(x: hl1Center.x - hl1R, y: hl1Center.y - hl1R, width: hl1R * 2, height: hl1R * 2))
+
+            let hl2Center = CGPoint(
+                x: irisCenter.x - irisR * 0.30 + gazeX * 0.5,
+                y: irisCenter.y + irisR * 0.32 + gazeY * 0.4
+            )
+            let hl2R = r * 0.085
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.98, blue: 0.95, alpha: 0.74))
+            ctx.fillEllipse(in: CGRect(x: hl2Center.x - hl2R, y: hl2Center.y - hl2R, width: hl2R * 2, height: hl2R * 2))
+
+            let shadowColors = [
+                CGColor(red: 0.18, green: 0.10, blue: 0.05, alpha: 0.32),
+                CGColor(red: 0.18, green: 0.10, blue: 0.05, alpha: 0.0),
+            ] as CFArray
+            if let shadowGrad = CGGradient(colorsSpace: colorSpace, colors: shadowColors, locations: [0.0, 1.0]) {
+                ctx.drawLinearGradient(
+                    shadowGrad,
+                    start: CGPoint(x: center.x, y: center.y - r),
+                    end: CGPoint(x: center.x, y: center.y - r * 0.45),
+                    options: []
+                )
+            }
+
+            if blink > 0.02 {
+                let lidBottomY = (center.y - r) + (r * 2.06) * min(1.0, blink)
+                let curveDip: CGFloat = r * 0.16 * sin(min(1.0, blink) * .pi * 0.5)
+
+                let lidPath = CGMutablePath()
+                lidPath.move(to: CGPoint(x: center.x - r * 1.15, y: center.y - r * 1.15))
+                lidPath.addLine(to: CGPoint(x: center.x + r * 1.15, y: center.y - r * 1.15))
+                lidPath.addLine(to: CGPoint(x: center.x + r * 1.15, y: lidBottomY))
+                lidPath.addQuadCurve(
+                    to: CGPoint(x: center.x - r * 1.15, y: lidBottomY),
+                    control: CGPoint(x: center.x, y: lidBottomY + curveDip)
+                )
+                lidPath.closeSubpath()
+
+                ctx.saveGState()
+                ctx.addPath(lidPath)
+                ctx.clip()
+                let lidColors = [
+                    CGColor(red: 0.95, green: 0.89, blue: 0.76, alpha: 1.0),
+                    CGColor(red: 0.86, green: 0.77, blue: 0.62, alpha: 1.0),
+                ] as CFArray
+                if let lidGrad = CGGradient(colorsSpace: colorSpace, colors: lidColors, locations: [0.0, 1.0]) {
+                    ctx.drawLinearGradient(
+                        lidGrad,
+                        start: CGPoint(x: center.x, y: center.y - r),
+                        end: CGPoint(x: center.x, y: center.y + r),
+                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                    )
+                }
+                ctx.restoreGState()
+
+                let lashPath = CGMutablePath()
+                lashPath.move(to: CGPoint(x: center.x - r * 0.96, y: lidBottomY))
+                lashPath.addQuadCurve(
+                    to: CGPoint(x: center.x + r * 0.96, y: lidBottomY),
+                    control: CGPoint(x: center.x, y: lidBottomY + curveDip)
+                )
+                ctx.addPath(lashPath)
+                ctx.setStrokeColor(CGColor(red: 0.25, green: 0.14, blue: 0.08, alpha: 0.86))
+                ctx.setLineWidth(2.1)
+                ctx.setLineCap(.round)
+                ctx.strokePath()
+            }
+
+            ctx.addEllipse(in: eyeRect.insetBy(dx: 0.35, dy: 0.35))
+            ctx.setStrokeColor(CGColor(red: 0.26, green: 0.16, blue: 0.09, alpha: 0.48))
+            ctx.setLineWidth(1.0)
+            ctx.strokePath()
+
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+    }
+
     deinit {
-        playbackToken = nil
+        renderTimer?.invalidate()
     }
 }
 
 struct AnimatedCompanionSprite: NSViewRepresentable {
-    let url: URL?
+    let baseURL: URL?
+    let mood: OwlMood
+    let typingGazeX: CGFloat
+    let blinkTrigger: Int
 
     func makeNSView(context: Context) -> CGAnimatedImageNSView {
         let view = CGAnimatedImageNSView()
-        view.configure(url: url)
+        view.configure(baseURL: baseURL, mood: mood, typingGazeX: typingGazeX, blinkTrigger: blinkTrigger)
         return view
     }
 
     func updateNSView(_ nsView: CGAnimatedImageNSView, context: Context) {
-        nsView.configure(url: url)
+        nsView.configure(baseURL: baseURL, mood: mood, typingGazeX: typingGazeX, blinkTrigger: blinkTrigger)
     }
 }
 
@@ -1455,7 +1951,37 @@ struct PromptInputRow: View {
     @ObservedObject var viewModel: CompanionViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
+            if !viewModel.clipboardPreview.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: viewModel.clipboardBadge == "Screenshot" ? "photo" : "doc.on.clipboard")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.64, green: 0.76, blue: 1.0))
+
+                    Text(viewModel.clipboardPreview)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.72))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if viewModel.canMuteCopiedApp && !viewModel.copiedSourceApp.isEmpty {
+                        Button(action: {
+                            viewModel.muteApp(viewModel.copiedSourceApp)
+                        }) {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.48))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Mute Tori in \(viewModel.copiedSourceApp)")
+                    }
+                }
+                .padding(.horizontal, 3)
+            }
+
             HStack(spacing: 7) {
                 Button(action: {
                     viewModel.toggleVoiceDictation()
@@ -1475,6 +2001,9 @@ struct PromptInputRow: View {
                 PromptNSTextField(
                     text: $viewModel.promptText,
                     focusTrigger: viewModel.promptFocusTrigger,
+                    placeholder: viewModel.promptPlaceholder,
+                    autoFocusOnMount: viewModel.promptAutoFocus,
+                    onFocus: { viewModel.notePromptFocused() },
                     onKeystroke: { viewModel.noteKeystroke() },
                     onSubmit: { viewModel.submitPrompt() },
                     onCancel: { viewModel.closePrompt() }
@@ -1512,54 +2041,15 @@ struct PromptInputRow: View {
                             .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.0)
                     )
             )
-
-            HStack(spacing: 6) {
-                Button(action: { viewModel.triggerSmartExplain() }) {
-                    Text("Explain")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.14))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
-                        .background(Capsule().fill(Color.white))
-                }
-                .buttonStyle(.plain)
-
-                Button(action: { viewModel.triggerSmartRemindMe() }) {
-                    Text("Remind me")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.95))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            Capsule().fill(Color(red: 0.44, green: 0.54, blue: 1.0).opacity(0.34))
-                        )
-                }
-                .buttonStyle(.plain)
-
-                Button(action: { viewModel.triggerExplainScreen() }) {
-                    Text("Screen")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.88))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(Capsule().fill(Color.white.opacity(0.11)))
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 4)
-
-                if !viewModel.clipboardPreview.isEmpty {
-                    Text(viewModel.clipboardPreview)
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.46))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(width: 336)
+        .onHover { hovering in
+            if hovering {
+                viewModel.cancelAutoCollapse()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(width: 348)
     }
 }
 
@@ -2101,24 +2591,25 @@ struct FloatingCompanionView: View {
                 Button(action: {
                     viewModel.togglePrompt()
                 }) {
-                    AnimatedCompanionSprite(url: animations.url(for: viewModel.owlMood))
-                        .frame(width: 108, height: 108)
-                        .allowsHitTesting(false)
-                        .scaleEffect(owlScale)
-                        .rotationEffect(.degrees(owlRotation))
-                        .offset(x: owlHorizontalOffset, y: owlVerticalOffset + viewModel.keystrokeBounce)
-                        .opacity(viewModel.isPaused && viewModel.owlMood == .idle ? 0.68 : 1.0)
-                        .shadow(
-                            color: owlGlowColor,
-                            radius: viewModel.owlMood == .idle ? 9 : 15,
-                            x: 0,
-                            y: 5
-                        )
-                        .frame(width: 112, height: 112)
-                        .contentShape(Circle())
+                    AnimatedCompanionSprite(
+                        baseURL: animations.idle,
+                        mood: viewModel.owlMood,
+                        typingGazeX: viewModel.typingGazeX,
+                        blinkTrigger: viewModel.blinkTrigger
+                    )
+                    .frame(width: 108, height: 108)
+                    .allowsHitTesting(false)
+                    .opacity(viewModel.isPaused && viewModel.owlMood == .idle ? 0.68 : 1.0)
+                    .shadow(
+                        color: owlGlowColor,
+                        radius: viewModel.owlMood == .idle ? 9 : 14,
+                        x: 0,
+                        y: 5
+                    )
+                    .frame(width: 112, height: 112)
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .animation(.spring(response: 0.26, dampingFraction: 0.72), value: viewModel.typingGazeProgress)
                 .transition(.scale(scale: 0.75).combined(with: .opacity))
                 .contextMenu { companionContextMenu }
                 .padding(.trailing, 4)
@@ -2132,45 +2623,6 @@ struct FloatingCompanionView: View {
         .padding(.horizontal, 8)
         .padding(.bottom, 12)
         .frame(width: 372, height: 336, alignment: .bottomTrailing)
-    }
-
-    private var owlScale: CGFloat {
-        switch viewModel.owlMood {
-        case .idle: return 1.0
-        case .typing: return 1.04
-        case .thinking: return 1.06
-        case .attentive: return 1.04
-        case .happy: return 1.10
-        }
-    }
-
-    private var owlRotation: Double {
-        switch viewModel.owlMood {
-        case .idle: return 0.0
-        case .typing: return viewModel.typingGazeProgress * 7.5
-        case .thinking: return 0.0
-        case .attentive: return 2.5
-        case .happy: return 0.0
-        }
-    }
-
-    private var owlHorizontalOffset: CGFloat {
-        switch viewModel.owlMood {
-        case .typing:
-            return CGFloat(viewModel.typingGazeProgress * 22.0)
-        default:
-            return 0.0
-        }
-    }
-
-    private var owlVerticalOffset: CGFloat {
-        switch viewModel.owlMood {
-        case .idle: return 0
-        case .typing: return 3
-        case .thinking: return -4
-        case .attentive: return 1
-        case .happy: return -6
-        }
     }
 
     private var owlGlowColor: Color {
@@ -2196,7 +2648,7 @@ struct FloatingCompanionView: View {
     }
 
     private var capsuleCornerRadius: CGFloat {
-        viewModel.isExpandedSurface ? 22 : 25
+        viewModel.isExpandedSurface ? 18 : 25
     }
 
     private var glassCapsule: some View {
@@ -2258,90 +2710,7 @@ struct FloatingCompanionView: View {
                 .buttonStyle(.plain)
             }
 
-        case .nudge(let nudge):
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    Text(nudge.subtitle.isEmpty ? nudge.title : nudge.subtitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.88))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if nudge.canMuteApp {
-                        Button(action: {
-                            viewModel.muteApp(nudge.sourceApp)
-                        }) {
-                            Image(systemName: "bell.slash")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.56))
-                                .frame(width: 20, height: 20)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Mute in \(nudge.sourceApp)")
-                    }
-
-                    Button(action: {
-                        viewModel.dismissNudge()
-                    }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.55))
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                HStack(spacing: 6) {
-                    ForEach(Array(nudge.microActions.enumerated()), id: \.element.id) { idx, act in
-                        Button(action: {
-                            viewModel.runNudgeAction(act, nudge: nudge)
-                        }) {
-                            Text(act.label)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(
-                                    idx == 0
-                                        ? Color(red: 0.08, green: 0.09, blue: 0.13)
-                                        : Color.white.opacity(0.95)
-                                )
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 4.5)
-                                .background(
-                                    Capsule().fill(
-                                        idx == 0
-                                            ? Color.white
-                                            : Color(red: 0.44, green: 0.54, blue: 1.0).opacity(0.36)
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button(action: {
-                        viewModel.openPrompt()
-                    }) {
-                        Text("Ask")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.90))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 4.5)
-                            .background(Capsule().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 0)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .frame(width: 316)
-            .onHover { hovering in
-                if hovering {
-                    viewModel.cancelAutoCollapse()
-                }
-            }
-
-        case .prompt:
+        case .nudge, .prompt:
             PromptInputRow(viewModel: viewModel)
 
         case .thinking(let subtitle):
@@ -2771,6 +3140,11 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             p.makeKeyAndOrderFront(nil)
         }
+        viewModel.onPassivePromptShown = { [weak self] in
+            guard let self = self, let p = self.panel else { return }
+            self.captureFrontmostAppIfExternal()
+            p.orderFrontRegardless()
+        }
         viewModel.onPromptExited = { [weak self] in
             guard let self = self, let p = self.panel else { return }
             p.makeFirstResponder(nil)
@@ -3150,6 +3524,27 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
     private func startWatcherDaemon(sockPath: String) {
         guard let cli = resolveClipAgentCLI() else { return }
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+
+        // Terminate any lingering orphan watcher PID (including legacy ~/.clipagent) and unlink stale socket
+        // BEFORE starting IPC client so CompanionSocketClient only ever connects to the fresh watcher daemon!
+        var pidFiles: [URL] = [stateDir.appendingPathComponent("watcher.pid")]
+        let defaultToriDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tori")
+        if stateDir.standardizedFileURL == defaultToriDir.standardizedFileURL {
+            pidFiles.append(
+                FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(".clipagent")
+                    .appendingPathComponent("watcher.pid")
+            )
+        }
+        for pidURL in pidFiles {
+            if let pidText = try? String(contentsOf: pidURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let oldPid = Int32(pidText),
+               oldPid > 1 {
+                Darwin.kill(oldPid, SIGTERM)
+            }
+        }
+        try? FileManager.default.removeItem(atPath: sockPath)
+
         let logURL = stateDir.appendingPathComponent("companion-watch.log")
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let logHandle = try? FileHandle(forWritingTo: logURL)
@@ -3161,6 +3556,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
             "watch",
             "--ask-first",
             "--companion-sock", sockPath,
+            "--parent-pid", "\(ProcessInfo.processInfo.processIdentifier)",
             "--state-dir", stateDir.path,
         ]
         if let lh = logHandle {
@@ -3188,7 +3584,7 @@ struct CompanionCLIOptions {
     var selfTest: Bool = false
     var noSpawn: Bool = false
     var hasExplicitStateDir: Bool = false
-    var stateDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".clipagent")
+    var stateDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tori")
     var clipagentBin: String? = nil
 
     static func parse(_ args: [String]) -> CompanionCLIOptions {
@@ -3384,12 +3780,26 @@ if cliOpts.selfTest {
             "source_app": "Chrome",
             "title": "Copied in Chrome",
             "subtitle": "Kubernetes",
-            "micro_actions": [["id": "explain", "label": "Explain", "kind": "prompt", "instruction": "Explain"]],
+            "can_mute_app": true,
+            "micro_actions": [],
         ])
-        guard case .nudge = vm.mode else {
-            fputs("Expected .nudge on copy nudge event\n", stderr)
+        guard case .prompt = vm.mode,
+              !vm.promptAutoFocus,
+              vm.clipboardPreview == "Kubernetes",
+              vm.owlMood == .typing else {
+            fputs("Expected copy event to open non-intrusive Ask bar (.prompt) with eye-tracking mood\n", stderr)
             exit(1)
         }
+        // Verify typing eye-tracking moves left-to-right smoothly across characters
+        vm.promptText = ""
+        let gazeStart = vm.typingGazeX
+        vm.promptText = "Explain how Kubernetes schedules pods"
+        let gazeEnd = vm.typingGazeX
+        guard gazeStart < -0.5, gazeEnd > 0.5 else {
+            fputs("Expected typingGazeX to sweep left-to-right (\(gazeStart) -> \(gazeEnd))\n", stderr)
+            exit(1)
+        }
+        vm.promptText = ""
 
         vm.handleServerEvent([
             "type": "done",
