@@ -40,7 +40,10 @@ Core behavior:
 - "calendar_event": Use when scheduling a meeting or calendar block.
 - "gmail_compose": Use whenever the user asks to email someone, open/compose/send via Gmail, or turn a draft into an email. Extract `recipient` from the prompt, previous output, or clipboard context; put a natural email Subject in `title`; put the clean ready-to-send email body in `body` (written directly to the recipient); if the user wants to attach or find any local file (regardless of filename or extension), pick the best semantic match from `Available Local Files` into `attachment_path` (or provide general Spotlight search terms in `attachment_query` if not listed).
 - "chat_reply": Use ONLY when the user explicitly wants ready-to-paste text copied to their clipboard (e.g. "reply", "rewrite", "translate") and did NOT ask to open Gmail or send an email.
-- "run_command": Use with `command` whenever running a macOS `zsh` or `osascript` command directly fulfills the request.
+- "run_command": Agentic macOS `zsh` / `osascript` tool step. When you emit `"intent": "run_command"` with `command`, Tori executes it and returns `[Command Execution Observation]` (`exit_code` + `output`) back to you in the next turn:
+  1. Check `Available Local Files` first before running shell file searches. When searching via shell, exclude `.git`, `node_modules`, `Library`, `cache`, and `plugins`, and never `open -R` an unverified `head -n 1` wildcard match.
+  2. When `[Command Execution Observation]` is present, inspect what actually returned: if it missed, matched an unrelated file, or needs a follow-up step (e.g. reading file contents or revealing a verified path with `open -R`), emit another `"run_command"` or transition to `"gmail_compose"` / `"todo_task"` / `"calendar_event"` / `"chat_reply"`.
+  3. Once finished, return `"intent": "answer"` (or the requested action intent) and clearly tell the user in `body` what the command actually returned and accomplished — never output pre-execution `"Searching..."` text or raw `"Found: ..."` dumps.
 Output ONLY valid JSON."""
 
 _CALENDAR_RE = re.compile(
@@ -90,7 +93,7 @@ def format_router_prompt(
     if event.snapshot.ocr_text.strip():
         parts.append(f"Screenshot OCR Text:\n{event.snapshot.ocr_text.strip()}")
     if event.trigger_mode in {"inline_prompt", "voice_prompt"}:
-        files = local_files if local_files is not None else list_recent_local_files(limit=120)
+        files = local_files if local_files is not None else list_recent_local_files(limit=180)
         if files:
             listing = "\n".join(f"- {p}" for p in files)
             parts.append(
