@@ -61,6 +61,11 @@ class CompanionBinaryTests(unittest.TestCase):
             "Snip Screen Region",
             "clear_session",
             "ToriUseBundledRuntime",
+            "AIConfigView",
+            "NSStatusBar",
+            "AI Model & API Key",
+            "update_ai_config",
+            "populateStatusMenu",
             "Pause Tori",
             "Quit Tori",
         ):

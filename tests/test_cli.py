@@ -11,10 +11,19 @@ from clipagent.env import load_dotenv_file
 
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
+        import os
+
+        self._saved_gemini_key = os.environ.get("GEMINI_API_KEY")
         self._tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self._tmp.name)
 
     def tearDown(self) -> None:
+        import os
+
+        if self._saved_gemini_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = self._saved_gemini_key
         self._tmp.cleanup()
 
     def _run_cli(self, argv: list[str]) -> tuple[int, str]:
@@ -115,6 +124,32 @@ class CliTests(unittest.TestCase):
         self.assertEqual(ro_code, 0)
         self.assertFalse((empty_dir / "settings.json").exists())
         self.assertFalse(json.loads(ro_out)["paused"])
+
+        ai_code, ai_out = self._run_cli(
+            [
+                "settings",
+                "--backend",
+                "gemini",
+                "--model",
+                "gemini-2.5-flash",
+                "--api-key",
+                "AIzaSyCliKey11223344",
+                "--state-dir",
+                str(self.state_dir),
+            ]
+        )
+        self.assertEqual(ai_code, 0)
+        ai_payload = json.loads(ai_out)
+        self.assertEqual(ai_payload["preferred_backend"], "gemini")
+        self.assertEqual(ai_payload["preferred_model"], "gemini-2.5-flash")
+        self.assertEqual(ai_payload["api_key_hint"], "AIza••••3344")
+        self.assertIn('GEMINI_API_KEY="AIzaSyCliKey11223344"', (self.state_dir / ".env").read_text(encoding="utf-8"))
+
+        clr_code, clr_out = self._run_cli(
+            ["settings", "--clear-api-key", "--state-dir", str(self.state_dir)]
+        )
+        self.assertEqual(clr_code, 0)
+        self.assertNotIn("api_key_hint", json.loads(clr_out))
 
     def test_dotenv_loader_populates_missing_env_without_overriding_existing_vars(self) -> None:
         env_path = self.state_dir / ".env"

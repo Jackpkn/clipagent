@@ -7,11 +7,14 @@ from typing import Any
 
 DEFAULT_STATE_DIR_STR = "~/.tori"
 VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
+VALID_BACKENDS = frozenset({"auto", "vertex", "gemini", "ollama", "rules"})
 
 DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "paused": False,
     "calendar_target": "apple-calendar",
     "ignored_apps": [],
+    "preferred_backend": "auto",
+    "preferred_model": "",
 }
 
 
@@ -68,6 +71,12 @@ def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
                 base["ignored_apps"] = sorted(
                     {str(a).strip() for a in raw_ignored if str(a).strip()}
                 )
+            pref_b = str(raw.get("preferred_backend") or "").strip().lower()
+            if pref_b in VALID_BACKENDS:
+                base["preferred_backend"] = pref_b
+            pref_m = str(raw.get("preferred_model") or "").strip()
+            if pref_m:
+                base["preferred_model"] = pref_m
     except Exception:
         pass
     return base
@@ -82,6 +91,8 @@ def save_user_settings(
     ignore_app: str | None = None,
     unignore_app: str | None = None,
     clear_ignored_apps: bool = False,
+    preferred_backend: str | None = None,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
     root = (state_dir or default_state_dir()).expanduser()
     migrate_legacy_state_dir_if_needed(root)
@@ -90,6 +101,11 @@ def save_user_settings(
         current["paused"] = bool(paused)
     if calendar_target and calendar_target.lower() in VALID_CALENDAR_TARGETS:
         current["calendar_target"] = calendar_target.lower()
+    if preferred_backend is not None:
+        cand = preferred_backend.strip().lower()
+        current["preferred_backend"] = cand if cand in VALID_BACKENDS else "auto"
+    if preferred_model is not None:
+        current["preferred_model"] = preferred_model.strip()
 
     apps_set = {str(a).strip() for a in current.get("ignored_apps", []) if str(a).strip()}
     if clear_ignored_apps:

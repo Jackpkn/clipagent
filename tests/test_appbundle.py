@@ -75,7 +75,7 @@ class CompanionAppBundleTests(unittest.TestCase):
             self.assertIn("COMPANION_REBUILT_OK", proc.stdout)
 
     def test_tori_package_autostart_plist_and_icns_generation(self) -> None:
-        self.assertEqual(tori.__version__, "1.1.0")
+        self.assertEqual(tori.__version__, "1.2.0")
         self.assertTrue(callable(tori.cli.main))
 
         repo_root = Path(__file__).resolve().parents[1]

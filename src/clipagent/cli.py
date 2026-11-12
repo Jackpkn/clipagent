@@ -35,7 +35,7 @@ from clipagent.companion_ipc import (
     resume_pending_command,
     run_inline_prompt,
 )
-from clipagent.env import load_project_env
+from clipagent.env import load_dotenv_file, load_project_env, mask_api_key, upsert_dotenv_vars
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import ActionResult, ClipboardSnapshot, EnrichedEvent, RouteDecision
 from clipagent.router import (
@@ -108,6 +108,8 @@ def _resolve_runtime_settings(
         "calendar_target": cal_t,
         "paused": bool(cfg["paused"]),
         "ignored_apps": list(cfg.get("ignored_apps", [])),
+        "preferred_backend": str(cfg.get("preferred_backend") or "auto"),
+        "preferred_model": str(cfg.get("preferred_model") or ""),
     }
 
 
@@ -284,6 +286,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
 
     state_dir = Path(args.state_dir).expanduser()
     migrate_legacy_state_dir_if_needed(state_dir)
+    load_dotenv_file(state_dir / ".env")
     pid_file = _claim_watcher_pid_file(state_dir)
     my_pid_str = str(os.getpid())
     parent_pid = getattr(args, "parent_pid", None)
@@ -293,20 +296,36 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     last_seen_settings_mtime = _settings_mtime(state_dir)
     cmd_queue: queue.Queue[dict[str, Any]] = queue.Queue()
     ipc: CompanionIPCServer | None = None
+
+    def _effective_router_params(runtime_cfg: dict[str, Any]) -> tuple[str, str | None, str]:
+        eff_backend = (
+            args.backend
+            if args.backend and args.backend != "auto"
+            else (runtime_cfg.get("preferred_backend") or "auto")
+        )
+        pref_model = str(runtime_cfg.get("preferred_model") or "").strip()
+        eff_model = args.model or pref_model or None
+        eff_ollama = pref_model if (eff_backend == "ollama" and pref_model) else args.ollama_model
+        return eff_backend, eff_model, eff_ollama
+
+    def _build_active_router(runtime_cfg: dict[str, Any]) -> IntentRouter:
+        eff_b, eff_m, eff_o = _effective_router_params(runtime_cfg)
+        return IntentRouter(backend=select_backend(eff_b, model=eff_m, ollama_model=eff_o))
+
+    def _active_model_display(runtime_cfg: dict[str, Any], active_router: IntentRouter) -> str:
+        _, eff_m, eff_o = _effective_router_params(runtime_cfg)
+        if active_router.backend_name == "ollama":
+            return eff_o
+        return eff_m or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+
+    router = _build_active_router(rt)
+
     if getattr(args, "companion_sock", None):
         ipc = CompanionIPCServer(
             Path(args.companion_sock).expanduser(),
             on_command=cmd_queue.put,
         )
         ipc.start()
-        ipc.broadcast(
-            {
-                "type": "status",
-                "paused": rt["paused"],
-                "muted_apps": rt["ignored_apps"],
-                "autostart": is_autostart_enabled(),
-            }
-        )
 
     probe = MacOSPasteboardProbe()
     tracker = ClipboardTracker(probe=probe, double_copy=args.double_copy, image_single_copy=True)
@@ -324,16 +343,24 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
     )
 
-    def _broadcast_status(*, paused: bool, muted_apps: list[str]) -> None:
+    def _broadcast_status(*, paused: bool, muted_apps: list[str], runtime_cfg: dict[str, Any] | None = None) -> None:
         if ipc is not None:
+            cfg_now = runtime_cfg or _resolve_runtime_settings(state_dir, args.calendar_target)
             ipc.broadcast(
                 {
                     "type": "status",
                     "paused": bool(paused),
                     "muted_apps": list(muted_apps),
                     "autostart": is_autostart_enabled(),
+                    "backend": router.backend_name,
+                    "preferred_backend": str(cfg_now.get("preferred_backend") or "auto"),
+                    "preferred_model": str(cfg_now.get("preferred_model") or ""),
+                    "model": _active_model_display(cfg_now, router),
+                    "api_key_hint": mask_api_key(os.environ.get("GEMINI_API_KEY", "")),
                 }
             )
+
+    _broadcast_status(paused=bool(rt["paused"]), muted_apps=list(rt["ignored_apps"]), runtime_cfg=rt)
 
     def _emit_thinking(subtitle: str) -> None:
         if ipc is not None:
@@ -371,9 +398,6 @@ async def _watch_loop(args: argparse.Namespace) -> int:
             session_memory.start_fresh(instruction_text, reply_text)
 
     try:
-        router = IntentRouter(
-            backend=select_backend(args.backend, model=args.model, ollama_model=args.ollama_model)
-        )
         if on_demand:
             mode_desc = "silent on-demand mode"
         elif ask_first:
@@ -382,7 +406,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
             mode_desc = "double Cmd+C + screenshots" if args.double_copy else "every Cmd+C + screenshots"
         print(
             f"Tori watching macOS clipboard ({mode_desc}, backend={router.backend_name}, "
-            f"model={args.model or os.environ.get('GEMINI_MODEL') or DEFAULT_GEMINI_MODEL}, "
+            f"model={_active_model_display(rt, router)}, "
             f"calendar={rt['calendar_target']}, dry_run={args.dry_run}). Press Ctrl+C to stop."
         )
 
@@ -401,10 +425,16 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                 cur_mtime = _settings_mtime(state_dir)
                 if cur_mtime != last_seen_settings_mtime:
                     last_seen_settings_mtime = cur_mtime
+                    load_dotenv_file(state_dir / ".env")
                     synced = _resolve_runtime_settings(state_dir, args.calendar_target)
                     gatekeeper.set_custom_ignored_apps(synced["ignored_apps"])
                     executor.set_targets(calendar_target=synced["calendar_target"])
-                    _broadcast_status(paused=bool(synced["paused"]), muted_apps=list(synced["ignored_apps"]))
+                    router = _build_active_router(synced)
+                    _broadcast_status(
+                        paused=bool(synced["paused"]),
+                        muted_apps=list(synced["ignored_apps"]),
+                        runtime_cfg=synced,
+                    )
 
             while not cmd_queue.empty():
                 try:
@@ -414,10 +444,49 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                 cmd_type = str(cmd.get("type") or "")
                 if cmd_type == "reload_settings":
                     last_seen_settings_mtime = _settings_mtime(state_dir)
+                    load_dotenv_file(state_dir / ".env")
                     synced = _resolve_runtime_settings(state_dir, args.calendar_target)
                     gatekeeper.set_custom_ignored_apps(synced["ignored_apps"])
                     executor.set_targets(calendar_target=synced["calendar_target"])
-                    _broadcast_status(paused=bool(synced["paused"]), muted_apps=list(synced["ignored_apps"]))
+                    router = _build_active_router(synced)
+                    _broadcast_status(
+                        paused=bool(synced["paused"]),
+                        muted_apps=list(synced["ignored_apps"]),
+                        runtime_cfg=synced,
+                    )
+                elif cmd_type == "update_ai_config":
+                    new_backend = str(cmd.get("backend") or "auto").strip().lower()
+                    new_model = str(cmd.get("model") or "").strip()
+                    raw_key = str(cmd.get("api_key") or "").strip()
+                    clear_key = bool(cmd.get("clear_api_key"))
+                    if clear_key:
+                        upsert_dotenv_vars(state_dir / ".env", {"GEMINI_API_KEY": None}, environ=os.environ)
+                    elif raw_key:
+                        upsert_dotenv_vars(state_dir / ".env", {"GEMINI_API_KEY": raw_key}, environ=os.environ)
+                    save_user_settings(
+                        state_dir,
+                        preferred_backend=new_backend,
+                        preferred_model=new_model,
+                    )
+                    last_seen_settings_mtime = _settings_mtime(state_dir)
+                    synced = _resolve_runtime_settings(state_dir, args.calendar_target)
+                    router = _build_active_router(synced)
+                    _broadcast_status(
+                        paused=bool(synced["paused"]),
+                        muted_apps=list(synced["ignored_apps"]),
+                        runtime_cfg=synced,
+                    )
+                    if ipc is not None:
+                        ipc.broadcast(
+                            {
+                                "type": "done",
+                                "status": "info",
+                                "title": "AI Model Updated",
+                                "subtitle": f"Active: {router.backend_name} · {_active_model_display(synced, router)}"[:72],
+                                "body": "",
+                                "can_undo": False,
+                            }
+                        )
                 elif cmd_type == "toggle_pause":
                     cur = load_user_settings(state_dir)
                     updated = save_user_settings(state_dir, paused=not bool(cur["paused"]))
@@ -743,8 +812,12 @@ def build_parser() -> argparse.ArgumentParser:
     undo.add_argument("--no-macos", action="store_true")
     undo.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
 
-    settings = sub.add_parser("settings", help="Configure calendar target, muted apps, and pause state")
+    settings = sub.add_parser("settings", help="Configure AI model/key, calendar target, muted apps, and pause state")
     settings.add_argument("--calendar-target", choices=["apple-calendar", "gcal", "both"], default=None)
+    settings.add_argument("--backend", choices=["auto", "vertex", "gemini", "ollama", "rules"], default=None)
+    settings.add_argument("--model", default=None)
+    settings.add_argument("--api-key", default=None)
+    settings.add_argument("--clear-api-key", action="store_true")
     settings.add_argument("--ignore-app", default=None)
     settings.add_argument("--unignore-app", default=None)
     settings.add_argument("--clear-ignored-apps", action="store_true")
@@ -894,23 +967,45 @@ def main(argv: list[str] | None = None) -> int:
             [
                 paused_val is not None,
                 args.calendar_target is not None,
+                args.backend is not None,
+                args.model is not None,
+                args.api_key is not None,
+                bool(args.clear_api_key),
                 args.ignore_app is not None,
                 args.unignore_app is not None,
                 bool(args.clear_ignored_apps),
             ]
         )
         if not has_mutations:
-            current = load_user_settings(state_dir)
+            current = dict(load_user_settings(state_dir))
+            local_env: dict[str, str] = {}
+            load_dotenv_file(state_dir / ".env", environ=local_env)
+            hint = mask_api_key(local_env.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY", ""))
+            if hint:
+                current["api_key_hint"] = hint
             print(json.dumps(current, indent=2))
             return 0
-        updated = save_user_settings(
-            state_dir,
-            paused=paused_val,
-            calendar_target=args.calendar_target,
-            ignore_app=args.ignore_app,
-            unignore_app=args.unignore_app,
-            clear_ignored_apps=bool(args.clear_ignored_apps),
+        if args.clear_api_key:
+            upsert_dotenv_vars(state_dir / ".env", {"GEMINI_API_KEY": None}, environ=os.environ)
+        elif args.api_key is not None and args.api_key.strip():
+            upsert_dotenv_vars(state_dir / ".env", {"GEMINI_API_KEY": args.api_key.strip()}, environ=os.environ)
+        updated = dict(
+            save_user_settings(
+                state_dir,
+                paused=paused_val,
+                calendar_target=args.calendar_target,
+                preferred_backend=args.backend,
+                preferred_model=args.model,
+                ignore_app=args.ignore_app,
+                unignore_app=args.unignore_app,
+                clear_ignored_apps=bool(args.clear_ignored_apps),
+            )
         )
+        local_env = {}
+        load_dotenv_file(state_dir / ".env", environ=local_env)
+        hint = mask_api_key(local_env.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY", ""))
+        if hint:
+            updated["api_key_hint"] = hint
         _notify_running_watcher_settings_changed(state_dir)
         print(json.dumps(updated, indent=2))
         return 0

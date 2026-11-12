@@ -671,6 +671,16 @@ final class CompanionViewModel: ObservableObject {
     @Published var isStreamingOutput: Bool = false
     @Published var isReaderWide: Bool = false
     @Published var happyPulse: Bool = false
+    @Published var activeBackend: String = "auto"
+    @Published var preferredBackend: String = "auto"
+    @Published var preferredModel: String = ""
+    @Published var activeModel: String = "gemini-4-argon"
+    @Published var apiKeyHint: String = ""
+    @Published var isAIConfigVisible: Bool = false
+    @Published var draftBackend: String = "auto"
+    @Published var draftModel: String = ""
+    @Published var draftApiKey: String = ""
+    @Published var draftClearApiKey: Bool = false
     let voiceController = VoiceDictationController()
 
     var sendCommand: (([String: Any]) -> Void)?
@@ -686,6 +696,7 @@ final class CompanionViewModel: ObservableObject {
     var onReaderVisibilityChanged: ((Bool) -> Void)?
     var onToggleReaderZoom: (() -> Void)?
     var onRequestRegionSnip: (() -> Void)?
+    var onAIConfigVisibilityChanged: ((Bool) -> Void)?
     var onQuitRequested: (() -> Void)?
 
     private var autoCollapseTask: Task<Void, Never>?
@@ -1156,6 +1167,43 @@ final class CompanionViewModel: ObservableObject {
         onToggleOwlPersisted?(showOwl)
     }
 
+    func openAIConfig() {
+        draftBackend = preferredBackend.isEmpty ? "auto" : preferredBackend
+        draftModel = preferredModel
+        draftApiKey = ""
+        draftClearApiKey = false
+        isAIConfigVisible = true
+        onAIConfigVisibilityChanged?(true)
+    }
+
+    func closeAIConfig() {
+        isAIConfigVisible = false
+        draftApiKey = ""
+        draftClearApiKey = false
+        onAIConfigVisibilityChanged?(false)
+    }
+
+    func saveAIConfig() {
+        let cleanBackend = draftBackend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let finalBackend = cleanBackend.isEmpty ? "auto" : cleanBackend
+        let cleanModel = draftModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = draftApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredBackend = finalBackend
+        preferredModel = cleanModel
+        var payload: [String: Any] = [
+            "type": "update_ai_config",
+            "backend": finalBackend,
+            "model": cleanModel,
+            "clear_api_key": draftClearApiKey,
+        ]
+        if !cleanKey.isEmpty {
+            payload["api_key"] = cleanKey
+            payload["clear_api_key"] = false
+        }
+        sendCommand?(payload)
+        closeAIConfig()
+    }
+
     private func pulseOwlHappyBriefly() {
         happyPulseTask?.cancel()
         withAnimation(.spring(response: 0.30, dampingFraction: 0.76)) {
@@ -1184,6 +1232,21 @@ final class CompanionViewModel: ObservableObject {
             }
             if let auto = msg["autostart"] as? Bool {
                 launchAtLogin = auto
+            }
+            if let backend = msg["backend"] as? String, !backend.isEmpty {
+                activeBackend = backend
+            }
+            if let prefBackend = msg["preferred_backend"] as? String, !prefBackend.isEmpty {
+                preferredBackend = prefBackend
+            }
+            if let prefModel = msg["preferred_model"] as? String {
+                preferredModel = prefModel
+            }
+            if let modelName = msg["model"] as? String, !modelName.isEmpty {
+                activeModel = modelName
+            }
+            if let hint = msg["api_key_hint"] as? String {
+                apiKeyHint = hint
             }
         case "nudge":
             let srcApp = (msg["source_app"] as? String) ?? "macOS"
@@ -3000,6 +3063,9 @@ struct FloatingCompanionView: View {
             }
         }
         Divider()
+        Button("AI Model & API Key…") {
+            viewModel.openAIConfig()
+        }
         Button("Undo Last Action") {
             viewModel.triggerUndo()
         }
@@ -3013,6 +3079,395 @@ struct FloatingCompanionView: View {
         Button("Quit Tori") {
             viewModel.onQuitRequested?()
         }
+    }
+}
+
+// MARK: - Zero-Terminal In-App AI Model & API Key Sheet
+
+final class FirstMouseSecureTextField: NSSecureTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        super.mouseDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self) { return true }
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+struct PlainConfigTextField: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: PlainConfigTextField
+        var lastPlaceholder: String
+
+        init(_ parent: PlainConfigTextField) {
+            self.parent = parent
+            self.lastPlaceholder = parent.placeholder
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            parent.text = tf.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                parent.onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onCancel()
+                return true
+            }
+            return false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    private func styledPlaceholder(_ value: String) -> NSAttributedString {
+        NSAttributedString(
+            string: value,
+            attributes: [
+                .foregroundColor: NSColor.white.withAlphaComponent(0.42),
+                .font: NSFont.monospacedSystemFont(ofSize: 12.0, weight: .regular),
+            ]
+        )
+    }
+
+    func makeNSView(context: Context) -> FirstMouseTextField {
+        let tf = FirstMouseTextField()
+        tf.autoFocusOnMount = false
+        tf.isBordered = false
+        tf.drawsBackground = false
+        tf.focusRingType = .none
+        tf.isEditable = true
+        tf.isSelectable = true
+        tf.font = .monospacedSystemFont(ofSize: 12.0, weight: .regular)
+        tf.textColor = NSColor.white.withAlphaComponent(0.95)
+        tf.cell?.usesSingleLineMode = true
+        tf.cell?.wraps = false
+        tf.cell?.isScrollable = true
+        tf.placeholderAttributedString = styledPlaceholder(placeholder)
+        tf.delegate = context.coordinator
+        return tf
+    }
+
+    func updateNSView(_ nsView: FirstMouseTextField, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.lastPlaceholder != placeholder {
+            context.coordinator.lastPlaceholder = placeholder
+            nsView.placeholderAttributedString = styledPlaceholder(placeholder)
+        }
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+    }
+}
+
+struct SecureConfigTextField: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: SecureConfigTextField
+        var lastPlaceholder: String
+
+        init(_ parent: SecureConfigTextField) {
+            self.parent = parent
+            self.lastPlaceholder = parent.placeholder
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let tf = obj.object as? NSTextField else { return }
+            parent.text = tf.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                parent.onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onCancel()
+                return true
+            }
+            return false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    private func styledPlaceholder(_ value: String) -> NSAttributedString {
+        NSAttributedString(
+            string: value,
+            attributes: [
+                .foregroundColor: NSColor.white.withAlphaComponent(0.42),
+                .font: NSFont.monospacedSystemFont(ofSize: 12.0, weight: .regular),
+            ]
+        )
+    }
+
+    func makeNSView(context: Context) -> FirstMouseSecureTextField {
+        let tf = FirstMouseSecureTextField()
+        tf.isBordered = false
+        tf.drawsBackground = false
+        tf.focusRingType = .none
+        tf.isEditable = true
+        tf.isSelectable = true
+        tf.font = .monospacedSystemFont(ofSize: 12.0, weight: .regular)
+        tf.textColor = NSColor.white.withAlphaComponent(0.95)
+        tf.cell?.usesSingleLineMode = true
+        tf.cell?.wraps = false
+        tf.cell?.isScrollable = true
+        tf.placeholderAttributedString = styledPlaceholder(placeholder)
+        tf.delegate = context.coordinator
+        return tf
+    }
+
+    func updateNSView(_ nsView: FirstMouseSecureTextField, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.lastPlaceholder != placeholder {
+            context.coordinator.lastPlaceholder = placeholder
+            nsView.placeholderAttributedString = styledPlaceholder(placeholder)
+        }
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+    }
+}
+
+struct AIConfigView: View {
+    @ObservedObject var viewModel: CompanionViewModel
+
+    private let backendChoices: [(id: String, label: String)] = [
+        ("auto", "Auto"),
+        ("vertex", "Vertex AI"),
+        ("gemini", "Gemini Key"),
+        ("ollama", "Ollama"),
+    ]
+
+    private var apiKeyPlaceholder: String {
+        if viewModel.draftClearApiKey {
+            return "Saved key will be cleared on Save"
+        }
+        if !viewModel.apiKeyHint.isEmpty {
+            return "Saved (\(viewModel.apiKeyHint)) — paste new key to replace"
+        }
+        return "Paste GEMINI_API_KEY (saved in ~/.tori/.env)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ZStack {
+                WindowDragHandle()
+                    .frame(height: 28)
+
+                HStack(spacing: 8) {
+                    Image(systemName: "cpu.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.56, green: 0.76, blue: 1.0))
+
+                    Text("AI Model & API Key")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.96))
+
+                    Spacer(minLength: 6)
+
+                    Text("\(viewModel.activeBackend) · \(viewModel.activeModel)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(red: 0.62, green: 0.88, blue: 0.78))
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+
+                    Button(action: { viewModel.closeAIConfig() }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.58))
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(Color.white.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Close (Esc)")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("AI Backend")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.68))
+
+                HStack(spacing: 6) {
+                    ForEach(backendChoices, id: \.id) { item in
+                        let selected = viewModel.draftBackend == item.id
+                        Button(action: {
+                            viewModel.draftBackend = item.id
+                        }) {
+                            Text(item.label)
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.white : Color.white.opacity(0.68))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(
+                                            selected
+                                                ? Color(red: 0.34, green: 0.54, blue: 0.96).opacity(0.85)
+                                                : Color.white.opacity(0.08)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Model Override (optional)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.68))
+
+                PlainConfigTextField(
+                    text: $viewModel.draftModel,
+                    placeholder: "Default (e.g. gemini-2.5-flash, gemini-4-argon, gemma4:26b)",
+                    onSubmit: { viewModel.saveAIConfig() },
+                    onCancel: { viewModel.closeAIConfig() }
+                )
+                .frame(height: 20)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.black.opacity(0.38))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.0)
+                        )
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Gemini API Key")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.68))
+
+                    Spacer()
+
+                    if !viewModel.apiKeyHint.isEmpty {
+                        Button(action: {
+                            viewModel.draftClearApiKey.toggle()
+                            if viewModel.draftClearApiKey {
+                                viewModel.draftApiKey = ""
+                            }
+                        }) {
+                            Text(viewModel.draftClearApiKey ? "Keep Saved Key" : "Clear Key")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(
+                                    viewModel.draftClearApiKey
+                                        ? Color(red: 1.0, green: 0.62, blue: 0.52)
+                                        : Color.white.opacity(0.62)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                SecureConfigTextField(
+                    text: $viewModel.draftApiKey,
+                    placeholder: apiKeyPlaceholder,
+                    onSubmit: { viewModel.saveAIConfig() },
+                    onCancel: { viewModel.closeAIConfig() }
+                )
+                .frame(height: 20)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.black.opacity(0.38))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.0)
+                        )
+                )
+            }
+
+            HStack(spacing: 8) {
+                Text("Saved locally (0600) in ~/.tori/.env · Applied live")
+                    .font(.system(size: 10.5, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.46))
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Button(action: { viewModel.closeAIConfig() }) {
+                    Text("Cancel")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { viewModel.saveAIConfig() }) {
+                    Text("Save")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.34, green: 0.56, blue: 0.98))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .frame(width: 416)
+        .background(
+            ZStack {
+                FrostedCapsuleGlass()
+                Color.black.opacity(0.34)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        )
+        .overlay(ActiveCapsuleBorder(isActive: false, cornerRadius: 20))
+        .shadow(color: Color.black.opacity(0.42), radius: 20, x: 0, y: 10)
     }
 }
 
@@ -3293,7 +3748,7 @@ final class CompanionSocketClient: @unchecked Sendable {
 // MARK: - App Delegate & Lifecycle Controller
 
 @MainActor
-final class CompanionAppController: NSObject, NSApplicationDelegate {
+final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     nonisolated(unsafe) static weak var shared: CompanionAppController?
 
     private let stateDir: URL
@@ -3304,6 +3759,8 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
 
     private var panel: KeyableFloatingPanel?
     private var readerPanel: OutputReaderPanel?
+    private var aiConfigPanel: KeyableFloatingPanel?
+    private var statusItem: NSStatusItem?
     private var readerMoveObserver: NSObjectProtocol?
     private var readerResizeObserver: NSObjectProtocol?
     private var isProgrammaticFrameUpdate: Bool = false
@@ -3327,6 +3784,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupStandardEditMenu()
 
         let persisted = uiStore.load()
         viewModel.showOwl = persisted.showOwl
@@ -3432,12 +3890,36 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         viewModel.onRequestRegionSnip = { [weak self] in
             self?.performInteractiveRegionSnip()
         }
+        viewModel.onAIConfigVisibilityChanged = { [weak self] visible in
+            guard let self = self, let cfgPanel = self.aiConfigPanel else { return }
+            if visible {
+                self.captureFrontmostAppIfExternal()
+                let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+                let size = cfgPanel.frame.size
+                let centered = NSPoint(
+                    x: vf.midX - size.width * 0.5,
+                    y: vf.midY - size.height * 0.5 + 32.0
+                )
+                cfgPanel.setFrameOrigin(cfgPanel.clampedOrigin(centered, size: size))
+                NSApp.activate(ignoringOtherApps: true)
+                cfgPanel.makeKeyAndOrderFront(nil)
+            } else {
+                let wasKey = cfgPanel.isKeyWindow
+                cfgPanel.makeFirstResponder(nil)
+                cfgPanel.orderOut(nil)
+                if wasKey, let prev = self.savedPreviousApp, !prev.isTerminated {
+                    prev.activate()
+                }
+            }
+        }
         viewModel.onQuitRequested = {
             NSApp.terminate(nil)
         }
 
         setupFloatingPanel(persisted: persisted)
         setupOutputReaderPanel(persisted: persisted)
+        setupAIConfigPanel()
+        setupStatusBarItem()
         registerGlobalOptionSpaceHotKey()
     }
 
@@ -3719,6 +4201,221 @@ final class CompanionAppController: NSObject, NSApplicationDelegate {
         }
 
         self.readerPanel = rp
+    }
+
+    private func setupStandardEditMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Tori", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func setupAIConfigPanel() {
+        let size = NSSize(width: 432, height: 292)
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin = NSPoint(x: vf.midX - size.width * 0.5, y: vf.midY - size.height * 0.5 + 32.0)
+
+        let cfg = KeyableFloatingPanel(
+            contentRect: NSRect(origin: origin, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: true
+        )
+        cfg.isOpaque = false
+        cfg.backgroundColor = .clear
+        cfg.hasShadow = false
+        cfg.level = .floating
+        cfg.hidesOnDeactivate = false
+        cfg.becomesKeyOnlyIfNeeded = false
+        cfg.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let root = AIConfigView(viewModel: viewModel)
+        let hosting = FirstMouseHostingView(rootView: root)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.autoresizingMask = [.width, .height]
+        cfg.contentView = hosting
+        self.aiConfigPanel = cfg
+    }
+
+    private func setupStatusBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            if let img = NSImage(systemSymbolName: "bird.fill", accessibilityDescription: "Tori") {
+                img.isTemplate = true
+                button.image = img
+            } else {
+                button.title = "Tori"
+            }
+            button.toolTip = "Tori — AI Clipboard & Screen Companion"
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        Self.populateStatusMenu(menu, for: viewModel, target: self)
+        item.menu = menu
+        self.statusItem = item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        Self.populateStatusMenu(menu, for: viewModel, target: self)
+    }
+
+    static func populateStatusMenu(_ menu: NSMenu, for vm: CompanionViewModel, target: AnyObject?) {
+        menu.removeAllItems()
+
+        let statusSummary = vm.isPaused
+            ? "Tori · Paused"
+            : "Tori · \(vm.activeBackend) (\(vm.activeModel))"
+        let headerItem = NSMenuItem(title: statusSummary, action: nil, keyEquivalent: "")
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+        menu.addItem(.separator())
+
+        let askItem = NSMenuItem(
+            title: "Ask Tori",
+            action: #selector(statusMenuAskTori),
+            keyEquivalent: " "
+        )
+        askItem.keyEquivalentModifierMask = [.option]
+        askItem.target = target
+        menu.addItem(askItem)
+
+        let snipItem = NSMenuItem(
+            title: "Snip Screen Region",
+            action: #selector(statusMenuSnipRegion),
+            keyEquivalent: " "
+        )
+        snipItem.keyEquivalentModifierMask = [.option, .shift]
+        snipItem.target = target
+        menu.addItem(snipItem)
+
+        if vm.hasMinimizedOutput {
+            let reopenItem = NSMenuItem(
+                title: "Show Last Answer",
+                action: #selector(statusMenuReopenReader),
+                keyEquivalent: ""
+            )
+            reopenItem.target = target
+            menu.addItem(reopenItem)
+        } else if vm.isReaderVisible {
+            let closeReaderItem = NSMenuItem(
+                title: "Close Answer Window",
+                action: #selector(statusMenuCloseReader),
+                keyEquivalent: ""
+            )
+            closeReaderItem.target = target
+            menu.addItem(closeReaderItem)
+        }
+
+        menu.addItem(.separator())
+
+        let owlItem = NSMenuItem(
+            title: vm.showOwl ? "Hide Floating Owl" : "Show Floating Owl",
+            action: #selector(statusMenuToggleOwl),
+            keyEquivalent: ""
+        )
+        owlItem.target = target
+        menu.addItem(owlItem)
+
+        let pauseItem = NSMenuItem(
+            title: vm.isPaused ? "Resume Tori" : "Pause Tori",
+            action: #selector(statusMenuTogglePause),
+            keyEquivalent: ""
+        )
+        pauseItem.target = target
+        menu.addItem(pauseItem)
+
+        let loginItem = NSMenuItem(
+            title: "Launch at Login",
+            action: #selector(statusMenuToggleLaunchAtLogin),
+            keyEquivalent: ""
+        )
+        loginItem.state = vm.launchAtLogin ? .on : .off
+        loginItem.target = target
+        menu.addItem(loginItem)
+
+        let aiConfigItem = NSMenuItem(
+            title: "AI Model & API Key…",
+            action: #selector(statusMenuOpenAIConfig),
+            keyEquivalent: ","
+        )
+        aiConfigItem.keyEquivalentModifierMask = [.command]
+        aiConfigItem.target = target
+        menu.addItem(aiConfigItem)
+
+        let undoItem = NSMenuItem(
+            title: "Undo Last Action",
+            action: #selector(statusMenuUndo),
+            keyEquivalent: ""
+        )
+        undoItem.target = target
+        menu.addItem(undoItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: "Quit Tori",
+            action: #selector(statusMenuQuit),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command]
+        quitItem.target = target
+        menu.addItem(quitItem)
+    }
+
+    @objc private func statusMenuAskTori() {
+        viewModel.openPrompt()
+    }
+
+    @objc private func statusMenuSnipRegion() {
+        performInteractiveRegionSnip()
+    }
+
+    @objc private func statusMenuReopenReader() {
+        viewModel.reopenReader()
+    }
+
+    @objc private func statusMenuCloseReader() {
+        viewModel.closeReader()
+    }
+
+    @objc private func statusMenuToggleOwl() {
+        viewModel.toggleOwlVisibility()
+    }
+
+    @objc private func statusMenuTogglePause() {
+        viewModel.togglePause()
+    }
+
+    @objc private func statusMenuToggleLaunchAtLogin() {
+        viewModel.toggleLaunchAtLogin()
+    }
+
+    @objc private func statusMenuOpenAIConfig() {
+        viewModel.openAIConfig()
+    }
+
+    @objc private func statusMenuUndo() {
+        viewModel.triggerUndo()
+    }
+
+    @objc private func statusMenuQuit() {
+        NSApp.terminate(nil)
     }
 
     private func registerGlobalOptionSpaceHotKey() {
@@ -4196,6 +4893,59 @@ if cliOpts.selfTest {
         ])
         guard !vm.isReaderVisible, case .done = vm.mode else {
             fputs("Short reminder confirmations should remain compact Owl toasts\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
+            "type": "status",
+            "paused": false,
+            "autostart": true,
+            "backend": "gemini",
+            "preferred_backend": "gemini",
+            "preferred_model": "gemini-2.5-flash",
+            "model": "gemini-2.5-flash",
+            "api_key_hint": "AIza••••9999",
+        ])
+        guard vm.activeBackend == "gemini",
+              vm.preferredBackend == "gemini",
+              vm.preferredModel == "gemini-2.5-flash",
+              vm.activeModel == "gemini-2.5-flash",
+              vm.apiKeyHint == "AIza••••9999",
+              vm.launchAtLogin == true else {
+            fputs("Expected status event to sync active backend, model, and api_key_hint\n", stderr)
+            exit(1)
+        }
+
+        vm.openAIConfig()
+        guard vm.isAIConfigVisible,
+              vm.draftBackend == "gemini",
+              vm.draftModel == "gemini-2.5-flash" else {
+            fputs("openAIConfig should populate draftBackend and draftModel from current settings\n", stderr)
+            exit(1)
+        }
+        vm.draftBackend = "ollama"
+        vm.draftModel = "gemma4:26b"
+        vm.draftApiKey = "AIzaSyExampleTestKey1234"
+        vm.saveAIConfig()
+        guard !vm.isAIConfigVisible,
+              sentPayloads.last?["type"] as? String == "update_ai_config",
+              sentPayloads.last?["backend"] as? String == "ollama",
+              sentPayloads.last?["model"] as? String == "gemma4:26b",
+              sentPayloads.last?["api_key"] as? String == "AIzaSyExampleTestKey1234" else {
+            fputs("saveAIConfig should emit update_ai_config payload and close sheet\n", stderr)
+            exit(1)
+        }
+
+        let statusMenu = NSMenu()
+        CompanionAppController.populateStatusMenu(statusMenu, for: vm, target: nil)
+        let titles = statusMenu.items.map(\.title)
+        guard statusMenu.items.count >= 10,
+              titles.contains("Ask Tori"),
+              titles.contains("Snip Screen Region"),
+              titles.contains("Hide Floating Owl"),
+              titles.contains("AI Model & API Key…"),
+              titles.contains("Quit Tori") else {
+            fputs("Status menu missing expected items: \(titles)\n", stderr)
             exit(1)
         }
     }

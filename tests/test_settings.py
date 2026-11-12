@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from clipagent.env import mask_api_key, upsert_dotenv_vars
 from clipagent.settings import (
     DEFAULT_STATE_DIR_STR,
     default_state_dir,
@@ -69,6 +70,45 @@ class SettingsTests(unittest.TestCase):
             loaded = load_user_settings(tori_dir)
             self.assertEqual(loaded["calendar_target"], "gcal")
             self.assertEqual(loaded["ignored_apps"], ["Slack"])
+
+    def test_preferred_backend_model_and_secure_dotenv_upsert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            saved = save_user_settings(
+                state_dir,
+                preferred_backend="gemini",
+                preferred_model="gemini-2.5-flash",
+            )
+            self.assertEqual(saved["preferred_backend"], "gemini")
+            self.assertEqual(saved["preferred_model"], "gemini-2.5-flash")
+
+            reloaded = load_user_settings(state_dir)
+            self.assertEqual(reloaded["preferred_backend"], "gemini")
+            self.assertEqual(reloaded["preferred_model"], "gemini-2.5-flash")
+
+            # Clear model override and fall back to auto when invalid backend passed
+            reset = save_user_settings(
+                state_dir,
+                preferred_backend="unknown-backend",
+                preferred_model="",
+            )
+            self.assertEqual(reset["preferred_backend"], "auto")
+            self.assertEqual(reset["preferred_model"], "")
+
+            env_file = state_dir / ".env"
+            target_env: dict[str, str] = {}
+            upsert_dotenv_vars(
+                env_file,
+                {"GEMINI_API_KEY": "AIzaSyTestSecretKey9876"},
+                environ=target_env,
+            )
+            self.assertEqual(target_env["GEMINI_API_KEY"], "AIzaSyTestSecretKey9876")
+            self.assertEqual(mask_api_key("AIzaSyTestSecretKey9876"), "AIza••••9876")
+            self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+
+            upsert_dotenv_vars(env_file, {"GEMINI_API_KEY": None}, environ=target_env)
+            self.assertNotIn("GEMINI_API_KEY", target_env)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
