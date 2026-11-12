@@ -15,13 +15,24 @@ from typing import Any, Callable
 import urllib.request
 
 from clipagent.actions import ActionExecutor
-from clipagent.appbundle import build_companion_app_bundle
+from clipagent.appbundle import build_companion_app_bundle, build_companion_dmg
+from clipagent.autostart import (
+    default_installed_or_local_app,
+    disable_autostart,
+    enable_autostart,
+    install_tori_app,
+    is_autostart_enabled,
+    uninstall_tori_app,
+)
 from clipagent.clipboard import ClipboardTracker, MacOSPasteboardProbe, default_probe_binary_path
 from clipagent.companion_ipc import (
     CompanionIPCServer,
+    ConversationMemory,
+    PendingCommandSession,
     build_copy_nudge_event,
     execute_agentic_route,
     format_done_event,
+    resume_pending_command,
     run_inline_prompt,
 )
 from clipagent.env import load_project_env
@@ -119,6 +130,8 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
         "calendar_target": rt["calendar_target"],
         "paused": rt["paused"],
         "ignored_apps": rt["ignored_apps"],
+        "autostart": is_autostart_enabled(),
+        "installed_app": Path("/Applications/Tori.app").is_dir(),
         "ollama_binary": shutil.which("ollama")
         or ("/opt/homebrew/bin/ollama" if Path("/opt/homebrew/bin/ollama").is_file() else None),
         "ollama_server_reachable": _probe_http("http://127.0.0.1:11434/api/tags"),
@@ -135,7 +148,10 @@ def _process_snapshot(
     router: IntentRouter,
     executor: ActionExecutor,
     on_thinking: Callable[[str], None] | None = None,
+    on_stream_preview: Callable[[str, str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
+    on_pending_command: Callable[[PendingCommandSession], None] | None = None,
+    pause_on_sensitive: bool = False,
 ) -> dict[str, Any]:
     verdict = gatekeeper.evaluate(
         snapshot,
@@ -160,6 +176,9 @@ def _process_snapshot(
         executor=executor,
         source_app=snapshot.frontmost_app,
         on_thinking=on_thinking,
+        on_stream_preview=on_stream_preview,
+        pause_on_sensitive=pause_on_sensitive,
+        on_pending_command=on_pending_command,
     )
     if on_result is not None:
         on_result(decision, action)
@@ -280,13 +299,22 @@ async def _watch_loop(args: argparse.Namespace) -> int:
             on_command=cmd_queue.put,
         )
         ipc.start()
-        ipc.broadcast({"type": "status", "paused": rt["paused"], "muted_apps": rt["ignored_apps"]})
+        ipc.broadcast(
+            {
+                "type": "status",
+                "paused": rt["paused"],
+                "muted_apps": rt["ignored_apps"],
+                "autostart": is_autostart_enabled(),
+            }
+        )
 
     probe = MacOSPasteboardProbe()
     tracker = ClipboardTracker(probe=probe, double_copy=args.double_copy, image_single_copy=True)
     gatekeeper = Gatekeeper(custom_ignored_apps=rt["ignored_apps"])
     ask_first = bool(getattr(args, "ask_first", False))
     on_demand = bool(getattr(args, "on_demand", False))
+    pending_cmd_session: PendingCommandSession | None = None
+    session_memory = ConversationMemory(max_turns=5)
     executor = ActionExecutor(
         state_dir=state_dir,
         on_self_write=gatekeeper.mark_self_write,
@@ -296,13 +324,51 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
     )
 
+    def _broadcast_status(*, paused: bool, muted_apps: list[str]) -> None:
+        if ipc is not None:
+            ipc.broadcast(
+                {
+                    "type": "status",
+                    "paused": bool(paused),
+                    "muted_apps": list(muted_apps),
+                    "autostart": is_autostart_enabled(),
+                }
+            )
+
     def _emit_thinking(subtitle: str) -> None:
         if ipc is not None:
             ipc.broadcast({"type": "thinking", "subtitle": subtitle})
 
+    def _emit_stream(title: str, partial_body: str) -> None:
+        if ipc is not None and partial_body:
+            ipc.broadcast(
+                {
+                    "type": "stream_chunk",
+                    "title": (title or "Tori")[:72],
+                    "body": partial_body[:12000],
+                }
+            )
+
     def _emit_result(decision: RouteDecision, action: ActionResult) -> None:
         if ipc is not None:
             ipc.broadcast(format_done_event(decision, action))
+
+    def _store_pending(sess: PendingCommandSession) -> None:
+        nonlocal pending_cmd_session
+        pending_cmd_session = sess
+
+    def _record_session_turn(instruction_text: str, res_payload: dict[str, Any], *, is_refine: bool) -> None:
+        dec_dict = res_payload.get("decision") or {}
+        act_dict = res_payload.get("action") or {}
+        if act_dict.get("requires_approval"):
+            return
+        reply_text = str(dec_dict.get("body") or dec_dict.get("summary") or act_dict.get("detail") or "").strip()
+        if not reply_text:
+            return
+        if is_refine:
+            session_memory.append(instruction_text, reply_text)
+        else:
+            session_memory.start_fresh(instruction_text, reply_text)
 
     try:
         router = IntentRouter(
@@ -338,14 +404,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     synced = _resolve_runtime_settings(state_dir, args.calendar_target)
                     gatekeeper.set_custom_ignored_apps(synced["ignored_apps"])
                     executor.set_targets(calendar_target=synced["calendar_target"])
-                    if ipc is not None:
-                        ipc.broadcast(
-                            {
-                                "type": "status",
-                                "paused": bool(synced["paused"]),
-                                "muted_apps": list(synced["ignored_apps"]),
-                            }
-                        )
+                    _broadcast_status(paused=bool(synced["paused"]), muted_apps=list(synced["ignored_apps"]))
 
             while not cmd_queue.empty():
                 try:
@@ -358,24 +417,32 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     synced = _resolve_runtime_settings(state_dir, args.calendar_target)
                     gatekeeper.set_custom_ignored_apps(synced["ignored_apps"])
                     executor.set_targets(calendar_target=synced["calendar_target"])
-                    if ipc is not None:
-                        ipc.broadcast(
-                            {
-                                "type": "status",
-                                "paused": bool(synced["paused"]),
-                                "muted_apps": list(synced["ignored_apps"]),
-                            }
-                        )
+                    _broadcast_status(paused=bool(synced["paused"]), muted_apps=list(synced["ignored_apps"]))
                 elif cmd_type == "toggle_pause":
                     cur = load_user_settings(state_dir)
                     updated = save_user_settings(state_dir, paused=not bool(cur["paused"]))
                     last_seen_settings_mtime = _settings_mtime(state_dir)
+                    _broadcast_status(paused=bool(updated["paused"]), muted_apps=list(updated.get("ignored_apps", [])))
+                elif cmd_type == "toggle_autostart":
+                    cur = load_user_settings(state_dir)
+                    if is_autostart_enabled():
+                        disable_autostart(run_launchctl=False)
+                        done_title = "Launch at Login disabled"
+                        done_sub = "Tori will stay off until you open it"
+                    else:
+                        enable_autostart(default_installed_or_local_app(), run_launchctl=False)
+                        done_title = "Launch at Login enabled"
+                        done_sub = "Tori will start automatically when you log in"
+                    _broadcast_status(paused=bool(cur["paused"]), muted_apps=list(cur.get("ignored_apps", [])))
                     if ipc is not None:
                         ipc.broadcast(
                             {
-                                "type": "status",
-                                "paused": bool(updated["paused"]),
-                                "muted_apps": list(updated.get("ignored_apps", [])),
+                                "type": "done",
+                                "status": "info",
+                                "title": done_title,
+                                "subtitle": done_sub,
+                                "body": "",
+                                "can_undo": False,
                             }
                         )
                 elif cmd_type == "mute_app":
@@ -383,14 +450,11 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     if app_to_mute:
                         updated = save_user_settings(state_dir, ignore_app=app_to_mute)
                         gatekeeper.set_custom_ignored_apps(updated.get("ignored_apps", []))
+                        _broadcast_status(
+                            paused=bool(updated["paused"]),
+                            muted_apps=list(updated.get("ignored_apps", [])),
+                        )
                         if ipc is not None:
-                            ipc.broadcast(
-                                {
-                                    "type": "status",
-                                    "paused": bool(updated["paused"]),
-                                    "muted_apps": list(updated.get("ignored_apps", [])),
-                                }
-                            )
                             ipc.broadcast(
                                 {
                                     "type": "done",
@@ -410,14 +474,11 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         updated = save_user_settings(state_dir, clear_ignored_apps=True)
                         done_title = "Unmuted all apps"
                     gatekeeper.set_custom_ignored_apps(updated.get("ignored_apps", []))
+                    _broadcast_status(
+                        paused=bool(updated["paused"]),
+                        muted_apps=list(updated.get("ignored_apps", [])),
+                    )
                     if ipc is not None:
-                        ipc.broadcast(
-                            {
-                                "type": "status",
-                                "paused": bool(updated["paused"]),
-                                "muted_apps": list(updated.get("ignored_apps", [])),
-                            }
-                        )
                         ipc.broadcast(
                             {
                                 "type": "done",
@@ -432,14 +493,72 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     undo_res = await asyncio.to_thread(executor.undo_last_action)
                     if ipc is not None:
                         ipc.broadcast(format_done_event(None, undo_res))
+                elif cmd_type == "clear_session":
+                    session_memory.clear()
+                elif cmd_type == "confirm_command_response":
+                    approved = bool(cmd.get("approved"))
+                    sess = pending_cmd_session
+                    pending_cmd_session = None
+                    if sess is None:
+                        continue
+                    if not approved:
+                        if ipc is not None:
+                            ipc.broadcast(
+                                {
+                                    "type": "done",
+                                    "status": "info",
+                                    "title": "Command cancelled",
+                                    "subtitle": "No shell changes were made",
+                                    "body": "",
+                                    "can_undo": False,
+                                }
+                            )
+                        continue
+                    dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
+                    executor.set_targets(calendar_target=dyn["calendar_target"])
+                    try:
+                        res = await asyncio.to_thread(
+                            resume_pending_command,
+                            sess,
+                            router=router,
+                            executor=executor,
+                            on_thinking=_emit_thinking,
+                            on_stream_preview=_emit_stream,
+                            on_result=_emit_result,
+                            on_pending_command=_store_pending,
+                        )
+                        if sess.user_instruction:
+                            _record_session_turn(
+                                sess.user_instruction,
+                                res,
+                                is_refine=sess.is_refinement,
+                            )
+                        _print_pipeline_summary(res, as_json=args.json)
+                    except Exception as exc:
+                        print(f"[Tori Warning] Approved command failed: {exc}")
+                        if ipc is not None:
+                            ipc.broadcast(
+                                {
+                                    "type": "done",
+                                    "status": "error",
+                                    "title": "Action failed",
+                                    "subtitle": str(exc)[:68],
+                                    "body": "",
+                                    "can_undo": False,
+                                }
+                            )
                 elif cmd_type in {"nudge_action", "prompt_submit", "refine_submit"}:
                     instruction = str(cmd.get("instruction") or "").strip()
                     include_screen = bool(cmd.get("include_screen"))
+                    explicit_image_path = str(cmd.get("image_path") or "").strip()
                     source_app_override = str(cmd.get("source_app") or "")
                     previous_output = str(cmd.get("previous_output") or "")
                     is_voice = bool(cmd.get("is_voice"))
-                    if not (instruction or include_screen or previous_output):
+                    is_refine = cmd_type == "refine_submit"
+                    if not (instruction or include_screen or previous_output or explicit_image_path):
                         continue
+                    pending_cmd_session = None
+                    conv_ctx = session_memory.format_context() if is_refine else ""
                     dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
                     executor.set_targets(calendar_target=dyn["calendar_target"])
                     try:
@@ -451,12 +570,22 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             router=router,
                             executor=executor,
                             on_thinking=_emit_thinking,
+                            on_stream_preview=_emit_stream,
                             on_result=_emit_result,
+                            on_pending_command=_store_pending,
+                            pause_on_sensitive=(ipc is not None),
                             include_screen=include_screen,
+                            explicit_image_path=explicit_image_path,
                             source_app_override=source_app_override,
                             previous_output=previous_output,
+                            conversation_history=conv_ctx,
                             is_voice=is_voice,
                             state_dir=state_dir,
+                        )
+                        _record_session_turn(
+                            instruction or "Explain screen region",
+                            res,
+                            is_refine=is_refine,
                         )
                         _print_pipeline_summary(res, as_json=args.json)
                     except Exception as exc:
@@ -494,6 +623,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             )
                 else:
                     try:
+                        pending_cmd_session = None
                         res = await asyncio.to_thread(
                             _process_snapshot,
                             snap,
@@ -502,7 +632,10 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             router=router,
                             executor=executor,
                             on_thinking=_emit_thinking,
+                            on_stream_preview=_emit_stream,
                             on_result=_emit_result,
+                            on_pending_command=_store_pending,
+                            pause_on_sensitive=(ipc is not None),
                         )
                         _print_pipeline_summary(res, as_json=args.json)
                     except Exception as exc:
@@ -623,6 +756,19 @@ def build_parser() -> argparse.ArgumentParser:
     build_app = sub.add_parser("build-app", help="Package Tori.app floating companion bundle")
     build_app.add_argument("--output", default=None)
 
+    pkg_dmg = sub.add_parser("package-dmg", help="Build standalone Tori.app and package a drag-to-Applications .dmg")
+    pkg_dmg.add_argument("--output", default=None)
+    pkg_dmg.add_argument("--json", action="store_true")
+
+    install = sub.add_parser("install", help="Build and install Tori.app into /Applications with Launch at Login")
+    install.add_argument("--dest-dir", default="/Applications")
+    install.add_argument("--no-login-item", action="store_true")
+    install.add_argument("--json", action="store_true")
+
+    uninstall = sub.add_parser("uninstall", help="Remove installed Tori.app and disable Launch at Login")
+    uninstall.add_argument("--dest-dir", default="/Applications")
+    uninstall.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -644,6 +790,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Vertex AI (Argon 4)    : {'READY' if report['vertex_ready'] else 'UNCONFIGURED'} (project={report['vertex_project']}, adc={report['vertex_adc_present']})")
             print(f"Calendar Target        : {report['calendar_target']} (paused={report['paused']})")
             print(f"Muted Apps             : {', '.join(report['ignored_apps']) or 'none'}")
+            print(f"Installed App          : {'YES' if report['installed_app'] else 'NO'} (/Applications/Tori.app)")
+            print(f"Launch at Login        : {'ENABLED' if report['autostart'] else 'DISABLED'}")
         return 0
 
     if args.command in {"simulate", "simulate-image"}:
@@ -771,6 +919,40 @@ def main(argv: list[str] | None = None) -> int:
         dest = Path(args.output).expanduser() if args.output else None
         built = build_companion_app_bundle(dest)
         print(f"Built {built}")
+        return 0
+
+    if args.command == "package-dmg":
+        dest = Path(args.output).expanduser() if args.output else None
+        dmg_file = build_companion_dmg(dest)
+        if args.json:
+            print(json.dumps({"dmg_path": str(dmg_file), "size_bytes": dmg_file.stat().st_size}, indent=2))
+        else:
+            print(f"Packaged {dmg_file}")
+        return 0
+
+    if args.command == "install":
+        info = install_tori_app(
+            dest_dir=Path(args.dest_dir).expanduser(),
+            enable_login_item=not bool(args.no_login_item),
+            run_launchctl=False,
+        )
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Installed {info['installed_app']}")
+            if info["launch_at_login"]:
+                print(f"Launch at Login enabled ({info['launch_agent_plist']})")
+        return 0
+
+    if args.command == "uninstall":
+        info = uninstall_tori_app(dest_dir=Path(args.dest_dir).expanduser())
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(
+                f"Removed {info['app_path']} (app_deleted={info['removed_app']}, "
+                f"login_item_removed={info['removed_launch_agent']})"
+            )
         return 0
 
     if args.command == "watch":

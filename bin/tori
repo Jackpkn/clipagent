@@ -1,11 +1,9 @@
-#!/opt/homebrew/bin/python3
-from pathlib import Path
-import sys
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from tori.cli import main  # noqa: E402
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+#!/bin/sh
+DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+export PYTHONPATH="$DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+for PY in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  if [ -x "$PY" ]; then
+    exec "$PY" -m tori.cli "$@"
+  fi
+done
+exec python3 -m tori.cli "$@"

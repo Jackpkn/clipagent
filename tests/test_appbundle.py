@@ -5,7 +5,16 @@ import subprocess
 import tempfile
 import unittest
 
-from clipagent.appbundle import build_companion_app_bundle
+from clipagent.appbundle import build_companion_app_bundle, ensure_app_icon_icns
+from clipagent.autostart import (
+    LAUNCH_AGENT_LABEL,
+    disable_autostart,
+    enable_autostart,
+    is_autostart_enabled,
+    launch_agent_plist_path,
+)
+import tori
+import tori.cli
 
 
 class CompanionAppBundleTests(unittest.TestCase):
@@ -64,6 +73,58 @@ class CompanionAppBundleTests(unittest.TestCase):
             proc = subprocess.run([str(exec_path)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0)
             self.assertIn("COMPANION_REBUILT_OK", proc.stdout)
+
+    def test_tori_package_autostart_plist_and_icns_generation(self) -> None:
+        self.assertEqual(tori.__version__, "1.1.0")
+        self.assertTrue(callable(tori.cli.main))
+
+        repo_root = Path(__file__).resolve().parents[1]
+        real_apng = repo_root / "assets" / "companion.apng"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            icns_out = tmp_root / "Tori.icns"
+            generated = ensure_app_icon_icns(icns_out, source_png=real_apng)
+            self.assertEqual(generated, icns_out)
+            self.assertTrue(icns_out.is_file())
+            self.assertGreater(icns_out.stat().st_size, 5_000)
+
+            # Verify standalone runtime embedding when clipagent_bin is omitted
+            fake_companion_bin = tmp_root / "tori-companion"
+            fake_companion_bin.write_text("#!/bin/sh\necho STANDALONE_OK\n", encoding="utf-8")
+            fake_companion_bin.chmod(0o755)
+            standalone_app = tmp_root / "StandaloneTori.app"
+            build_companion_app_bundle(
+                standalone_app,
+                companion_bin=fake_companion_bin,
+                icns_asset=icns_out,
+            )
+            rt_tori = standalone_app / "Contents" / "Resources" / "runtime" / "bin" / "tori"
+            rt_probe = standalone_app / "Contents" / "Resources" / "runtime" / "bin" / "clipprobe"
+            self.assertTrue(rt_tori.is_file())
+            self.assertTrue(os.access(rt_tori, os.X_OK))
+            self.assertTrue(rt_probe.is_file())
+            standalone_info = plistlib.loads((standalone_app / "Contents" / "Info.plist").read_bytes())
+            self.assertTrue(standalone_info["ToriUseBundledRuntime"])
+
+            fake_home = tmp_root / "home"
+            fake_app = tmp_root / "Applications" / "Tori.app"
+            fake_app.mkdir(parents=True)
+            self.assertFalse(is_autostart_enabled(fake_home))
+
+            plist_file = enable_autostart(fake_app, home=fake_home, run_launchctl=False)
+            self.assertEqual(plist_file, launch_agent_plist_path(fake_home))
+            self.assertTrue(is_autostart_enabled(fake_home))
+            plist_data = plistlib.loads(plist_file.read_bytes())
+            self.assertEqual(plist_data["Label"], LAUNCH_AGENT_LABEL)
+            self.assertTrue(plist_data["RunAtLoad"])
+            self.assertEqual(
+                plist_data["ProgramArguments"],
+                [str((fake_app.resolve() / "Contents" / "MacOS" / "Tori"))],
+            )
+
+            removed = disable_autostart(home=fake_home, run_launchctl=False)
+            self.assertTrue(removed)
+            self.assertFalse(is_autostart_enabled(fake_home))
 
 
 if __name__ == "__main__":

@@ -109,6 +109,17 @@ def install_tori_app(
             shutil.rmtree(target_app)
         shutil.copytree(built_local, target_app, symlinks=True)
 
+    # Sync repo .env to ~/.tori/.env if missing so standalone /Applications/Tori.app stays configured
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    user_tori_env = ((home or Path.home()).expanduser()) / ".tori" / ".env"
+    if repo_env.is_file() and not user_tori_env.is_file():
+        try:
+            user_tori_env.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo_env, user_tori_env)
+            os.chmod(user_tori_env, 0o600)
+        except OSError:
+            pass
+
     plist_path: Path | None = None
     if enable_login_item:
         plist_path = enable_autostart(

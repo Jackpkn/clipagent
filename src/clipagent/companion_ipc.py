@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,16 @@ def format_done_event(
 ) -> dict[str, Any]:
     """Build a concise UI event payload for the floating glass capsule."""
     status = action.status
+    if status == "awaiting_command_approval":
+        cmd_str = str(action.metadata.get("command") or (decision.command if decision else "") or "").strip()
+        title_str = str(action.metadata.get("title") or (decision.title if decision else "") or "Allow shell command?").strip()
+        reason_str = str(action.metadata.get("reasoning") or (decision.reasoning if decision else "") or "").strip()
+        return {
+            "type": "confirm_command",
+            "title": title_str[:64],
+            "command": cmd_str[:500],
+            "reasoning": reason_str[:160],
+        }
     if status == "ignored":
         reason = (decision.reasoning if decision else "") or action.detail or "Nothing to do"
         return {
@@ -297,6 +308,53 @@ def build_copy_nudge_event(
     }
 
 
+class ConversationMemory:
+    """Rolling multi-turn memory buffer scoped to the active OutputReaderPanel session."""
+
+    def __init__(self, max_turns: int = 5) -> None:
+        self._max_turns = max(1, max_turns)
+        self._turns: list[tuple[str, str]] = []
+
+    @property
+    def turns(self) -> list[tuple[str, str]]:
+        return list(self._turns)
+
+    def clear(self) -> None:
+        self._turns.clear()
+
+    def start_fresh(self, user_instruction: str, assistant_output: str) -> None:
+        self._turns.clear()
+        self.append(user_instruction, assistant_output)
+
+    def append(self, user_instruction: str, assistant_output: str) -> None:
+        u = user_instruction.strip()
+        a = assistant_output.strip()
+        if not (u or a):
+            return
+        self._turns.append((u[:1200], a[:4000]))
+        if len(self._turns) > self._max_turns:
+            self._turns = self._turns[-self._max_turns :]
+
+    def format_context(self) -> str:
+        if not self._turns:
+            return ""
+        parts: list[str] = ["[Active Reader Session History — oldest to newest]:"]
+        for idx, (u, a) in enumerate(self._turns, start=1):
+            parts.append(f"Turn {idx} User: {u}\nTurn {idx} Tori:\n{a}")
+        return "\n\n".join(parts)
+
+
+@dataclass
+class PendingCommandSession:
+    enriched: EnrichedEvent
+    pending_decision: RouteDecision
+    source_app: str
+    observations: list[str] = field(default_factory=list)
+    seen_commands: set[str] = field(default_factory=set)
+    user_instruction: str = ""
+    is_refinement: bool = False
+
+
 def run_inline_prompt(
     instruction: str,
     *,
@@ -305,19 +363,37 @@ def run_inline_prompt(
     router: IntentRouter,
     executor: ActionExecutor,
     on_thinking: Callable[[str], None] | None = None,
+    on_stream_preview: Callable[[str, str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
+    on_pending_command: Callable[[PendingCommandSession], None] | None = None,
+    pause_on_sensitive: bool = False,
     include_screen: bool = False,
+    explicit_image_path: str = "",
     source_app_override: str = "",
     previous_output: str = "",
+    conversation_history: str = "",
     is_voice: bool = False,
     state_dir: Path | None = None,
     screen_capturer: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
-    """Route an explicit user instruction ('explain', 'remind me', search, or voice) with optional clipboard/screen."""
+    """Route an explicit user instruction ('explain', 'remind me', search, snip, or voice) with optional context."""
     clean_instruction = instruction.strip()
     clean_prev = previous_output.strip()
-    if not clean_instruction and (include_screen or clean_prev):
-        clean_instruction = "Explain what is on my screen clearly and concisely"
+    clean_history = conversation_history.strip()
+    clean_explicit_img = explicit_image_path.strip()
+    has_explicit_img = False
+    resolved_explicit_img = ""
+    if clean_explicit_img:
+        exp_path = Path(clean_explicit_img).expanduser()
+        if exp_path.is_file():
+            has_explicit_img = True
+            resolved_explicit_img = str(exp_path)
+
+    if not clean_instruction and (include_screen or clean_prev or clean_history or has_explicit_img):
+        if has_explicit_img:
+            clean_instruction = "Explain what is in this selected screen region clearly and concisely"
+        else:
+            clean_instruction = "Explain what is on my screen clearly and concisely"
 
     if not clean_instruction:
         return {
@@ -338,18 +414,28 @@ def run_inline_prompt(
     safe_ocr_text = raw_snap.ocr_text.strip() if not is_blocked else ""
 
     context_blocks: list[str] = [f"User instruction: {clean_instruction}"]
-    if clean_prev:
+    if clean_history:
+        context_blocks.append(clean_history)
+        if clean_prev and clean_prev[:120] not in clean_history:
+            context_blocks.append(f"Previous Tori output to refine:\n{clean_prev}")
+    elif clean_prev:
         context_blocks.append(f"Previous Tori output to refine:\n{clean_prev}")
-    elif safe_clip_text:
+    elif safe_clip_text and not has_explicit_img:
         context_blocks.append(
             f"[Available Clipboard Context — use ONLY if relevant, ignore if unrelated]:\n{safe_clip_text}"
         )
 
-    final_image_path = safe_image_path
-    final_mime = raw_snap.image_mime_type if final_image_path else ""
-    final_ocr_text = safe_ocr_text if final_image_path else ""
+    if has_explicit_img:
+        final_image_path = resolved_explicit_img
+        suffix = Path(resolved_explicit_img).suffix.lower()
+        final_mime = "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png"
+        final_ocr_text = ""
+    else:
+        final_image_path = safe_image_path
+        final_mime = raw_snap.image_mime_type if final_image_path else ""
+        final_ocr_text = safe_ocr_text if final_image_path else ""
 
-    has_explicit_ctx = bool(clean_prev or safe_clip_text or final_image_path)
+    has_explicit_ctx = bool(clean_prev or clean_history or safe_clip_text or final_image_path)
     need_screen = include_screen or (
         not final_image_path
         and should_auto_capture_screen(clean_instruction, has_explicit_context=has_explicit_ctx)
@@ -387,18 +473,69 @@ def run_inline_prompt(
 
     trig_mode = "voice_prompt" if is_voice else "inline_prompt"
     enriched = EnrichedEvent(snapshot=synthesized, trigger_mode=trig_mode)
+
+    def _wrapped_pending(sess: PendingCommandSession) -> None:
+        sess.user_instruction = clean_instruction
+        sess.is_refinement = bool(clean_prev or clean_history)
+        if on_pending_command is not None:
+            on_pending_command(sess)
+
     decision, action = execute_agentic_route(
         enriched,
         router=router,
         executor=executor,
         source_app=eff_app,
         on_thinking=on_thinking,
+        on_stream_preview=on_stream_preview,
+        pause_on_sensitive=pause_on_sensitive,
+        on_pending_command=_wrapped_pending if on_pending_command is not None else None,
     )
     if on_result is not None:
         on_result(decision, action)
     return {
         "source_app": eff_app,
         "gate": {"allowed": True, "reason": trig_mode},
+        "backend": router.backend_name,
+        "decision": decision.to_dict(),
+        "action": {
+            "executed": action.executed,
+            "status": action.status,
+            "requires_approval": action.requires_approval,
+            "detail": action.detail,
+        },
+    }
+
+
+def resume_pending_command(
+    session: PendingCommandSession,
+    *,
+    router: IntentRouter,
+    executor: ActionExecutor,
+    on_thinking: Callable[[str], None] | None = None,
+    on_stream_preview: Callable[[str, str], None] | None = None,
+    on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
+    on_pending_command: Callable[[PendingCommandSession], None] | None = None,
+) -> dict[str, Any]:
+    cmd_str = (session.pending_decision.command or session.pending_decision.body or "").strip()
+    decision, action = execute_agentic_route(
+        session.enriched,
+        router=router,
+        executor=executor,
+        source_app=session.source_app,
+        on_thinking=on_thinking,
+        on_stream_preview=on_stream_preview,
+        pause_on_sensitive=True,
+        approved_commands={cmd_str} if cmd_str else set(),
+        initial_decision=session.pending_decision,
+        initial_observations=list(session.observations),
+        initial_seen_commands=set(session.seen_commands),
+        on_pending_command=on_pending_command,
+    )
+    if on_result is not None:
+        on_result(decision, action)
+    return {
+        "source_app": session.source_app,
+        "gate": {"allowed": True, "reason": session.enriched.trigger_mode},
         "backend": router.backend_name,
         "decision": decision.to_dict(),
         "action": {
@@ -417,10 +554,17 @@ def execute_agentic_route(
     executor: ActionExecutor,
     source_app: str,
     on_thinking: Callable[[str], None] | None = None,
+    on_stream_preview: Callable[[str, str], None] | None = None,
+    pause_on_sensitive: bool = False,
+    approved_commands: set[str] | None = None,
+    initial_decision: RouteDecision | None = None,
+    initial_observations: list[str] | None = None,
+    initial_seen_commands: set[str] | None = None,
+    on_pending_command: Callable[[PendingCommandSession], None] | None = None,
     max_command_steps: int = 3,
 ) -> tuple[RouteDecision, ActionResult]:
     """Route an event and, when `run_command` is chosen, feed command returns back to Gemini to verify & explain."""
-    decision = router.route(enriched)
+    decision = initial_decision or router.route(enriched, on_stream_preview=on_stream_preview)
     if (
         decision.intent != IntentType.RUN_COMMAND
         or router.backend_name == "rules"
@@ -429,8 +573,8 @@ def execute_agentic_route(
         action = executor.execute(decision, source_app=source_app)
         return decision, action
 
-    observations: list[str] = []
-    seen_commands: set[str] = set()
+    observations: list[str] = list(initial_observations or [])
+    seen_commands: set[str] = set(initial_seen_commands or set())
     last_cmd_decision = decision
     last_cmd_action: ActionResult | None = None
     base_snap = enriched.snapshot
@@ -439,23 +583,39 @@ def execute_agentic_route(
         cmd_str = (decision.command or decision.body or "").strip()
         if not cmd_str or cmd_str in seen_commands:
             break
-        seen_commands.add(cmd_str)
 
-        if on_thinking is not None:
+        needs_pause = pause_on_sensitive and (
+            approved_commands is None or cmd_str not in approved_commands
+        )
+        if on_thinking is not None and not needs_pause:
             on_thinking(
                 "Running command…"
-                if step_idx == 0
-                else f"Running follow-up command ({step_idx + 1})…"
+                if not observations
+                else f"Running follow-up command ({len(observations) + 1})…"
             )
 
         step_action = executor.execute_command_step(
             decision,
             source_app=source_app,
             notify=False,
+            pause_on_sensitive=needs_pause,
         )
+        if step_action.requires_approval:
+            if on_pending_command is not None:
+                on_pending_command(
+                    PendingCommandSession(
+                        enriched=enriched,
+                        pending_decision=decision,
+                        source_app=source_app,
+                        observations=list(observations),
+                        seen_commands=set(seen_commands),
+                    )
+                )
+            return decision, step_action
         if not step_action.executed:
             return decision, step_action
 
+        seen_commands.add(cmd_str)
         last_cmd_decision = decision
         last_cmd_action = step_action
 
@@ -463,7 +623,7 @@ def execute_agentic_route(
         raw_out = str(step_action.metadata.get("raw_output") or "").strip()
         obs_out = raw_out[:6000] if raw_out else "(command completed with empty stdout/stderr)"
         observations.append(
-            f"[Command Execution Observation #{step_idx + 1}]\n"
+            f"[Command Execution Observation #{len(observations) + 1}]\n"
             f"Command: {cmd_str}\n"
             f"Exit Code: {exit_code}\n"
             f"Output:\n{obs_out}"
@@ -492,7 +652,8 @@ def execute_agentic_route(
             ocr_text=base_snap.ocr_text,
         )
         next_decision = router.route(
-            EnrichedEvent(snapshot=obs_snap, trigger_mode=enriched.trigger_mode)
+            EnrichedEvent(snapshot=obs_snap, trigger_mode=enriched.trigger_mode),
+            on_stream_preview=on_stream_preview,
         )
         if next_decision.intent == IntentType.IGNORE:
             if next_decision.body.strip():

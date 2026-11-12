@@ -37,6 +37,7 @@ def load_dotenv_file(
 
 def load_project_env() -> int:
     count = load_dotenv_file(project_root() / ".env")
+    count += load_dotenv_file(Path.home() / ".tori" / ".env")
     count += load_dotenv_file(Path.home() / ".env")
     return count
 

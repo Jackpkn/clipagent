@@ -8,13 +8,16 @@ import uuid
 from clipagent.actions import ActionExecutor
 from clipagent.companion_ipc import (
     CompanionIPCServer,
+    ConversationMemory,
+    PendingCommandSession,
     build_copy_nudge_event,
     format_done_event,
+    resume_pending_command,
     run_inline_prompt,
 )
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import ClipboardSnapshot, IntentType, RouteDecision
-from clipagent.router import IntentRouter, RuleBasedRouterBackend
+from clipagent.router import IntentRouter, RuleBasedRouterBackend, VertexRouterBackend
 
 
 class _StaticProbe:
@@ -327,6 +330,139 @@ class CompanionIPCTests(unittest.TestCase):
         self.assertEqual(done_events[-1]["title"], "Desktop Check Result")
         self.assertIn("no `pawan_cv` on your Desktop", str(done_events[-1]["body"]))
         self.assertNotIn("Found: ", str(done_events[-1]["body"]))
+
+    def test_sensitive_command_pauses_for_approval_and_resumes_when_approved(self) -> None:
+        state_dir = Path("/tmp") / f"ca-approve-{uuid.uuid4().hex[:8]}"
+        ran_cmds: list[list[str]] = []
+
+        def fake_runner(cmd: list[str]) -> tuple[int, str]:
+            ran_cmds.append(cmd)
+            return (0, "removed stale build cache")
+
+        call_idx = 0
+
+        def fake_transport(_prompt: str, _model: str) -> str:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                return json.dumps(
+                    {
+                        "intent": "run_command",
+                        "confidence": 0.96,
+                        "reasoning": "Needs user confirmation before removing build folder.",
+                        "title": "Remove stale build cache",
+                        "command": "rm -rf ~/Downloads/stale-build-cache",
+                    }
+                )
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "confidence": 0.97,
+                    "reasoning": "Confirmed removal succeeded.",
+                    "title": "Build Cache Cleaned",
+                    "body": "Removed `~/Downloads/stale-build-cache` cleanly (`removed stale build cache`).",
+                }
+            )
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=fake_transport))
+        executor = ActionExecutor(
+            state_dir=state_dir,
+            command_runner=fake_runner,
+            macos_integrations=False,
+            suppress_os_notifications=True,
+        )
+        emitted: list[dict[str, object]] = []
+        captured_sessions: list[PendingCommandSession] = []
+
+        res = run_inline_prompt(
+            "delete stale-build-cache in downloads",
+            probe=_StaticProbe(ClipboardSnapshot(change_count=10, text="", frontmost_app="Finder")),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            pause_on_sensitive=True,
+            on_pending_command=captured_sessions.append,
+            on_result=lambda d, a: emitted.append(format_done_event(d, a)),
+        )
+        self.assertEqual(len(ran_cmds), 0)
+        self.assertEqual(res["action"]["status"], "awaiting_command_approval")
+        self.assertTrue(res["action"]["requires_approval"])
+        self.assertEqual(len(captured_sessions), 1)
+        self.assertEqual(emitted[-1]["type"], "confirm_command")
+        self.assertEqual(emitted[-1]["command"], "rm -rf ~/Downloads/stale-build-cache")
+
+        resumed = resume_pending_command(
+            captured_sessions[0],
+            router=router,
+            executor=executor,
+            on_result=lambda d, a: emitted.append(format_done_event(d, a)),
+        )
+        self.assertEqual(len(ran_cmds), 1)
+        self.assertEqual(resumed["decision"]["intent"], "answer")
+        self.assertEqual(emitted[-1]["type"], "done")
+        self.assertEqual(emitted[-1]["status"], "answered")
+        self.assertIn("stale-build-cache", str(emitted[-1]["body"]))
+
+    def test_conversation_memory_and_explicit_region_snip_image(self) -> None:
+        mem = ConversationMemory(max_turns=3)
+        mem.start_fresh("explain quicksort", "Quicksort partitions around a pivot.")
+        mem.append("what is worst case?", "O(n^2) on already sorted pivots.")
+        mem.append("how to fix that?", "Use median-of-three or random pivot.")
+        mem.append("write python snippet", "def qs(a): ...")
+        # Rolling window keeps the latest 3 turns
+        self.assertEqual(len(mem.turns), 3)
+        formatted = mem.format_context()
+        self.assertNotIn("explain quicksort", formatted)
+        self.assertIn("Turn 1 User: what is worst case?", formatted)
+        self.assertIn("Turn 3 User: write python snippet", formatted)
+
+        seen_prompts: list[str] = []
+        seen_images: list[str] = []
+
+        def fake_transport(prompt: str, _model: str) -> str:
+            seen_prompts.append(prompt)
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "confidence": 0.96,
+                    "reasoning": "Answered follow-up with full thread and snipped region.",
+                    "title": "Region & Thread Analysis",
+                    "body": "Handled region snip and multi-turn thread.",
+                }
+            )
+
+        state_dir = Path("/tmp") / f"ca-snip-{uuid.uuid4().hex[:8]}"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        snip_file = state_dir / "snip-test.png"
+        # Valid 1x1 transparent PNG bytes so VertexRouterBackend base64 encodes cleanly if needed
+        snip_file.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        class _InspectRouter(IntentRouter):
+            def route(self, event, *, on_stream_preview=None):  # type: ignore[override]
+                seen_images.append(event.snapshot.image_path)
+                return super().route(event, on_stream_preview=on_stream_preview)
+
+        router = _InspectRouter(backend=VertexRouterBackend(transport=fake_transport))
+        executor = ActionExecutor(state_dir=state_dir, macos_integrations=False, suppress_os_notifications=True)
+
+        res = run_inline_prompt(
+            "",
+            probe=_StaticProbe(ClipboardSnapshot(change_count=12, text="unrelated clip", frontmost_app="Xcode")),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            explicit_image_path=str(snip_file),
+            conversation_history=formatted,
+        )
+        self.assertEqual(res["decision"]["intent"], "answer")
+        self.assertEqual(seen_images[-1], str(snip_file))
+        self.assertIn("[Active Reader Session History", seen_prompts[-1])
+        mem.clear()
+        self.assertEqual(mem.turns, [])
 
 
 if __name__ == "__main__":
