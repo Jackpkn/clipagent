@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS source_permissions (
     source VARCHAR(64) PRIMARY KEY REFERENCES sources(source) ON DELETE CASCADE,
     allowed BOOLEAN NOT NULL DEFAULT TRUE,
     paused BOOLEAN NOT NULL DEFAULT FALSE,
-    default_privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only',
+    default_privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only'
+        CHECK (default_privacy_tier IN ('local_only', 'sanitized_cloud', 'public')),
     retention_days INT NOT NULL DEFAULT 90,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS events (
     timestamp TIMESTAMPTZ NOT NULL,
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     dedupe_hash VARCHAR(64) NOT NULL UNIQUE,
-    privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only',
+    privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only'
+        CHECK (privacy_tier IN ('local_only', 'sanitized_cloud', 'public')),
     domain_or_app VARCHAR(255) NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -45,7 +47,8 @@ CREATE INDEX IF NOT EXISTS idx_events_domain_or_app ON events(domain_or_app);
 CREATE TABLE IF NOT EXISTS memories (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     plane VARCHAR(32) NOT NULL DEFAULT 'semantic',
-    privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only',
+    privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only'
+        CHECK (privacy_tier IN ('local_only', 'sanitized_cloud', 'public')),
     summary TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
     status VARCHAR(32) NOT NULL DEFAULT 'active',
@@ -82,7 +85,8 @@ CREATE TABLE IF NOT EXISTS intent_hypotheses (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     title VARCHAR(255) NOT NULL,
     latent_goal TEXT NOT NULL,
-    privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only',
+    privacy_tier VARCHAR(32) NOT NULL DEFAULT 'local_only'
+        CHECK (privacy_tier IN ('local_only', 'sanitized_cloud', 'public')),
     status VARCHAR(32) NOT NULL DEFAULT 'emerging',
     confidence DOUBLE PRECISION NOT NULL DEFAULT 0.5,
     supporting_evidence JSONB NOT NULL DEFAULT '[]'::jsonb,

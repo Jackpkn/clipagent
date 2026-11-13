@@ -1,6 +1,5 @@
 """Tests for PIME Brain configuration, domain models, and SQL schema."""
 
-import os
 import re
 from pathlib import Path
 import pytest

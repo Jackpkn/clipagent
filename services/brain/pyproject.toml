@@ -19,7 +19,6 @@ dependencies = [
     "mcp>=1.0.0",
     "watchdog>=5.0.0",
     "pypdf>=5.0.0",
-    "pytest>=8.0.0",
 ]
 
 [project.optional-dependencies]

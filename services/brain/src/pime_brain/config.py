@@ -1,6 +1,6 @@
 """PIME Brain configuration and environment initialization."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import secrets
@@ -58,6 +58,7 @@ def load_config(pime_dir: Path | str | None = None) -> BrainConfig:
     # 0600 bearer token
     token_file = target_dir / "auth_token"
     if token_file.is_file():
+        token_file.chmod(0o600)
         token = token_file.read_text(encoding="utf-8").strip()
     else:
         token = secrets.token_hex(32)
