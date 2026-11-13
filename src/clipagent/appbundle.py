@@ -269,8 +269,8 @@ def build_companion_app_bundle(
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "Tori",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.2.0",
-        "CFBundleVersion": "12",
+        "CFBundleShortVersionString": "1.3.0",
+        "CFBundleVersion": "13",
         "LSMinimumSystemVersion": "14.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
@@ -302,7 +302,7 @@ def build_companion_dmg(
 ) -> Path:
     root = project_root()
     src_app = (app_bundle or build_companion_app_bundle()).expanduser().resolve()
-    out_dmg = (dmg_path or (root / "dist" / "Tori-1.2.0.dmg")).expanduser()
+    out_dmg = (dmg_path or (root / "dist" / "Tori-1.3.0.dmg")).expanduser()
     out_dmg.parent.mkdir(parents=True, exist_ok=True)
     out_dmg.unlink(missing_ok=True)
 

@@ -10,7 +10,13 @@ import time
 from typing import Any, Callable
 
 from clipagent.actions import ActionExecutor
-from clipagent.context import capture_active_screen_image, should_auto_capture_screen
+from clipagent.context import (
+    capture_active_screen_image,
+    extract_single_http_url,
+    fetch_url_readable_context,
+    should_auto_capture_screen,
+    should_fetch_copied_url,
+)
 from clipagent.gatekeeper import Gatekeeper
 from clipagent.models import (
     ActionResult,
@@ -19,7 +25,7 @@ from clipagent.models import (
     IntentType,
     RouteDecision,
 )
-from clipagent.router import IntentRouter
+from clipagent.router import IntentRouter, RequestCancelledError
 
 
 def format_done_event(
@@ -375,8 +381,12 @@ def run_inline_prompt(
     is_voice: bool = False,
     state_dir: Path | None = None,
     screen_capturer: Callable[[], str] | None = None,
+    url_fetcher: Callable[[str], dict[str, str] | None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Route an explicit user instruction ('explain', 'remind me', search, snip, or voice) with optional context."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelledError("Stopped by user")
     clean_instruction = instruction.strip()
     clean_prev = previous_output.strip()
     clean_history = conversation_history.strip()
@@ -421,9 +431,31 @@ def run_inline_prompt(
     elif clean_prev:
         context_blocks.append(f"Previous Tori output to refine:\n{clean_prev}")
     elif safe_clip_text and not has_explicit_img:
-        context_blocks.append(
-            f"[Available Clipboard Context — use ONLY if relevant, ignore if unrelated]:\n{safe_clip_text}"
-        )
+        copied_url = extract_single_http_url(safe_clip_text)
+        fetched_url_doc: dict[str, str] | None = None
+        if (
+            copied_url
+            and should_fetch_copied_url(clean_instruction)
+            and (url_fetcher is not None or router.backend_name != "rules")
+        ):
+            if on_thinking is not None:
+                on_thinking("Reading copied link…")
+            fetcher_fn = url_fetcher or fetch_url_readable_context
+            fetched_url_doc = fetcher_fn(copied_url)
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("Stopped by user")
+
+        if fetched_url_doc and fetched_url_doc.get("content"):
+            page_title = fetched_url_doc.get("title", "").strip()
+            title_header = f"\nPage Title: {page_title}" if page_title else ""
+            context_blocks.append(
+                f"[Fetched Web Page Content for Copied URL: {copied_url}]{title_header}\n"
+                f"{fetched_url_doc['content']}"
+            )
+        else:
+            context_blocks.append(
+                f"[Available Clipboard Context — use ONLY if relevant, ignore if unrelated]:\n{safe_clip_text}"
+            )
 
     if has_explicit_img:
         final_image_path = resolved_explicit_img
@@ -489,6 +521,7 @@ def run_inline_prompt(
         on_stream_preview=on_stream_preview,
         pause_on_sensitive=pause_on_sensitive,
         on_pending_command=_wrapped_pending if on_pending_command is not None else None,
+        cancel_event=cancel_event,
     )
     if on_result is not None:
         on_result(decision, action)
@@ -515,6 +548,7 @@ def resume_pending_command(
     on_stream_preview: Callable[[str, str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
     on_pending_command: Callable[[PendingCommandSession], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     cmd_str = (session.pending_decision.command or session.pending_decision.body or "").strip()
     decision, action = execute_agentic_route(
@@ -530,6 +564,7 @@ def resume_pending_command(
         initial_observations=list(session.observations),
         initial_seen_commands=set(session.seen_commands),
         on_pending_command=on_pending_command,
+        cancel_event=cancel_event,
     )
     if on_result is not None:
         on_result(decision, action)
@@ -561,10 +596,18 @@ def execute_agentic_route(
     initial_observations: list[str] | None = None,
     initial_seen_commands: set[str] | None = None,
     on_pending_command: Callable[[PendingCommandSession], None] | None = None,
+    cancel_event: threading.Event | None = None,
     max_command_steps: int = 3,
 ) -> tuple[RouteDecision, ActionResult]:
     """Route an event and, when `run_command` is chosen, feed command returns back to Gemini to verify & explain."""
-    decision = initial_decision or router.route(enriched, on_stream_preview=on_stream_preview)
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelledError("Stopped by user")
+    route_kwargs: dict[str, Any] = {"on_stream_preview": on_stream_preview}
+    if cancel_event is not None:
+        route_kwargs["cancel_event"] = cancel_event
+    decision = initial_decision or router.route(enriched, **route_kwargs)
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelledError("Stopped by user")
     if (
         decision.intent != IntentType.RUN_COMMAND
         or router.backend_name == "rules"
@@ -580,6 +623,8 @@ def execute_agentic_route(
     base_snap = enriched.snapshot
 
     for step_idx in range(max_command_steps):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         cmd_str = (decision.command or decision.body or "").strip()
         if not cmd_str or cmd_str in seen_commands:
             break
@@ -653,7 +698,7 @@ def execute_agentic_route(
         )
         next_decision = router.route(
             EnrichedEvent(snapshot=obs_snap, trigger_mode=enriched.trigger_mode),
-            on_stream_preview=on_stream_preview,
+            **route_kwargs,
         )
         if next_decision.intent == IntentType.IGNORE:
             if next_decision.body.strip():

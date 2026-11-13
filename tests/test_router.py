@@ -6,6 +6,7 @@ from clipagent.router import (
     DEFAULT_GEMINI_MODEL,
     IntentRouter,
     OllamaRouterBackend,
+    RequestCancelledError,
     RuleBasedRouterBackend,
     VertexRouterBackend,
     consume_vertex_sse_stream,
@@ -235,6 +236,24 @@ class IntentRouterTests(unittest.TestCase):
         self.assertEqual(parsed.intent, IntentType.ANSWER)
         self.assertEqual(parsed.title, "TCP Handshake")
         self.assertEqual(parsed.body, "1. SYN\n2. SYN-ACK\n3. ACK")
+
+        import threading
+
+        cancel_ev = threading.Event()
+        seen_before_cancel: list[str] = []
+
+        def _preview_and_stop(_title: str, body: str) -> None:
+            seen_before_cancel.append(body)
+            cancel_ev.set()
+
+        with self.assertRaises(RequestCancelledError):
+            consume_vertex_sse_stream(
+                sse_chunks,
+                on_stream_preview=_preview_and_stop,
+                cancel_event=cancel_ev,
+                throttle_sec=0.0,
+            )
+        self.assertEqual(seen_before_cancel, ["1. SYN\n"])
 
 
 if __name__ == "__main__":

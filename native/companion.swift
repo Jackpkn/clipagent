@@ -193,6 +193,7 @@ struct DoneResultItem: Equatable {
 enum MarkdownBlock: Equatable, Identifiable {
     case heading(id: Int, level: Int, text: String)
     case codeBlock(id: Int, language: String, code: String)
+    case table(id: Int, headers: [String], alignments: [HorizontalAlignment], rows: [[String]])
     case bulletItem(id: Int, indent: Int, text: String)
     case numberedItem(id: Int, indent: Int, marker: String, text: String)
     case quote(id: Int, text: String)
@@ -203,6 +204,7 @@ enum MarkdownBlock: Equatable, Identifiable {
         switch self {
         case .heading(let id, _, _),
              .codeBlock(let id, _, _),
+             .table(let id, _, _, _),
              .bulletItem(let id, _, _),
              .numberedItem(let id, _, _, _),
              .quote(let id, _),
@@ -211,6 +213,67 @@ enum MarkdownBlock: Equatable, Identifiable {
             return id
         }
     }
+}
+
+private func parseMarkdownTableCells(_ rawLine: String) -> [String] {
+    var s = rawLine.trimmingCharacters(in: .whitespaces)
+    if s.hasPrefix("|") {
+        s.removeFirst()
+    }
+    if s.hasSuffix("|") && !s.hasSuffix("\\|") {
+        s.removeLast()
+    }
+    var cells: [String] = []
+    var current = ""
+    var escaped = false
+    for ch in s {
+        if escaped {
+            if ch != "|" {
+                current.append("\\")
+            }
+            current.append(ch)
+            escaped = false
+        } else if ch == "\\" {
+            escaped = true
+        } else if ch == "|" {
+            cells.append(current.trimmingCharacters(in: .whitespaces))
+            current = ""
+        } else {
+            current.append(ch)
+        }
+    }
+    if escaped {
+        current.append("\\")
+    }
+    cells.append(current.trimmingCharacters(in: .whitespaces))
+    return cells
+}
+
+private func parseMarkdownTableAlignments(_ rawLine: String, expectedColumns: Int) -> [HorizontalAlignment]? {
+    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+    guard trimmed.contains("|"), trimmed.contains("-") else { return nil }
+    let cells = parseMarkdownTableCells(trimmed)
+    guard cells.count == expectedColumns, expectedColumns >= 2 else { return nil }
+    var alignments: [HorizontalAlignment] = []
+    for cell in cells {
+        guard !cell.isEmpty else { return nil }
+        let startsColon = cell.hasPrefix(":")
+        let endsColon = cell.hasSuffix(":")
+        var core = cell
+        if startsColon { core.removeFirst() }
+        if endsColon && !core.isEmpty { core.removeLast() }
+        guard core.count >= 3, core.allSatisfy({ $0 == "-" }) else {
+            return nil
+        }
+        if startsColon && endsColon {
+            alignments.append(.center)
+        } else if endsColon {
+            alignments.append(.trailing)
+        } else {
+            alignments.append(.leading)
+        }
+    }
+    return alignments
 }
 
 private func parseNumberedListPrefix(_ trimmed: String) -> (marker: String, rest: String)? {
@@ -321,12 +384,47 @@ func parseMarkdownBlocks(_ raw: String) -> [MarkdownBlock] {
         }
 
         if trimmed.hasPrefix(">") {
-            let quoteBody = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-            if !quoteBody.isEmpty {
-                flushParagraph()
-                blocks.append(.quote(id: nextID, text: quoteBody))
-                nextID += 1
+            flushParagraph()
+            var quoteLines: [String] = []
+            while i < lines.count {
+                let qt = lines[i].trimmingCharacters(in: .whitespaces)
+                guard qt.hasPrefix(">") else { break }
+                let bodyLine = String(qt.dropFirst()).trimmingCharacters(in: .whitespaces)
+                quoteLines.append(bodyLine)
                 i += 1
+            }
+            let joinedQuote = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joinedQuote.isEmpty {
+                blocks.append(.quote(id: nextID, text: joinedQuote))
+                nextID += 1
+            }
+            continue
+        }
+
+        if trimmed.contains("|"), i + 1 < lines.count {
+            let headers = parseMarkdownTableCells(trimmed)
+            if headers.count >= 2,
+               headers.contains(where: { !$0.isEmpty }),
+               let alignments = parseMarkdownTableAlignments(lines[i + 1], expectedColumns: headers.count) {
+                flushParagraph()
+                i += 2
+                var tableRows: [[String]] = []
+                while i < lines.count {
+                    let rowTrimmed = lines[i].trimmingCharacters(in: .whitespaces)
+                    if rowTrimmed.isEmpty || !rowTrimmed.contains("|") || rowTrimmed.hasPrefix("```") || rowTrimmed.hasPrefix("#") {
+                        break
+                    }
+                    var rowCells = parseMarkdownTableCells(rowTrimmed)
+                    if rowCells.count < headers.count {
+                        rowCells.append(contentsOf: Array(repeating: "", count: headers.count - rowCells.count))
+                    } else if rowCells.count > headers.count {
+                        rowCells = Array(rowCells.prefix(headers.count))
+                    }
+                    tableRows.append(rowCells)
+                    i += 1
+                }
+                blocks.append(.table(id: nextID, headers: headers, alignments: alignments, rows: tableRows))
+                nextID += 1
                 continue
             }
         }
@@ -378,11 +476,35 @@ func parseMarkdownBlocks(_ raw: String) -> [MarkdownBlock] {
     return blocks
 }
 
+private let bareLinkDetector: NSDataDetector? = try? NSDataDetector(
+    types: NSTextCheckingResult.CheckingType.link.rawValue
+)
+
 func styledInlineMarkdown(_ text: String, baseFontSize: CGFloat) -> AttributedString {
     let options = AttributedString.MarkdownParsingOptions(
         interpretedSyntax: .inlineOnlyPreservingWhitespace
     )
     var attributed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    if let detector = bareLinkDetector {
+        let snapshotRuns = Array(attributed.runs)
+        for run in snapshotRuns {
+            guard run.link == nil, run.inlinePresentationIntent?.contains(.code) != true else { continue }
+            let sliceStr = String(attributed[run.range].characters)
+            guard sliceStr.contains("http://") || sliceStr.contains("https://") else { continue }
+            let nsRange = NSRange(sliceStr.startIndex..<sliceStr.endIndex, in: sliceStr)
+            for match in detector.matches(in: sliceStr, options: [], range: nsRange) {
+                guard let url = match.url,
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      let swiftRange = Range(match.range, in: sliceStr) else { continue }
+                let startOffset = sliceStr.distance(from: sliceStr.startIndex, to: swiftRange.lowerBound)
+                let lengthOffset = sliceStr.distance(from: swiftRange.lowerBound, to: swiftRange.upperBound)
+                let attrStart = attributed.characters.index(run.range.lowerBound, offsetBy: startOffset)
+                let attrEnd = attributed.characters.index(attrStart, offsetBy: lengthOffset)
+                attributed[attrStart..<attrEnd].link = url
+            }
+        }
+    }
     for run in attributed.runs {
         if run.inlinePresentationIntent?.contains(.code) == true {
             attributed[run.range].font = .system(
@@ -439,11 +561,15 @@ private func measureReaderMarkdownTextHeight(
 
 func estimateIdealReaderSize(for item: DoneResultItem) -> NSSize {
     let blocks = parseMarkdownBlocks(item.body)
-    let hasCodeBlock = blocks.contains { block in
-        if case .codeBlock = block { return true }
-        return false
+    let hasWideBlock = blocks.contains { block in
+        switch block {
+        case .codeBlock, .table:
+            return true
+        default:
+            return false
+        }
     }
-    let panelWidth = hasCodeBlock
+    let panelWidth = hasWideBlock
         ? ReaderLayoutMetrics.codePanelWidth
         : ReaderLayoutMetrics.prosePanelWidth
     let contentWidth = max(200.0, panelWidth - ReaderLayoutMetrics.horizontalContentInset)
@@ -501,6 +627,9 @@ func estimateIdealReaderSize(for item: DoneResultItem) -> NSSize {
         case .codeBlock(_, _, let code):
             let lineCount = max(1, code.components(separatedBy: "\n").count)
             blocksHeight += 51.0 + CGFloat(lineCount) * 18.0
+
+        case .table(_, _, _, let rows):
+            blocksHeight += 38.0 + CGFloat(max(1, rows.count)) * 31.0
 
         case .divider:
             blocksHeight += 9.0
@@ -1160,6 +1289,21 @@ final class CompanionViewModel: ObservableObject {
         sendCommand?(["type": "undo"])
     }
 
+    func cancelActiveRequest() {
+        autoCollapseTask?.cancel()
+        sendCommand?(["type": "cancel_request"])
+        if isStreamingOutput || isRefiningOutput {
+            isStreamingOutput = false
+            isRefiningOutput = false
+        }
+        if case .thinking = mode {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                mode = .idle
+            }
+            onPromptExited?()
+        }
+    }
+
     func toggleOwlVisibility() {
         withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
             showOwl.toggle()
@@ -1291,6 +1435,15 @@ final class CompanionViewModel: ObservableObject {
             let sub = (msg["subtitle"] as? String) ?? "Thinking…"
             withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
                 mode = .thinking(sub)
+            }
+        case "cancelled":
+            autoCollapseTask?.cancel()
+            isStreamingOutput = false
+            isRefiningOutput = false
+            if case .thinking = mode {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                    mode = .idle
+                }
             }
         case "stream_chunk":
             autoCollapseTask?.cancel()
@@ -2402,6 +2555,85 @@ struct MarkdownCodeBlockView: View {
     }
 }
 
+struct MarkdownTableView: View {
+    let headers: [String]
+    let alignments: [HorizontalAlignment]
+    let rows: [[String]]
+
+    private func textAlignment(for index: Int) -> TextAlignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case .center:
+            return .center
+        case .trailing:
+            return .trailing
+        default:
+            return .leading
+        }
+    }
+
+    private func frameAlignment(for index: Int) -> Alignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case .center:
+            return .center
+        case .trailing:
+            return .trailing
+        default:
+            return .leading
+        }
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, header in
+                        Text(styledInlineMarkdown(header, baseFontSize: 12.2))
+                            .font(.system(size: 12.2, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.96))
+                            .multilineTextAlignment(textAlignment(for: colIdx))
+                            .frame(minWidth: 74, maxWidth: 260, alignment: frameAlignment(for: colIdx))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7.5)
+                    }
+                }
+                .background(Color.white.opacity(0.07))
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                    Rectangle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(height: 1)
+                        .gridCellUnsizedAxes(.horizontal)
+
+                    GridRow {
+                        ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
+                            Text(styledInlineMarkdown(cell, baseFontSize: 12.4))
+                                .font(.system(size: 12.4, weight: .regular))
+                                .foregroundStyle(Color.white.opacity(0.90))
+                                .lineSpacing(2.5)
+                                .multilineTextAlignment(textAlignment(for: colIdx))
+                                .frame(minWidth: 74, maxWidth: 260, alignment: frameAlignment(for: colIdx))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6.5)
+                        }
+                    }
+                    .background(rowIdx % 2 == 1 ? Color.white.opacity(0.025) : Color.clear)
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.black.opacity(0.36))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.13), lineWidth: 1.0)
+        )
+    }
+}
+
 struct MarkdownDocumentView: View {
     @ObservedObject var viewModel: CompanionViewModel
     let markdown: String
@@ -2475,6 +2707,13 @@ struct MarkdownDocumentView: View {
                         code: code
                     )
 
+                case .table(_, let headers, let alignments, let rows):
+                    MarkdownTableView(
+                        headers: headers,
+                        alignments: alignments,
+                        rows: rows
+                    )
+
                 case .divider:
                     Rectangle()
                         .fill(Color.white.opacity(0.12))
@@ -2485,6 +2724,10 @@ struct MarkdownDocumentView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            NSWorkspace.shared.open(url)
+            return .handled
+        })
     }
 }
 
@@ -2609,6 +2852,23 @@ struct OutputReaderView: View {
                     viewModel.toggleReaderZoom()
                 })
             )
+
+            if viewModel.isRefiningOutput || viewModel.isStreamingOutput {
+                Button(action: { viewModel.cancelActiveRequest() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("Stop")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(red: 1.0, green: 0.62, blue: 0.58))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color(red: 1.0, green: 0.36, blue: 0.36).opacity(0.18)))
+                }
+                .buttonStyle(.plain)
+                .help("Stop generating (Esc)")
+            }
 
             if info.status == "copied_chat_reply" {
                 Button(action: {
@@ -2925,8 +3185,18 @@ struct FloatingCompanionView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.90))
                     .lineLimit(1)
+
+                Button(action: { viewModel.cancelActiveRequest() }) {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.64, blue: 0.60))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .help("Stop request")
             }
-            .padding(.horizontal, 15)
+            .padding(.horizontal, 13)
             .frame(height: 40)
 
         case .confirmCommand(let req):
@@ -4159,7 +4429,12 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         viewModel.isReaderWide = false
 
         rp.onCloseRequested = { [weak self] in
-            self?.viewModel.closeReader()
+            guard let self = self else { return }
+            if self.viewModel.isStreamingOutput || self.viewModel.isRefiningOutput {
+                self.viewModel.cancelActiveRequest()
+            } else {
+                self.viewModel.closeReader()
+            }
         }
 
         let readerRoot = OutputReaderView(viewModel: viewModel)
@@ -4671,6 +4946,52 @@ if cliOpts.selfTest {
         exit(1)
     }
 
+    let linkedAttr = styledInlineMarkdown(
+        "Visit [Tori Repo](https://github.com/Jackpkn/clipagent) or https://example.com/docs",
+        baseFontSize: 13.4
+    )
+    let detectedLinks = linkedAttr.runs.compactMap { $0.link?.absoluteString }
+    guard detectedLinks.contains("https://github.com/Jackpkn/clipagent"),
+          detectedLinks.contains("https://example.com/docs") else {
+        fputs("Expected both Markdown links and bare URLs to be clickable, got \(detectedLinks)\n", stderr)
+        exit(1)
+    }
+
+    let tableAndQuoteMarkdown = """
+    > First blockquote line
+    > Second blockquote line
+
+    | Feature | Mode | Latency |
+    | :--- | :---: | ---: |
+    | SSE Stream | Live | 300ms |
+    | URL Reader | Safe | 400ms |
+    """
+    let richBlocks = parseMarkdownBlocks(tableAndQuoteMarkdown)
+    guard richBlocks.count == 2,
+          case .quote(_, let joinedQuote) = richBlocks[0],
+          joinedQuote == "First blockquote line\nSecond blockquote line",
+          case .table(_, let tblHeaders, let tblAligns, let tblRows) = richBlocks[1],
+          tblHeaders == ["Feature", "Mode", "Latency"],
+          tblAligns.count == 3,
+          tblRows.count == 2,
+          tblRows[0] == ["SSE Stream", "Live", "300ms"] else {
+        fputs("Expected coalesced quote + parsed GFM table, got \(richBlocks)\n", stderr)
+        exit(1)
+    }
+    let tableReplySize = estimateIdealReaderSize(
+        for: DoneResultItem(
+            title: "Comparison",
+            subtitle: "",
+            body: tableAndQuoteMarkdown,
+            status: "answered",
+            canUndo: false
+        )
+    )
+    guard tableReplySize.width == ReaderLayoutMetrics.codePanelWidth else {
+        fputs("Table-containing reply should widen to codePanelWidth, got \(tableReplySize)\n", stderr)
+        exit(1)
+    }
+
     let shortReplySize = estimateIdealReaderSize(
         for: DoneResultItem(
             title: "Hey there!",
@@ -4946,6 +5267,35 @@ if cliOpts.selfTest {
               titles.contains("AI Model & API Key…"),
               titles.contains("Quit Tori") else {
             fputs("Status menu missing expected items: \(titles)\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
+            "type": "stream_chunk",
+            "title": "Partial Stream",
+            "body": "First paragraph streamed before Stop…",
+        ])
+        guard vm.isStreamingOutput, vm.isReaderVisible else {
+            fputs("Expected streaming state before cancelActiveRequest\n", stderr)
+            exit(1)
+        }
+        vm.cancelActiveRequest()
+        guard !vm.isStreamingOutput,
+              vm.isReaderVisible,
+              vm.activeOutput?.body == "First paragraph streamed before Stop…",
+              sentPayloads.last?["type"] as? String == "cancel_request" else {
+            fputs("cancelActiveRequest during stream should preserve partial output and emit cancel_request\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent(["type": "thinking", "subtitle": "Reading copied link…"])
+        guard case .thinking = vm.mode else {
+            fputs("Expected .thinking before cancelActiveRequest\n", stderr)
+            exit(1)
+        }
+        vm.cancelActiveRequest()
+        guard case .idle = vm.mode else {
+            fputs("cancelActiveRequest during .thinking should return mode to .idle\n", stderr)
             exit(1)
         }
     }

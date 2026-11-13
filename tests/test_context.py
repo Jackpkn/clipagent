@@ -3,7 +3,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from clipagent.context import capture_active_screen_image, should_auto_capture_screen
+from clipagent.context import (
+    capture_active_screen_image,
+    extract_single_http_url,
+    fetch_url_readable_context,
+    html_to_readable_text,
+    is_safe_public_url,
+    should_auto_capture_screen,
+)
 
 
 class ScreenContextTests(unittest.TestCase):
@@ -31,6 +38,58 @@ class ScreenContextTests(unittest.TestCase):
                 path = capture_active_screen_image(state_dir)
                 self.assertTrue(path.endswith("screen_look.png"))
                 self.assertTrue(Path(path).is_file())
+
+    def test_safe_url_validation_and_readable_html_extraction(self) -> None:
+        self.assertEqual(
+            extract_single_http_url("  https://docs.python.org/3/library/asyncio.html  "),
+            "https://docs.python.org/3/library/asyncio.html",
+        )
+        self.assertEqual(extract_single_http_url("check https://example.com right now"), "")
+        self.assertEqual(extract_single_http_url("file:///etc/passwd"), "")
+
+        self.assertTrue(is_safe_public_url("https://github.com/Jackpkn/clipagent"))
+        self.assertFalse(is_safe_public_url("http://localhost:8080/admin"))
+        self.assertFalse(is_safe_public_url("http://127.0.0.1:11434/api/tags"))
+        self.assertFalse(is_safe_public_url("http://192.168.1.10/router"))
+        self.assertFalse(is_safe_public_url("http://169.254.169.254/latest/meta-data/"))
+        self.assertFalse(is_safe_public_url("http://internal.local/secret"))
+
+        sample_html = """
+        <html>
+          <head>
+            <title>  Tori Architecture Guide  </title>
+            <script>window.secret = 'ignore_me';</script>
+            <style>body { color: white; }</style>
+          </head>
+          <body>
+            <h1>Overview</h1>
+            <p>Tori streams Gemini tokens in real time.</p>
+            <ul><li>Zero-terminal setup</li><li>60fps eye tracking</li></ul>
+          </body>
+        </html>
+        """
+        title, text = html_to_readable_text(sample_html)
+        self.assertEqual(title, "Tori Architecture Guide")
+        self.assertIn("Overview", text)
+        self.assertIn("- Zero-terminal setup", text)
+        self.assertNotIn("ignore_me", text)
+
+        fetched = fetch_url_readable_context(
+            "https://example.com/guide",
+            opener=lambda _url, _timeout: ("text/html; charset=utf-8", sample_html.encode("utf-8")),
+        )
+        self.assertIsNotNone(fetched)
+        assert fetched is not None
+        self.assertEqual(fetched["title"], "Tori Architecture Guide")
+        self.assertIn("Tori streams Gemini tokens", fetched["content"])
+
+        # Blocked private/local URLs must never even invoke opener
+        self.assertIsNone(
+            fetch_url_readable_context(
+                "http://127.0.0.1:8000/private",
+                opener=lambda _u, _t: ("text/plain", b"should-not-run"),
+            )
+        )
 
 
 if __name__ == "__main__":

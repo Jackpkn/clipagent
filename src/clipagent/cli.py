@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import sys
+import threading
 import time
 from typing import Any, Callable
 import urllib.request
@@ -43,6 +44,7 @@ from clipagent.router import (
     DEFAULT_VERTEX_PROJECT,
     GeminiRouterBackend,
     IntentRouter,
+    RequestCancelledError,
     OllamaRouterBackend,
     RouterBackend,
     RuleBasedRouterBackend,
@@ -154,6 +156,7 @@ def _process_snapshot(
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
     on_pending_command: Callable[[PendingCommandSession], None] | None = None,
     pause_on_sensitive: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     verdict = gatekeeper.evaluate(
         snapshot,
@@ -181,6 +184,7 @@ def _process_snapshot(
         on_stream_preview=on_stream_preview,
         pause_on_sensitive=pause_on_sensitive,
         on_pending_command=on_pending_command,
+        cancel_event=cancel_event,
     )
     if on_result is not None:
         on_result(decision, action)
@@ -319,11 +323,17 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         return eff_m or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
 
     router = _build_active_router(rt)
+    active_cancel_event = threading.Event()
+
+    def _on_ipc_command(msg: dict[str, Any]) -> None:
+        if str(msg.get("type") or "") == "cancel_request":
+            active_cancel_event.set()
+        cmd_queue.put(msg)
 
     if getattr(args, "companion_sock", None):
         ipc = CompanionIPCServer(
             Path(args.companion_sock).expanduser(),
-            on_command=cmd_queue.put,
+            on_command=_on_ipc_command,
         )
         ipc.start()
 
@@ -363,10 +373,14 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     _broadcast_status(paused=bool(rt["paused"]), muted_apps=list(rt["ignored_apps"]), runtime_cfg=rt)
 
     def _emit_thinking(subtitle: str) -> None:
+        if active_cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         if ipc is not None:
             ipc.broadcast({"type": "thinking", "subtitle": subtitle})
 
     def _emit_stream(title: str, partial_body: str) -> None:
+        if active_cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         if ipc is not None and partial_body:
             ipc.broadcast(
                 {
@@ -377,6 +391,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
             )
 
     def _emit_result(decision: RouteDecision, action: ActionResult) -> None:
+        if active_cancel_event.is_set():
+            return
         if ipc is not None:
             ipc.broadcast(format_done_event(decision, action))
 
@@ -564,6 +580,11 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         ipc.broadcast(format_done_event(None, undo_res))
                 elif cmd_type == "clear_session":
                     session_memory.clear()
+                elif cmd_type == "cancel_request":
+                    active_cancel_event.set()
+                    pending_cmd_session = None
+                    if ipc is not None:
+                        ipc.broadcast({"type": "cancelled"})
                 elif cmd_type == "confirm_command_response":
                     approved = bool(cmd.get("approved"))
                     sess = pending_cmd_session
@@ -585,6 +606,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         continue
                     dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
                     executor.set_targets(calendar_target=dyn["calendar_target"])
+                    active_cancel_event = threading.Event()
                     try:
                         res = await asyncio.to_thread(
                             resume_pending_command,
@@ -595,6 +617,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             on_stream_preview=_emit_stream,
                             on_result=_emit_result,
                             on_pending_command=_store_pending,
+                            cancel_event=active_cancel_event,
                         )
                         if sess.user_instruction:
                             _record_session_turn(
@@ -603,6 +626,9 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                                 is_refine=sess.is_refinement,
                             )
                         _print_pipeline_summary(res, as_json=args.json)
+                    except RequestCancelledError:
+                        if ipc is not None:
+                            ipc.broadcast({"type": "cancelled"})
                     except Exception as exc:
                         print(f"[Tori Warning] Approved command failed: {exc}")
                         if ipc is not None:
@@ -630,6 +656,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     conv_ctx = session_memory.format_context() if is_refine else ""
                     dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
                     executor.set_targets(calendar_target=dyn["calendar_target"])
+                    active_cancel_event = threading.Event()
                     try:
                         res = await asyncio.to_thread(
                             run_inline_prompt,
@@ -650,6 +677,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             conversation_history=conv_ctx,
                             is_voice=is_voice,
                             state_dir=state_dir,
+                            cancel_event=active_cancel_event,
                         )
                         _record_session_turn(
                             instruction or "Explain screen region",
@@ -657,6 +685,9 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             is_refine=is_refine,
                         )
                         _print_pipeline_summary(res, as_json=args.json)
+                    except RequestCancelledError:
+                        if ipc is not None:
+                            ipc.broadcast({"type": "cancelled"})
                     except Exception as exc:
                         print(f"[Tori Warning] Prompt failed: {exc}")
                         if ipc is not None:
@@ -691,6 +722,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                                 f"| {nudge_ev['subtitle']}"
                             )
                 else:
+                    active_cancel_event = threading.Event()
                     try:
                         pending_cmd_session = None
                         res = await asyncio.to_thread(
@@ -705,8 +737,12 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             on_result=_emit_result,
                             on_pending_command=_store_pending,
                             pause_on_sensitive=(ipc is not None),
+                            cancel_event=active_cancel_event,
                         )
                         _print_pipeline_summary(res, as_json=args.json)
+                    except RequestCancelledError:
+                        if ipc is not None:
+                            ipc.broadcast({"type": "cancelled"})
                     except Exception as exc:
                         print(f"[Tori Warning] Failed to process clipboard event: {exc}")
                         if ipc is not None:

@@ -66,6 +66,9 @@ class CompanionBinaryTests(unittest.TestCase):
             "AI Model & API Key",
             "update_ai_config",
             "populateStatusMenu",
+            "MarkdownTableView",
+            "cancelActiveRequest",
+            "cancel_request",
             "Pause Tori",
             "Quit Tori",
         ):

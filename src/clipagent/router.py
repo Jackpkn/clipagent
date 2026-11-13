@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Protocol
 import urllib.error
@@ -15,6 +16,10 @@ from clipagent.integrations import extract_first_email, list_recent_local_files
 from clipagent.models import EnrichedEvent, IntentType, RouteDecision
 
 StreamPreviewCallback = Callable[[str, str], None]
+
+
+class RequestCancelledError(Exception):
+    """Raised when an active LLM stream or agentic route is cancelled by the user."""
 
 DEFAULT_GEMINI_MODEL = "gemini-4-argon"
 DEFAULT_VERTEX_PROJECT = "aisre-509712"
@@ -250,6 +255,7 @@ def consume_vertex_sse_stream(
     raw_lines: Any,
     *,
     on_stream_preview: StreamPreviewCallback | None = None,
+    cancel_event: threading.Event | None = None,
     throttle_sec: float = 0.04,
 ) -> str:
     acc_text: list[str] = []
@@ -259,6 +265,8 @@ def consume_vertex_sse_stream(
     last_emitted_len = 0
 
     for raw_line in raw_lines:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         line = (
             raw_line.decode("utf-8", errors="replace")
             if isinstance(raw_line, (bytes, bytearray))
@@ -477,18 +485,18 @@ class VertexRouterBackend:
         body_bytes: bytes,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         token = self._get_adc_access_token()
         host = (
             "https://aiplatform.googleapis.com"
             if self._location == "global"
             else f"https://{self._location}-aiplatform.googleapis.com"
         )
-        suffix = (
-            ":streamGenerateContent?alt=sse"
-            if on_stream_preview is not None
-            else ":generateContent"
-        )
+        use_sse = on_stream_preview is not None or cancel_event is not None
+        suffix = ":streamGenerateContent?alt=sse" if use_sse else ":generateContent"
         url = (
             f"{host}/v1beta1/projects/{self._project}/locations/{self._location}"
             f"/publishers/google/models/{self._model}{suffix}"
@@ -504,8 +512,12 @@ class VertexRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            if on_stream_preview is not None:
-                return consume_vertex_sse_stream(resp, on_stream_preview=on_stream_preview)
+            if use_sse:
+                return consume_vertex_sse_stream(
+                    resp,
+                    on_stream_preview=on_stream_preview,
+                    cancel_event=cancel_event,
+                )
             return extract_candidate_json_text(json.loads(resp.read().decode("utf-8")))
 
     def _call_express_endpoint(
@@ -513,8 +525,12 @@ class VertexRouterBackend:
         body_bytes: bytes,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
-        if on_stream_preview is not None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        use_sse = on_stream_preview is not None or cancel_event is not None
+        if use_sse:
             url = (
                 f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
                 f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
@@ -531,8 +547,12 @@ class VertexRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            if on_stream_preview is not None:
-                return consume_vertex_sse_stream(resp, on_stream_preview=on_stream_preview)
+            if use_sse:
+                return consume_vertex_sse_stream(
+                    resp,
+                    on_stream_preview=on_stream_preview,
+                    cancel_event=cancel_event,
+                )
             return extract_candidate_json_text(json.loads(resp.read().decode("utf-8")))
 
     def _send_body_bytes(
@@ -540,26 +560,24 @@ class VertexRouterBackend:
         body_bytes: bytes,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
+        extra_kwargs: dict[str, Any] = {}
+        if on_stream_preview is not None:
+            extra_kwargs["on_stream_preview"] = on_stream_preview
+        if cancel_event is not None:
+            extra_kwargs["cancel_event"] = cancel_event
+
         if has_vertex_adc_file():
             try:
-                if on_stream_preview is not None:
-                    return self._call_adc_endpoint(body_bytes, on_stream_preview=on_stream_preview)
-                return self._call_adc_endpoint(body_bytes)
+                return self._call_adc_endpoint(body_bytes, **extra_kwargs)
             except urllib.error.HTTPError:
                 if self._api_key:
-                    if on_stream_preview is not None:
-                        return self._call_express_endpoint(
-                            body_bytes,
-                            on_stream_preview=on_stream_preview,
-                        )
-                    return self._call_express_endpoint(body_bytes)
+                    return self._call_express_endpoint(body_bytes, **extra_kwargs)
                 raise
 
         if self._api_key:
-            if on_stream_preview is not None:
-                return self._call_express_endpoint(body_bytes, on_stream_preview=on_stream_preview)
-            return self._call_express_endpoint(body_bytes)
+            return self._call_express_endpoint(body_bytes, **extra_kwargs)
 
         raise RuntimeError(
             "Vertex AI requires either `gcloud auth application-default login` "
@@ -571,11 +589,21 @@ class VertexRouterBackend:
         event: EnrichedEvent,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RouteDecision:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         prompt = format_router_prompt(event)
-        use_search = event.trigger_mode in {"inline_prompt", "voice_prompt"} and not event.snapshot.has_image
+        has_fetched_url_ctx = "[Fetched Web Page Content for Copied URL:" in event.snapshot.text
+        use_search = (
+            event.trigger_mode in {"inline_prompt", "voice_prompt"}
+            and not event.snapshot.has_image
+            and not has_fetched_url_ctx
+        )
         last_err: Exception | None = None
         for attempt in range(self._max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RequestCancelledError("Stopped by user")
             try:
                 if self._transport is not None:
                     raw = self._transport(prompt, self._model)
@@ -584,6 +612,7 @@ class VertexRouterBackend:
                         raw = self._send_body_bytes(
                             self._build_event_request_body(event, enable_google_search=use_search),
                             on_stream_preview=on_stream_preview,
+                            cancel_event=cancel_event,
                         )
                     except urllib.error.HTTPError as http_exc:
                         if use_search and http_exc.code == 400:
@@ -591,10 +620,13 @@ class VertexRouterBackend:
                             raw = self._send_body_bytes(
                                 self._build_event_request_body(event, enable_google_search=False),
                                 on_stream_preview=on_stream_preview,
+                                cancel_event=cancel_event,
                             )
                         else:
                             raise
                 return parse_route_decision(raw)
+            except RequestCancelledError:
+                raise
             except urllib.error.HTTPError as exc:
                 last_err = exc
                 if exc.code not in {429, 500, 502, 503, 504} or attempt >= self._max_retries:
@@ -675,7 +707,10 @@ class GeminiRouterBackend:
         prompt: str,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY is not set")
         if self._api_key.startswith("AQ."):
@@ -683,9 +718,11 @@ class GeminiRouterBackend:
             return vb._send_body_bytes(
                 vb._build_event_request_body(event),
                 on_stream_preview=on_stream_preview,
+                cancel_event=cancel_event,
             )
 
-        if on_stream_preview is not None:
+        use_sse = on_stream_preview is not None or cancel_event is not None
+        if use_sse:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
@@ -712,8 +749,12 @@ class GeminiRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            if on_stream_preview is not None:
-                return consume_vertex_sse_stream(resp, on_stream_preview=on_stream_preview)
+            if use_sse:
+                return consume_vertex_sse_stream(
+                    resp,
+                    on_stream_preview=on_stream_preview,
+                    cancel_event=cancel_event,
+                )
             body = json.loads(resp.read().decode("utf-8"))
         return extract_candidate_json_text(body)
 
@@ -722,12 +763,20 @@ class GeminiRouterBackend:
         event: EnrichedEvent,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RouteDecision:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         prompt = format_router_prompt(event)
         if self._transport is not None:
             return parse_route_decision(self._transport(prompt))
         return parse_route_decision(
-            self._send_event(event, prompt, on_stream_preview=on_stream_preview)
+            self._send_event(
+                event,
+                prompt,
+                on_stream_preview=on_stream_preview,
+                cancel_event=cancel_event,
+            )
         )
 
 
@@ -913,12 +962,27 @@ class IntentRouter:
         event: EnrichedEvent,
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RouteDecision:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        extra_kwargs: dict[str, Any] = {}
         if on_stream_preview is not None:
+            extra_kwargs["on_stream_preview"] = on_stream_preview
+        if cancel_event is not None:
+            extra_kwargs["cancel_event"] = cancel_event
+
+        if extra_kwargs:
             try:
-                decision = self._backend.classify(event, on_stream_preview=on_stream_preview)  # type: ignore[call-arg]
+                decision = self._backend.classify(event, **extra_kwargs)  # type: ignore[call-arg]
             except TypeError:
-                decision = self._backend.classify(event)
+                if on_stream_preview is not None:
+                    try:
+                        decision = self._backend.classify(event, on_stream_preview=on_stream_preview)  # type: ignore[call-arg]
+                    except TypeError:
+                        decision = self._backend.classify(event)
+                else:
+                    decision = self._backend.classify(event)
         else:
             decision = self._backend.classify(event)
         if decision.intent != IntentType.IGNORE and decision.confidence < self._min_confidence:

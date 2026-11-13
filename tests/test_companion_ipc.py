@@ -464,6 +464,65 @@ class CompanionIPCTests(unittest.TestCase):
         mem.clear()
         self.assertEqual(mem.turns, [])
 
+    def test_copied_url_grounded_fetch_and_request_cancellation(self) -> None:
+        import threading
+
+        from clipagent.router import RequestCancelledError
+
+        captured_prompts: list[str] = []
+
+        def _fake_vertex(prompt: str, _model: str) -> str:
+            captured_prompts.append(prompt)
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "confidence": 0.97,
+                    "reasoning": "Summarized fetched web page.",
+                    "title": "Release Summary",
+                    "body": "Tori v1.3 adds Markdown tables and copied-URL grounding.",
+                }
+            )
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=_fake_vertex))
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+        thinking_steps: list[str] = []
+
+        res = run_inline_prompt(
+            "summarize this page",
+            probe=_StaticProbe(
+                ClipboardSnapshot(
+                    change_count=88,
+                    text="https://example.com/tori-v1-3",
+                    frontmost_app="Safari",
+                )
+            ),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            on_thinking=thinking_steps.append,
+            url_fetcher=lambda u: {
+                "url": u,
+                "title": "Tori 1.3 Announcement",
+                "content": "Tori 1.3 introduces GFM tables, Stop button, and safe URL reading.",
+            },
+        )
+        self.assertEqual(res["decision"]["title"], "Release Summary")
+        self.assertIn("Reading copied link…", thinking_steps)
+        self.assertIn("[Fetched Web Page Content for Copied URL: https://example.com/tori-v1-3]", captured_prompts[-1])
+        self.assertIn("Page Title: Tori 1.3 Announcement", captured_prompts[-1])
+
+        pre_cancelled = threading.Event()
+        pre_cancelled.set()
+        with self.assertRaises(RequestCancelledError):
+            run_inline_prompt(
+                "explain this",
+                probe=_StaticProbe(ClipboardSnapshot(change_count=89, text="hello", frontmost_app="Safari")),
+                gatekeeper=Gatekeeper(),
+                router=router,
+                executor=executor,
+                cancel_event=pre_cancelled,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
