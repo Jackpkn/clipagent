@@ -11,3 +11,5 @@ bin/tori-companion
 bin/clipagent-companion
 ClipAgent.app
 Tori.app
+.worktrees/
+.superpowers/
