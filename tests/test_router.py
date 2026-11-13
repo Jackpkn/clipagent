@@ -282,8 +282,12 @@ class IntentRouterTests(unittest.TestCase):
         captured_payloads: list[dict[str, object]] = []
 
         class _FakeHTTPResp:
-            def __init__(self, lines: list[bytes]) -> None:
+            def __init__(self, lines: list[bytes], non_stream_body: bytes = b"") -> None:
                 self._lines = lines
+                self._non_stream_body = non_stream_body
+
+            def read(self) -> bytes:
+                return self._non_stream_body
 
             def __iter__(self):
                 return iter(self._lines)
@@ -295,12 +299,19 @@ class IntentRouterTests(unittest.TestCase):
                 return False
 
         def _fake_urlopen(req, timeout=0):
-            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            body_obj = json.loads(req.data.decode("utf-8"))
+            captured_payloads.append(body_obj)
+            if not body_obj.get("stream"):
+                payload = json.dumps(
+                    {"choices": [{"message": {"content": '{"intent":"answer","confidence":0.9,"title":"NonStream","body":"OK"}'}}]}
+                ).encode("utf-8")
+                return _FakeHTTPResp([], non_stream_body=payload)
             return _FakeHTTPResp(ollama_chunks)
 
         backend_previews: list[tuple[str, str]] = []
         with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-            router = IntentRouter(backend=OllamaRouterBackend(model="gemma4:26b"))
+            ollama_backend = OllamaRouterBackend(model="gemma4:26b")
+            router = IntentRouter(backend=ollama_backend)
             dec = router.route(
                 EnrichedEvent(
                     snapshot=ClipboardSnapshot(
@@ -312,7 +323,10 @@ class IntentRouterTests(unittest.TestCase):
                 ),
                 on_stream_preview=lambda t, b: backend_previews.append((t, b)),
             )
+            non_stream_raw = ollama_backend._default_transport("ping")
         self.assertTrue(captured_payloads[0]["stream"])
+        self.assertFalse(captured_payloads[1]["stream"])
+        self.assertIn("NonStream", non_stream_raw)
         self.assertEqual(dec.title, "Local Model")
         self.assertEqual(dec.body, "Hello from Gemma 4!")
         self.assertGreaterEqual(len(backend_previews), 1)

@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 
 from clipagent.integrations import extract_first_email, list_recent_local_files
-from clipagent.models import EnrichedEvent, IntentType, RouteDecision
+from clipagent.models import ClipboardSnapshot, EnrichedEvent, IntentType, RouteDecision
 
 StreamPreviewCallback = Callable[[str, str], None]
 
