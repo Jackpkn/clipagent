@@ -26,10 +26,15 @@ class ClipboardSnapshot:
     image_path: str = ""
     image_mime_type: str = ""
     ocr_text: str = ""
+    file_paths: tuple[str, ...] = ()
 
     @property
     def has_image(self) -> bool:
         return bool(self.image_path)
+
+    @property
+    def has_files(self) -> bool:
+        return bool(self.file_paths)
 
 
 @dataclass(frozen=True)

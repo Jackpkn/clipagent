@@ -5,10 +5,12 @@ from unittest.mock import patch
 
 from clipagent.context import (
     capture_active_screen_image,
+    extract_copied_files_context,
     extract_single_http_url,
     fetch_url_readable_context,
     html_to_readable_text,
     is_safe_public_url,
+    is_sensitive_file_path,
     should_auto_capture_screen,
 )
 
@@ -90,6 +92,40 @@ class ScreenContextTests(unittest.TestCase):
                 opener=lambda _u, _t: ("text/plain", b"should-not-run"),
             )
         )
+
+    def test_finder_copied_files_pdf_text_and_secret_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py_file = root / "worker.py"
+            py_file.write_text("def handler(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+
+            env_file = root / ".env.production"
+            env_file.write_text("GEMINI_API_KEY=super-secret-value\n", encoding="utf-8")
+
+            pdf_file = root / "Q4_Report.pdf"
+            pdf_file.write_bytes(b"%PDF-1.4\n")
+
+            img_file = root / "diagram.png"
+            img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+            self.assertTrue(is_sensitive_file_path(env_file))
+            self.assertTrue(is_sensitive_file_path(root / "server.pem"))
+            self.assertFalse(is_sensitive_file_path(py_file))
+
+            res = extract_copied_files_context(
+                [str(py_file), str(env_file), str(pdf_file)],
+                pdf_reader=lambda p: f"Revenue grew 42% YoY in {p.name}." if p == pdf_file else "",
+            )
+            content = res["content"]
+            self.assertIn("def handler(x: int) -> int:", content)
+            self.assertIn("Withheld — sensitive credential/key file", content)
+            self.assertNotIn("super-secret-value", content)
+            self.assertIn("Revenue grew 42% YoY in Q4_Report.pdf.", content)
+            self.assertEqual(res["labels"], ["worker.py", ".env.production", "Q4_Report.pdf"])
+
+            img_res = extract_copied_files_context([str(img_file)])
+            self.assertEqual(img_res["image_path"], str(img_file))
+            self.assertEqual(img_res["image_mime_type"], "image/png")
 
 
 if __name__ == "__main__":

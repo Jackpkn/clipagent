@@ -1,13 +1,13 @@
 # Tori — Floating macOS AI Companion
 
-[![Download Tori v1.3.0 for macOS](https://img.shields.io/badge/Download_Tori_v1.3.0-macOS_.dmg-3478F6?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.3.0.dmg)
-[![Release v1.3.0](https://img.shields.io/badge/release-v1.3.0-2ea44f?style=for-the-badge)](https://github.com/Jackpkn/clipagent/releases/tag/v1.3.0)
+[![Download Tori v1.4.0 for macOS](https://img.shields.io/badge/Download_Tori_v1.4.0-macOS_.dmg-3478F6?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.4.0.dmg)
+[![Release v1.4.0](https://img.shields.io/badge/release-v1.4.0-2ea44f?style=for-the-badge)](https://github.com/Jackpkn/clipagent/releases/tag/v1.4.0)
 
 Native macOS floating AI companion (`Tori.app`) pairing a stabilized 3D owl mascot (with live 60fps eye-tracking) and a crisp macOS Menu Bar status icon with a frosted-glass prompt capsule and an auto-stretching, live-streaming Markdown Reader window (`SwiftUI` + `AppKit` `NSPanel`) powered by `gemini-4-argon` on Vertex AI, Gemini API Key, or local `Ollama`.
 
 ## Download & Quick Launch
 
-- **1-Click macOS Installer (`.dmg`)**: Download [**`Tori-1.3.0.dmg`**](https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.3.0.dmg), drag **Tori.app** into **Applications**, launch it, and click **AI Model & API Key…** in the macOS Menu Bar icon (or Owl right-click menu) to pick Vertex AI, paste a `GEMINI_API_KEY`, or use local `Ollama` — zero Terminal setup required.
+- **1-Click macOS Installer (`.dmg`)**: Download [**`Tori-1.4.0.dmg`**](https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.4.0.dmg), drag **Tori.app** into **Applications**, launch it, and click **AI Model & API Key…** in the macOS Menu Bar icon (or Owl right-click menu) to check macOS permissions and pick Vertex AI, paste a `GEMINI_API_KEY`, or use local `Ollama` — zero Terminal setup required.
 
 From source:
 
@@ -16,7 +16,7 @@ From source:
 ./bin/tori install
 open /Applications/Tori.app
 
-# Or build a shareable drag-to-Applications macOS disk image (dist/Tori-1.3.0.dmg)
+# Or build a shareable drag-to-Applications macOS disk image (dist/Tori-1.4.0.dmg)
 ./bin/tori package-dmg
 ```
 
@@ -39,10 +39,12 @@ open Tori.app
   - Streams Gemini `answer` tokens word-by-word (`streamGenerateContent?alt=sse`) directly into `OutputReaderPanel` (~300ms time-to-first-token) with a 1-click **`■ Stop`** button (or `Esc`) that halts generation immediately while preserving already-streamed Markdown.
   - Renders headings, **GFM tables (`| col | col |`)**, coalesced multi-line blockquotes (`>`), clickable `[links](https://...)` & bare URLs, bullet/numbered lists, and fenced code blocks with 1-click `Copy`.
   - Maintains a rolling 5-turn conversation thread across in-place follow-ups (`Ask a follow-up…`), resetting cleanly when the Reader window closes (`✕` / `Esc`).
-- **Smart Copied-URL Reader (Grounded Link Q&A)**:
+- **Finder Copied-File, PDF & Smart URL Reader (`Finder ⌘C` & Copy Link → Q&A)**:
+  - Press `⌘C` on any `.pdf`, code file, Markdown, CSV/JSON, folder, or image in Finder (`public.file-url` + built-in Apple `PDFKit`) and ask Tori *"summarize this PDF"*, *"find the bug"*, or *"attach this to Gmail"* — while `.env`, private keys, and credentials are always withheld automatically.
   - When your clipboard holds a public `http(s)://` link and you ask Tori about it (*"summarize this"*, *"extract key flags"*, *"what changed?"*), Tori fetches and strips the page's readable text locally (with a `4s` cap and SSRF private-IP/localhost protection) so answers are grounded on the actual page contents.
-- **Zero-Terminal In-App AI Model & API Key Setup (`AIConfigView`)**:
-  - Switch backends (`Auto`, `Vertex AI`, `Gemini Key`, `Ollama`), customize model names (`gemini-4-argon`, `gemini-2.5-flash`, `gemma4:26b`), and paste or clear `GEMINI_API_KEY` directly in-app (`⌘,`).
+- **Zero-Terminal In-App AI Setup, Permissions Health & Update Checker (`AIConfigView`)**:
+  - Switch backends (`Auto`, `Vertex AI`, `Gemini Key`, `Ollama` with live streaming), customize model names (`gemini-4-argon`, `gemini-2.5-flash`, `gemma4:26b`), and paste or clear `GEMINI_API_KEY` directly in-app (`⌘,`).
+  - Live **macOS Permissions** status pills (`Screen`, `Voice`, `Control`) open exact System Settings Privacy panes in 1 click, and **Check for Updates…** in the Menu Bar queries GitHub Releases for newer `.dmg` installers.
   - Secrets are stored locally with `0600` permissions in `~/.tori/.env` and hot-swapped live in the watcher daemon without restarting Tori.
 - **Multi-Step Agentic Shell Loop + 1-Click Approval Pill**:
   - Safe read-only commands (`ls`, `find`, `mdfind`, `git status`, `ps`, `lsof`, `open -R`) execute and feed stdout/stderr + exit codes back to Gemini so Tori verifies and explains what actually returned.
@@ -54,7 +56,7 @@ open Tori.app
 
 ```bash
 ./bin/tori install            # Build standalone Tori.app -> /Applications/Tori.app + LaunchAgent
-./bin/tori package-dmg        # Package shareable drag-to-Applications dist/Tori-1.3.0.dmg
+./bin/tori package-dmg        # Package shareable drag-to-Applications dist/Tori-1.4.0.dmg
 ./bin/tori uninstall          # Remove /Applications/Tori.app + LaunchAgent
 ./bin/tori build-app          # Build local standalone ./Tori.app bundle with Tori.icns
 ./bin/tori doctor             # Check clipprobe, Vertex AI, installed app, and Launch at Login
@@ -68,5 +70,5 @@ open Tori.app
 - `native/companion.swift` → `bin/tori-companion` (`Tori.app`): Non-activating `KeyableFloatingPanel` + movable/resizable `OutputReaderPanel` (`MarkdownTableView`, clickable links, `■ Stop` cancel), macOS Menu Bar `NSStatusItem`, in-app `AIConfigView` sheet, 60fps CoreGraphics 3D owl eye-tracking, Apple Speech dictation, and Unix domain socket client.
 - `src/tori/` & `src/clipagent/cli.py`: `tori` package entrypoint, `watch` daemon, live `reload_settings`, `update_ai_config`, `cancel_request`, & `confirm_command_response` IPC handlers, and `install` / `uninstall` / `package-dmg` commands.
 - `src/clipagent/context.py` & `src/clipagent/companion_ipc.py`: Screen-context detector, SSRF-safe `fetch_url_readable_context` HTML reader, bidirectional Unix socket bridge (`CompanionIPCServer`), multi-step `execute_agentic_route`, and 5-turn `ConversationMemory`.
-- `src/clipagent/router.py`: Multimodal `gemini-4-argon` Vertex AI, Gemini API Key, & local `Ollama` router with cancellable SSE token streaming (`consume_vertex_sse_stream`) and noise-free local file context.
-- `src/clipagent/appbundle.py`, `src/clipagent/autostart.py` & `docs/ci/release.yml`: Generates Retina `assets/Tori.icns`, embeds standalone runtime inside `Tori.app`, packages `dist/Tori-1.3.0.dmg`, and includes a ready-to-enable GitHub Actions workflow (`.github/workflows/release.yml`) for automatic macOS `.dmg` GitHub Releases on `v*` tags.
+- `src/clipagent/router.py`: Multimodal `gemini-4-argon` Vertex AI, Gemini API Key, & local `Ollama` router with cancellable SSE token streaming (`consume_vertex_sse_stream`, `consume_ollama_sse_stream`) and noise-free local file context.
+- `src/clipagent/appbundle.py`, `src/clipagent/autostart.py` & `docs/ci/release.yml`: Generates Retina `assets/Tori.icns`, embeds standalone runtime inside `Tori.app`, packages `dist/Tori-1.4.0.dmg`, and includes a ready-to-enable GitHub Actions workflow (`.github/workflows/release.yml`) for automatic macOS `.dmg` GitHub Releases on `v*` tags.

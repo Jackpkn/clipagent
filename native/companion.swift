@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import Carbon
 import CoreGraphics
@@ -810,6 +811,9 @@ final class CompanionViewModel: ObservableObject {
     @Published var draftModel: String = ""
     @Published var draftApiKey: String = ""
     @Published var draftClearApiKey: Bool = false
+    @Published var permissionItems: [PermissionStatusItem] = []
+    @Published var updateStatusMessage: String = ""
+    @Published var isCheckingUpdates: Bool = false
     let voiceController = VoiceDictationController()
 
     var sendCommand: (([String: Any]) -> Void)?
@@ -895,6 +899,9 @@ final class CompanionViewModel: ObservableObject {
         if clipboardBadge == "Screenshot" {
             return "Ask about this screenshot…"
         }
+        if clipboardBadge == "File" {
+            return "Ask about this file…"
+        }
         if !clipboardPreview.isEmpty {
             return "Ask about what you copied…"
         }
@@ -905,6 +912,20 @@ final class CompanionViewModel: ObservableObject {
         let pb = NSPasteboard.general
         if let types = pb.types, types.contains(NSPasteboard.PasteboardType("app.tori.self-copy")) {
             // Keep existing or skip Tori's own output copy
+        }
+        if let urls = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            let fileURLs = urls.filter { $0.isFileURL }
+            if let first = fileURLs.first {
+                clipboardBadge = "File"
+                let firstName = first.lastPathComponent
+                clipboardPreview = fileURLs.count > 1
+                    ? "\(firstName) (+\(fileURLs.count - 1) more)"
+                    : firstName
+                return
+            }
         }
         let imgTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
         if pb.availableType(from: imgTypes) != nil {
@@ -1311,11 +1332,111 @@ final class CompanionViewModel: ObservableObject {
         onToggleOwlPersisted?(showOwl)
     }
 
+    static var currentAppVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
+    }
+
+    func refreshPermissions() {
+        permissionItems = collectPermissionHealth()
+    }
+
+    func openPermissionSettings(_ urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func checkForUpdates(openReaderOnResult: Bool = true) {
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        updateStatusMessage = "Checking GitHub Releases…"
+        let currentVer = Self.currentAppVersion
+        guard let endpoint = URL(string: "https://api.github.com/repos/Jackpkn/clipagent/releases/latest") else {
+            isCheckingUpdates = false
+            updateStatusMessage = "Invalid update URL"
+            return
+        }
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Tori/\(currentVer)", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isCheckingUpdates = false
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if statusCode == 404 {
+                    self.updateStatusMessage = "Up to date (v\(currentVer))"
+                    if openReaderOnResult {
+                        self.handleServerEvent([
+                            "type": "done",
+                            "status": "info",
+                            "title": "Tori v\(currentVer) is current",
+                            "subtitle": "No newer GitHub Release published",
+                            "body": "",
+                            "can_undo": false,
+                        ])
+                    }
+                    return
+                }
+                guard statusCode == 200,
+                      let rawData = data,
+                      let info = parseGitHubLatestRelease(rawData, currentVersion: currentVer) else {
+                    self.updateStatusMessage = "Unable to check updates (offline?)"
+                    if openReaderOnResult {
+                        self.handleServerEvent([
+                            "type": "done",
+                            "status": "info",
+                            "title": "Update check failed",
+                            "subtitle": "Check internet connection or try again",
+                            "body": "",
+                            "can_undo": false,
+                        ])
+                    }
+                    return
+                }
+                if info.isUpdateAvailable {
+                    self.updateStatusMessage = "Tori v\(info.latestVersion) available!"
+                    if openReaderOnResult {
+                        let dmgLine = info.dmgURL.map { "- **Direct `.dmg` Installer:** [Tori-\(info.latestVersion).dmg](\($0))" } ?? ""
+                        let notesBlock = info.notes.isEmpty ? "" : "\n\n---\n\n\(info.notes)"
+                        let body = """
+                        A newer release **Tori v\(info.latestVersion)** is available (installed: `v\(info.currentVersion)`).
+
+                        \(dmgLine)
+                        - **Release Page:** [View on GitHub](\(info.releaseURL))\(notesBlock)
+                        """.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.handleServerEvent([
+                            "type": "done",
+                            "status": "answered",
+                            "title": "Update Available · Tori v\(info.latestVersion)",
+                            "subtitle": "Click the link below to download",
+                            "body": body,
+                            "can_undo": false,
+                        ])
+                    }
+                } else {
+                    self.updateStatusMessage = "Up to date (v\(currentVer))"
+                    if openReaderOnResult {
+                        self.handleServerEvent([
+                            "type": "done",
+                            "status": "info",
+                            "title": "Tori v\(currentVer) is up to date",
+                            "subtitle": "Latest GitHub release: v\(info.latestVersion)",
+                            "body": "",
+                            "can_undo": false,
+                        ])
+                    }
+                }
+            }
+        }.resume()
+    }
+
     func openAIConfig() {
         draftBackend = preferredBackend.isEmpty ? "auto" : preferredBackend
         draftModel = preferredModel
         draftApiKey = ""
         draftClearApiKey = false
+        refreshPermissions()
         isAIConfigVisible = true
         onAIConfigVisibilityChanged?(true)
     }
@@ -1395,6 +1516,7 @@ final class CompanionViewModel: ObservableObject {
         case "nudge":
             let srcApp = (msg["source_app"] as? String) ?? "macOS"
             let hasImage = (msg["has_image"] as? Bool) ?? false
+            let hasFile = (msg["has_file"] as? Bool) ?? false
             let title = (msg["title"] as? String) ?? "Copied"
             let subtitle = (msg["subtitle"] as? String) ?? ""
             let canMute = (msg["can_mute_app"] as? Bool) ?? false
@@ -1402,7 +1524,7 @@ final class CompanionViewModel: ObservableObject {
             selectedSourceApp = srcApp
             copiedSourceApp = srcApp
             canMuteCopiedApp = canMute
-            clipboardBadge = hasImage ? "Screenshot" : "Clip"
+            clipboardBadge = hasFile ? "File" : (hasImage ? "Screenshot" : "Clip")
             let rawPreview = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
             clipboardPreview = rawPreview.isEmpty ? title : rawPreview
 
@@ -2309,7 +2431,11 @@ struct PromptInputRow: View {
         VStack(alignment: .leading, spacing: 6) {
             if !viewModel.clipboardPreview.isEmpty {
                 HStack(spacing: 6) {
-                    Image(systemName: viewModel.clipboardBadge == "Screenshot" ? "photo" : "doc.on.clipboard")
+                    Image(
+                        systemName: viewModel.clipboardBadge == "Screenshot"
+                            ? "photo"
+                            : (viewModel.clipboardBadge == "File" ? "doc.fill" : "doc.on.clipboard")
+                    )
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color(red: 0.64, green: 0.76, blue: 1.0))
 
@@ -3352,6 +3478,123 @@ struct FloatingCompanionView: View {
     }
 }
 
+// MARK: - macOS Permission Health & GitHub Release Update Helpers
+
+struct PermissionStatusItem: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let detail: String
+    let granted: Bool
+    let settingsURL: String
+}
+
+func collectPermissionHealth(
+    screenGranted: Bool = CGPreflightScreenCaptureAccess(),
+    micGranted: Bool = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized),
+    speechGranted: Bool = (SFSpeechRecognizer.authorizationStatus() == .authorized),
+    accessibilityGranted: Bool = AXIsProcessTrusted()
+) -> [PermissionStatusItem] {
+    let voiceGranted = micGranted && speechGranted
+    let voiceURL = micGranted
+        ? "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"
+        : "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    return [
+        PermissionStatusItem(
+            id: "screen",
+            label: "Screen",
+            detail: screenGranted ? "Screen Recording allowed" : "Allow Screen Recording for region snip & look",
+            granted: screenGranted,
+            settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ),
+        PermissionStatusItem(
+            id: "voice",
+            label: "Voice",
+            detail: voiceGranted ? "Microphone & Speech ready" : "Allow Microphone & Speech dictation",
+            granted: voiceGranted,
+            settingsURL: voiceURL
+        ),
+        PermissionStatusItem(
+            id: "accessibility",
+            label: "Control",
+            detail: accessibilityGranted ? "Accessibility granted" : "Optional: needed only for auto-paste Insert",
+            granted: accessibilityGranted,
+            settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        ),
+    ]
+}
+
+struct AppUpdateReleaseInfo: Equatable {
+    let latestVersion: String
+    let currentVersion: String
+    let isUpdateAvailable: Bool
+    let releaseURL: String
+    let dmgURL: String?
+    let notes: String
+}
+
+private func normalizeSemVerComponents(_ raw: String) -> [Int] {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+        trimmed.removeFirst()
+    }
+    let core = trimmed
+        .split(separator: "-", maxSplits: 1, omittingEmptySubsequences: true)
+        .first
+        .map(String.init) ?? trimmed
+    return core.split(separator: ".").map { part in
+        let digits = part.prefix { $0.isNumber }
+        return Int(digits) ?? 0
+    }
+}
+
+func compareSemVer(_ lhs: String, _ rhs: String) -> ComparisonResult {
+    let a = normalizeSemVerComponents(lhs)
+    let b = normalizeSemVerComponents(rhs)
+    let count = max(a.count, b.count)
+    for i in 0..<count {
+        let av = i < a.count ? a[i] : 0
+        let bv = i < b.count ? b[i] : 0
+        if av < bv { return .orderedAscending }
+        if av > bv { return .orderedDescending }
+    }
+    return .orderedSame
+}
+
+func parseGitHubLatestRelease(_ data: Data, currentVersion: String) -> AppUpdateReleaseInfo? {
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let rawTag = (obj["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawTag.isEmpty else {
+        return nil
+    }
+    let cleanLatest = rawTag.hasPrefix("v") || rawTag.hasPrefix("V") ? String(rawTag.dropFirst()) : rawTag
+    let cleanCurrent = currentVersion.hasPrefix("v") || currentVersion.hasPrefix("V")
+        ? String(currentVersion.dropFirst())
+        : currentVersion
+    let htmlURL = (obj["html_url"] as? String) ?? "https://github.com/Jackpkn/clipagent/releases/tag/\(rawTag)"
+    var foundDmgURL: String? = nil
+    if let assets = obj["assets"] as? [[String: Any]] {
+        for asset in assets {
+            if let name = asset["name"] as? String,
+               name.lowercased().hasSuffix(".dmg"),
+               let dl = asset["browser_download_url"] as? String,
+               !dl.isEmpty {
+                foundDmgURL = dl
+                break
+            }
+        }
+    }
+    let rawNotes = ((obj["body"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let cappedNotes = rawNotes.count > 1800 ? String(rawNotes.prefix(1800)) + "…" : rawNotes
+    return AppUpdateReleaseInfo(
+        latestVersion: cleanLatest,
+        currentVersion: cleanCurrent,
+        isUpdateAvailable: compareSemVer(cleanLatest, cleanCurrent) == .orderedDescending,
+        releaseURL: htmlURL,
+        dmgURL: foundDmgURL,
+        notes: cappedNotes
+    )
+}
+
 // MARK: - Zero-Terminal In-App AI Model & API Key Sheet
 
 final class FirstMouseSecureTextField: NSSecureTextField {
@@ -3695,6 +3938,79 @@ struct AIConfigView: View {
                 )
             }
 
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("macOS Permissions")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.68))
+
+                    Button(action: { viewModel.refreshPermissions() }) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Re-check permissions")
+
+                    Spacer()
+
+                    Button(action: { viewModel.checkForUpdates(openReaderOnResult: true) }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(viewModel.isCheckingUpdates ? "Checking…" : "v\(CompanionViewModel.currentAppVersion) · Updates")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(Color(red: 0.64, green: 0.80, blue: 1.0))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Check GitHub Releases for newer Tori versions")
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(viewModel.permissionItems) { perm in
+                        Button(action: { viewModel.openPermissionSettings(perm.settingsURL) }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: perm.granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(
+                                        perm.granted
+                                            ? Color(red: 0.45, green: 0.88, blue: 0.62)
+                                            : Color(red: 1.0, green: 0.72, blue: 0.34)
+                                    )
+                                Text(perm.label)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.88))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.white.opacity(perm.granted ? 0.08 : 0.11))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(
+                                                perm.granted
+                                                    ? Color(red: 0.45, green: 0.88, blue: 0.62).opacity(0.24)
+                                                    : Color(red: 1.0, green: 0.72, blue: 0.34).opacity(0.32),
+                                                lineWidth: 0.8
+                                            )
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(perm.detail) — click to open System Settings")
+                    }
+                }
+
+                if !viewModel.updateStatusMessage.isEmpty {
+                    Text(viewModel.updateStatusMessage)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.58))
+                        .lineLimit(1)
+                }
+            }
+
             HStack(spacing: 8) {
                 Text("Saved locally (0600) in ~/.tori/.env · Applied live")
                     .font(.system(size: 10.5, weight: .regular))
@@ -3728,7 +4044,7 @@ struct AIConfigView: View {
             }
         }
         .padding(16)
-        .frame(width: 416)
+        .frame(width: 420)
         .background(
             ZStack {
                 FrostedCapsuleGlass()
@@ -4502,7 +4818,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
     }
 
     private func setupAIConfigPanel() {
-        let size = NSSize(width: 432, height: 292)
+        let size = NSSize(width: 436, height: 376)
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(x: vf.midX - size.width * 0.5, y: vf.midY - size.height * 0.5 + 32.0)
 
@@ -4641,6 +4957,14 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         undoItem.target = target
         menu.addItem(undoItem)
 
+        let updateItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(statusMenuCheckUpdates),
+            keyEquivalent: ""
+        )
+        updateItem.target = target
+        menu.addItem(updateItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -4687,6 +5011,10 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
 
     @objc private func statusMenuUndo() {
         viewModel.triggerUndo()
+    }
+
+    @objc private func statusMenuCheckUpdates() {
+        viewModel.checkForUpdates(openReaderOnResult: true)
     }
 
     @objc private func statusMenuQuit() {
@@ -5260,15 +5588,73 @@ if cliOpts.selfTest {
         let statusMenu = NSMenu()
         CompanionAppController.populateStatusMenu(statusMenu, for: vm, target: nil)
         let titles = statusMenu.items.map(\.title)
-        guard statusMenu.items.count >= 10,
+        guard statusMenu.items.count >= 11,
               titles.contains("Ask Tori"),
               titles.contains("Snip Screen Region"),
               titles.contains("Hide Floating Owl"),
               titles.contains("AI Model & API Key…"),
+              titles.contains("Check for Updates…"),
               titles.contains("Quit Tori") else {
             fputs("Status menu missing expected items: \(titles)\n", stderr)
             exit(1)
         }
+
+        let perms = collectPermissionHealth(
+            screenGranted: true,
+            micGranted: false,
+            speechGranted: true,
+            accessibilityGranted: false
+        )
+        guard perms.count == 3,
+              perms[0].granted == true,
+              perms[1].granted == false,
+              perms[1].settingsURL.contains("Privacy_Microphone"),
+              perms[2].settingsURL.contains("Privacy_Accessibility") else {
+            fputs("collectPermissionHealth failed: \(perms)\n", stderr)
+            exit(1)
+        }
+
+        guard compareSemVer("v1.10.0", "1.4.0") == .orderedDescending,
+              compareSemVer("1.4", "1.4.0") == .orderedSame,
+              compareSemVer("1.3.9", "1.4.0") == .orderedAscending else {
+            fputs("SemVer comparison failed\n", stderr)
+            exit(1)
+        }
+        let releaseSampleJSON = """
+        {
+          "tag_name": "v1.5.0",
+          "html_url": "https://github.com/Jackpkn/clipagent/releases/tag/v1.5.0",
+          "body": "Faster Finder PDF reader",
+          "assets": [
+            {"name": "Tori-1.5.0.dmg", "browser_download_url": "https://github.com/Jackpkn/clipagent/releases/download/v1.5.0/Tori-1.5.0.dmg"}
+          ]
+        }
+        """.data(using: .utf8)!
+        guard let parsedRelease = parseGitHubLatestRelease(releaseSampleJSON, currentVersion: "1.4.0"),
+              parsedRelease.isUpdateAvailable,
+              parsedRelease.latestVersion == "1.5.0",
+              parsedRelease.dmgURL?.hasSuffix("Tori-1.5.0.dmg") == true else {
+            fputs("parseGitHubLatestRelease failed\n", stderr)
+            exit(1)
+        }
+
+        vm.handleServerEvent([
+            "type": "nudge",
+            "source_app": "Finder",
+            "has_image": false,
+            "has_file": true,
+            "title": "Copied file in Finder",
+            "subtitle": "Resume.pdf",
+            "can_mute_app": true,
+            "micro_actions": [],
+        ])
+        guard vm.clipboardBadge == "File",
+              vm.clipboardPreview == "Resume.pdf",
+              vm.promptPlaceholder == "Ask about this file…" else {
+            fputs("Expected Finder file nudge to set File badge & placeholder\n", stderr)
+            exit(1)
+        }
+        vm.closePrompt()
 
         vm.handleServerEvent([
             "type": "stream_chunk",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from html.parser import HTMLParser
 import ipaddress
 import json
@@ -16,6 +17,80 @@ from clipagent.settings import default_state_dir
 
 ScreenCaptureRunner = Callable[[list[str]], int]
 URLOpener = Callable[[str, float], tuple[str, bytes]]
+PDFTextReader = Callable[[Path], str]
+
+_SENSITIVE_FILE_SUFFIXES = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".kdbx", ".mobileprovision", ".jks"}
+)
+_SENSITIVE_FILE_NAMES = frozenset(
+    {
+        ".env",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "application_default_credentials.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
+)
+_IMAGE_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_READABLE_TEXT_SUFFIXES = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".rst",
+        ".py",
+        ".swift",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".html",
+        ".htm",
+        ".xml",
+        ".sql",
+        ".sh",
+        ".zsh",
+        ".bash",
+        ".css",
+        ".scss",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".c",
+        ".cpp",
+        ".cc",
+        ".h",
+        ".hpp",
+        ".rb",
+        ".php",
+        ".r",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".gradle",
+        ".plist",
+        ".ipynb",
+    }
+)
 
 _SCREEN_LOOK_CUE_RE = re.compile(
     r"\b(my screen|on screen|this screen|this window|active window|this page|current page|"
@@ -255,7 +330,7 @@ def _default_url_opener(url: str, timeout: float, max_bytes: int) -> tuple[str, 
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Tori/1.3",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Tori/1.4",
             "Accept": "text/html,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.4",
         },
         method="GET",
@@ -322,3 +397,161 @@ def fetch_url_readable_context(
     if len(plain) > max_chars:
         plain = plain[:max_chars].rstrip() + "…"
     return {"url": clean_url, "title": "", "content": plain}
+
+
+def is_sensitive_file_path(path: Path) -> bool:
+    """Return True if a Finder-copied file looks like a local secret, private key, or `.env` file."""
+    name = path.name.lower()
+    if name in _SENSITIVE_FILE_NAMES or name.startswith(".env.") or name.endswith(".env"):
+        return True
+    if name.startswith("id_rsa") or name.startswith("id_ed25519"):
+        return True
+    return path.suffix.lower() in _SENSITIVE_FILE_SUFFIXES
+
+
+def _resolve_clipprobe_binary(clipprobe_bin: Path | None = None) -> Path | None:
+    if clipprobe_bin is not None:
+        return clipprobe_bin if clipprobe_bin.is_file() else None
+    candidate = Path(__file__).resolve().parents[2] / "bin" / "clipprobe"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def read_pdf_text_via_clipprobe(
+    path: Path,
+    *,
+    clipprobe_bin: Path | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, str]:
+    """Extract readable PDF text using macOS PDFKit built into `bin/clipprobe --read-pdf`."""
+    probe = _resolve_clipprobe_binary(clipprobe_bin)
+    if probe is None or not path.is_file():
+        return (0, "")
+    try:
+        proc = subprocess.run(
+            [str(probe), "--read-pdf", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return (0, "")
+        payload = json.loads(proc.stdout)
+        return (int(payload.get("page_count") or 0), str(payload.get("text") or "").strip())
+    except Exception:
+        return (0, "")
+
+
+def extract_copied_files_context(
+    file_paths: Sequence[str],
+    *,
+    max_files: int = 3,
+    max_total_chars: int = 10_000,
+    pdf_reader: PDFTextReader | None = None,
+    clipprobe_bin: Path | None = None,
+) -> dict[str, Any]:
+    """Read safe text, PDF, directory, or image metadata for Finder-copied files (`⌘C`)."""
+    sections: list[str] = []
+    labels: list[str] = []
+    chosen_image_path = ""
+    chosen_image_mime = ""
+    remaining = max(400, max_total_chars)
+
+    for raw in file_paths[: max(1, max_files)]:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned).expanduser()
+        if not p.exists():
+            continue
+        labels.append(p.name)
+
+        if is_sensitive_file_path(p):
+            sections.append(
+                f"File: {p.name}\nPath: {p}\n"
+                f"Content: (Withheld — sensitive credential/key file)"
+            )
+            continue
+
+        if p.is_dir():
+            try:
+                children = sorted(
+                    c.name for c in p.iterdir() if not c.name.startswith(".")
+                )[:25]
+                listing = ", ".join(children) if children else "(empty folder)"
+                sections.append(f"Directory: {p.name}\nPath: {p}\nEntries: {listing}")
+            except OSError:
+                sections.append(f"Directory: {p.name}\nPath: {p}")
+            continue
+
+        suffix = p.suffix.lower()
+        try:
+            fsize = p.stat().st_size
+        except OSError:
+            fsize = 0
+
+        if suffix in _IMAGE_MIME_BY_SUFFIX:
+            if not chosen_image_path and 0 < fsize <= 15_000_000:
+                chosen_image_path = str(p)
+                chosen_image_mime = _IMAGE_MIME_BY_SUFFIX[suffix]
+            sections.append(f"Image File: {p.name}\nPath: {p}\nSize: {fsize} bytes")
+            continue
+
+        if suffix == ".pdf":
+            if fsize > 25_000_000:
+                sections.append(
+                    f"PDF File: {p.name}\nPath: {p}\nSize: {fsize} bytes (too large for inline extraction)"
+                )
+                continue
+            page_count = 0
+            pdf_text = ""
+            if pdf_reader is not None:
+                pdf_text = (pdf_reader(p) or "").strip()
+            else:
+                page_count, pdf_text = read_pdf_text_via_clipprobe(p, clipprobe_bin=clipprobe_bin)
+            if pdf_text:
+                slice_limit = max(300, min(remaining, 8000))
+                excerpt = pdf_text[:slice_limit].rstrip()
+                if len(pdf_text) > slice_limit:
+                    excerpt += "…"
+                remaining = max(0, remaining - len(excerpt))
+                pages_meta = f" ({page_count} pages)" if page_count > 0 else ""
+                sections.append(f"PDF File: {p.name}{pages_meta}\nPath: {p}\nContent:\n{excerpt}")
+            else:
+                sections.append(
+                    f"PDF File: {p.name}\nPath: {p}\nSize: {fsize} bytes (no selectable text extracted)"
+                )
+            continue
+
+        looks_text_name = suffix in _READABLE_TEXT_SUFFIXES or p.name in {
+            "Makefile",
+            "Dockerfile",
+            "README",
+            "LICENSE",
+            "CHANGELOG",
+        }
+        if looks_text_name and fsize <= 2_000_000:
+            try:
+                raw_bytes = p.read_bytes()[:262_144]
+                if b"\x00" not in raw_bytes:
+                    decoded = raw_bytes.decode("utf-8", errors="replace").strip()
+                    slice_limit = max(300, min(remaining, 6000))
+                    excerpt = decoded[:slice_limit].rstrip()
+                    if len(decoded) > slice_limit:
+                        excerpt += "…"
+                    remaining = max(0, remaining - len(excerpt))
+                    sections.append(f"File: {p.name}\nPath: {p}\nContent:\n{excerpt}")
+                    continue
+            except OSError:
+                pass
+
+        sections.append(f"File: {p.name}\nPath: {p}\nSize: {fsize} bytes (binary content omitted)")
+
+    return {
+        "content": "\n\n---\n\n".join(sections),
+        "image_path": chosen_image_path,
+        "image_mime_type": chosen_image_mime,
+        "labels": labels,
+    }

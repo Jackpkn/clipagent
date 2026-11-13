@@ -9,6 +9,7 @@ from clipagent.router import (
     RequestCancelledError,
     RuleBasedRouterBackend,
     VertexRouterBackend,
+    consume_ollama_sse_stream,
     consume_vertex_sse_stream,
     extract_candidate_json_text,
     extract_partial_answer_stream,
@@ -254,6 +255,72 @@ class IntentRouterTests(unittest.TestCase):
                 throttle_sec=0.0,
             )
         self.assertEqual(seen_before_cancel, ["1. SYN\n"])
+
+    def test_ollama_sse_and_backend_live_streaming_with_cancellation(self) -> None:
+        import threading
+        from unittest.mock import patch
+
+        ollama_chunks = [
+            b'data: {"choices":[{"delta":{"content":"{\\"intent\\":\\"answer\\",\\"confidence\\":0.94,"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"\\"title\\":\\"Local Model\\",\\"body\\":\\"Hello "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"from Gemma 4!\\"}"}}]}\n',
+            b'data: [DONE]\n',
+        ]
+        previews: list[tuple[str, str]] = []
+        assembled = consume_ollama_sse_stream(
+            ollama_chunks,
+            on_stream_preview=lambda t, b: previews.append((t, b)),
+            throttle_sec=0.0,
+        )
+        self.assertEqual(previews[0], ("Local Model", "Hello"))
+        self.assertEqual(previews[-1], ("Local Model", "Hello from Gemma 4!"))
+        parsed = parse_route_decision(assembled)
+        self.assertEqual(parsed.intent, IntentType.ANSWER)
+        self.assertEqual(parsed.body, "Hello from Gemma 4!")
+
+        # Also verify OllamaRouterBackend.classify sends stream=True when on_stream_preview is provided
+        captured_payloads: list[dict[str, object]] = []
+
+        class _FakeHTTPResp:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _fake_urlopen(req, timeout=0):
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResp(ollama_chunks)
+
+        backend_previews: list[tuple[str, str]] = []
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            router = IntentRouter(backend=OllamaRouterBackend(model="gemma4:26b"))
+            dec = router.route(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(
+                        change_count=77,
+                        text="User instruction: say hi from local Ollama",
+                        frontmost_app="Tori",
+                    ),
+                    trigger_mode="inline_prompt",
+                ),
+                on_stream_preview=lambda t, b: backend_previews.append((t, b)),
+            )
+        self.assertTrue(captured_payloads[0]["stream"])
+        self.assertEqual(dec.title, "Local Model")
+        self.assertEqual(dec.body, "Hello from Gemma 4!")
+        self.assertGreaterEqual(len(backend_previews), 1)
+
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with self.assertRaises(RequestCancelledError):
+            consume_ollama_sse_stream(ollama_chunks, cancel_event=cancel_ev)
 
 
 if __name__ == "__main__":

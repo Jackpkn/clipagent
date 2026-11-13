@@ -251,6 +251,51 @@ def extract_partial_answer_stream(partial_text: str) -> tuple[str, str] | None:
     return None
 
 
+class _StreamPreviewEmitter:
+    """Shared throttled preview & cancellation tracker for SSE/NDJSON model streams."""
+
+    def __init__(
+        self,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        throttle_sec: float = 0.04,
+    ) -> None:
+        self._on_stream_preview = on_stream_preview
+        self._cancel_event = cancel_event
+        self._throttle_sec = throttle_sec
+        self._acc_text: list[str] = []
+        self._last_emit = 0.0
+        self._last_emitted_len = 0
+
+    def check_cancelled(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+
+    def push(self, token: str) -> None:
+        if not token:
+            return
+        self._acc_text.append(token)
+        if self._on_stream_preview is None:
+            return
+        joined = "".join(self._acc_text)
+        now_mono = time.monotonic()
+        if len(joined) != self._last_emitted_len and (now_mono - self._last_emit >= self._throttle_sec):
+            preview = extract_partial_answer_stream(joined)
+            if preview is not None:
+                self._on_stream_preview(preview[0], preview[1])
+                self._last_emit = now_mono
+                self._last_emitted_len = len(joined)
+
+    def finalize(self, fallback_text: str = "") -> str:
+        chosen_text = "".join(self._acc_text) or fallback_text
+        if self._on_stream_preview is not None and chosen_text:
+            preview = extract_partial_answer_stream(chosen_text)
+            if preview is not None:
+                self._on_stream_preview(preview[0], preview[1])
+        return chosen_text
+
+
 def consume_vertex_sse_stream(
     raw_lines: Any,
     *,
@@ -258,15 +303,16 @@ def consume_vertex_sse_stream(
     cancel_event: threading.Event | None = None,
     throttle_sec: float = 0.04,
 ) -> str:
-    acc_text: list[str] = []
+    emitter = _StreamPreviewEmitter(
+        on_stream_preview=on_stream_preview,
+        cancel_event=cancel_event,
+        throttle_sec=throttle_sec,
+    )
     thought_fallback: list[str] = []
     sources: list[str] = []
-    last_emit = 0.0
-    last_emitted_len = 0
 
     for raw_line in raw_lines:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RequestCancelledError("Stopped by user")
+        emitter.check_cancelled()
         line = (
             raw_line.decode("utf-8", errors="replace")
             if isinstance(raw_line, (bytes, bytearray))
@@ -293,7 +339,7 @@ def consume_vertex_sse_stream(
             if part.get("thought"):
                 thought_fallback.append(txt)
             else:
-                acc_text.append(txt)
+                emitter.push(txt)
 
         g_chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
         for gch in g_chunks:
@@ -303,22 +349,7 @@ def consume_vertex_sse_stream(
                 if label and label not in sources:
                     sources.append(label)
 
-        if on_stream_preview is not None and acc_text:
-            joined = "".join(acc_text)
-            now_mono = time.monotonic()
-            if len(joined) != last_emitted_len and (now_mono - last_emit >= throttle_sec):
-                preview = extract_partial_answer_stream(joined)
-                if preview is not None:
-                    on_stream_preview(preview[0], preview[1])
-                    last_emit = now_mono
-                    last_emitted_len = len(joined)
-
-    chosen_text = "".join(acc_text) or "".join(thought_fallback)
-    if on_stream_preview is not None and chosen_text:
-        preview = extract_partial_answer_stream(chosen_text)
-        if preview is not None:
-            on_stream_preview(preview[0], preview[1])
-
+    chosen_text = emitter.finalize("".join(thought_fallback))
     if not sources:
         return chosen_text
     parsed = _extract_json_dict(chosen_text)
@@ -326,6 +357,71 @@ def consume_vertex_sse_stream(
         parsed["_grounding_sources"] = sources[:4]
         return json.dumps(parsed, ensure_ascii=False)
     return f"{chosen_text.rstrip()}\n\nSources: {', '.join(sources[:4])}"
+
+
+def consume_ollama_sse_stream(
+    raw_lines: Any,
+    *,
+    on_stream_preview: StreamPreviewCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    throttle_sec: float = 0.04,
+) -> str:
+    """Consume OpenAI-style SSE or Ollama NDJSON lines incrementally into partial answer previews."""
+    emitter = _StreamPreviewEmitter(
+        on_stream_preview=on_stream_preview,
+        cancel_event=cancel_event,
+        throttle_sec=throttle_sec,
+    )
+    reasoning_fallback: list[str] = []
+
+    for raw_line in raw_lines:
+        emitter.check_cancelled()
+        line = (
+            raw_line.decode("utf-8", errors="replace")
+            if isinstance(raw_line, (bytes, bytearray))
+            else str(raw_line)
+        ).strip()
+        if not line:
+            continue
+        if line.startswith("data:"):
+            data_str = line[5:].strip()
+        elif line.startswith("{"):
+            data_str = line
+        else:
+            continue
+        if not data_str or data_str == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+
+        choices = chunk.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta") or choices[0].get("message") or {}
+            if isinstance(delta, dict):
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    emitter.push(content)
+                reasoning = delta.get("reasoning") or delta.get("thinking")
+                if isinstance(reasoning, str) and reasoning:
+                    reasoning_fallback.append(reasoning)
+            continue
+
+        msg = chunk.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                emitter.push(content)
+            thinking = msg.get("thinking")
+            if isinstance(thinking, str) and thinking:
+                reasoning_fallback.append(thinking)
+        elif isinstance(chunk.get("response"), str) and chunk["response"]:
+            emitter.push(chunk["response"])
+
+    return emitter.finalize("".join(reasoning_fallback))
 
 
 def parse_route_decision(raw_json: str) -> RouteDecision:
@@ -594,11 +690,14 @@ class VertexRouterBackend:
         if cancel_event is not None and cancel_event.is_set():
             raise RequestCancelledError("Stopped by user")
         prompt = format_router_prompt(event)
-        has_fetched_url_ctx = "[Fetched Web Page Content for Copied URL:" in event.snapshot.text
+        has_local_doc_ctx = (
+            "[Fetched Web Page Content for Copied URL:" in event.snapshot.text
+            or "[Copied Finder File(s) Context]:" in event.snapshot.text
+        )
         use_search = (
             event.trigger_mode in {"inline_prompt", "voice_prompt"}
             and not event.snapshot.has_image
-            and not has_fetched_url_ctx
+            and not has_local_doc_ctx
         )
         last_err: Exception | None = None
         for attempt in range(self._max_retries + 1):
@@ -649,7 +748,7 @@ class OllamaRouterBackend:
         *,
         model: str = "gemma4:26b",
         base_url: str = "http://127.0.0.1:11434",
-        timeout: float = 12.0,
+        timeout: float = 45.0,
         transport: Callable[[str], str] | None = None,
     ) -> None:
         self._model = model
@@ -657,14 +756,37 @@ class OllamaRouterBackend:
         self._timeout = timeout
         self._transport = transport
 
-    def _default_transport(self, prompt: str) -> str:
+    def _build_user_content(self, event: EnrichedEvent, prompt: str) -> Any:
+        if event.snapshot.image_path:
+            img_file = Path(event.snapshot.image_path)
+            if img_file.is_file():
+                b64 = base64.b64encode(img_file.read_bytes()).decode("ascii")
+                mime = event.snapshot.image_mime_type or "image/png"
+                return [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ]
+        return prompt
+
+    def _send_event(
+        self,
+        event: EnrichedEvent,
+        prompt: str,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        use_stream = on_stream_preview is not None or cancel_event is not None
         payload = json.dumps(
             {
                 "model": self._model,
                 "response_format": {"type": "json_object"},
+                "stream": use_stream,
                 "messages": [
                     {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
+                    {"role": "user", "content": self._build_user_content(event, prompt)},
                 ],
                 "temperature": 0.1,
             }
@@ -676,13 +798,41 @@ class OllamaRouterBackend:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            if use_stream:
+                return consume_ollama_sse_stream(
+                    resp,
+                    on_stream_preview=on_stream_preview,
+                    cancel_event=cancel_event,
+                )
             body = json.loads(resp.read().decode("utf-8"))
         return body["choices"][0]["message"]["content"]
 
-    def classify(self, event: EnrichedEvent) -> RouteDecision:
+    def _default_transport(self, prompt: str) -> str:
+        dummy_event = EnrichedEvent(
+            snapshot=ClipboardSnapshot(change_count=0, text=prompt, frontmost_app="Tori")
+        )
+        return self._send_event(dummy_event, prompt)
+
+    def classify(
+        self,
+        event: EnrichedEvent,
+        *,
+        on_stream_preview: StreamPreviewCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RouteDecision:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
         prompt = format_router_prompt(event)
-        call = self._transport or self._default_transport
-        return parse_route_decision(call(prompt))
+        if self._transport is not None:
+            return parse_route_decision(self._transport(prompt))
+        return parse_route_decision(
+            self._send_event(
+                event,
+                prompt,
+                on_stream_preview=on_stream_preview,
+                cancel_event=cancel_event,
+            )
+        )
 
 
 class GeminiRouterBackend:

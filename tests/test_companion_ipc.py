@@ -523,6 +523,67 @@ class CompanionIPCTests(unittest.TestCase):
                 cancel_event=pre_cancelled,
             )
 
+    def test_finder_copied_file_nudge_and_grounded_prompt(self) -> None:
+        gate = Gatekeeper()
+        file_nudge = build_copy_nudge_event(
+            ClipboardSnapshot(
+                change_count=101,
+                text="DesignDoc.pdf",
+                frontmost_app="Finder",
+                file_paths=("/Users/pawan/Documents/DesignDoc.pdf",),
+            ),
+            gatekeeper=gate,
+        )
+        self.assertIsNotNone(file_nudge)
+        assert file_nudge is not None
+        self.assertTrue(file_nudge["has_file"])
+        self.assertEqual(file_nudge["title"], "Copied file in Finder")
+        self.assertEqual(file_nudge["subtitle"], "DesignDoc.pdf")
+
+        captured_prompts: list[str] = []
+
+        def _fake_vertex(prompt: str, _model: str) -> str:
+            captured_prompts.append(prompt)
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "confidence": 0.96,
+                    "reasoning": "Summarized Finder PDF context.",
+                    "title": "DesignDoc Summary",
+                    "body": "The copied PDF outlines Tori's architecture.",
+                }
+            )
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=_fake_vertex))
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+        thinking_steps: list[str] = []
+
+        res = run_inline_prompt(
+            "summarize this PDF",
+            probe=_StaticProbe(
+                ClipboardSnapshot(
+                    change_count=102,
+                    text="DesignDoc.pdf",
+                    frontmost_app="Finder",
+                    file_paths=("/Users/pawan/Documents/DesignDoc.pdf",),
+                )
+            ),
+            gatekeeper=gate,
+            router=router,
+            executor=executor,
+            on_thinking=thinking_steps.append,
+            file_reader=lambda paths: {
+                "content": f"PDF File: DesignDoc.pdf\nPath: {paths[0]}\nContent:\nMilestone 1: Streaming Markdown Reader.",
+                "image_path": "",
+                "image_mime_type": "",
+                "labels": ["DesignDoc.pdf"],
+            },
+        )
+        self.assertEqual(res["decision"]["title"], "DesignDoc Summary")
+        self.assertIn("Reading copied file…", thinking_steps)
+        self.assertIn("[Copied Finder File(s) Context]:", captured_prompts[-1])
+        self.assertIn("Milestone 1: Streaming Markdown Reader.", captured_prompts[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import PDFKit
 import Vision
 
 func recognizeTextInImage(url: URL) -> String {
@@ -27,6 +28,48 @@ func recognizeTextInImage(url: URL) -> String {
     return String(recognizedLines.joined(separator: "\n").prefix(4000))
 }
 
+func extractPDFTextJSON(path: String, maxPages: Int = 25, maxChars: Int = 12000) -> [String: Any] {
+    let url = URL(fileURLWithPath: path)
+    guard let doc = PDFDocument(url: url) else {
+        return ["error": "Unable to open PDF", "page_count": 0, "text": ""]
+    }
+    let pageCount = doc.pageCount
+    let limit = min(pageCount, maxPages)
+    var chunks: [String] = []
+    var totalLen = 0
+    for idx in 0..<limit {
+        guard let page = doc.page(at: idx),
+              let raw = page.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            continue
+        }
+        let header = "[Page \(idx + 1)]"
+        let piece = "\(header)\n\(raw)"
+        chunks.append(piece)
+        totalLen += piece.count
+        if totalLen >= maxChars {
+            break
+        }
+    }
+    var joined = chunks.joined(separator: "\n\n")
+    if joined.count > maxChars {
+        joined = String(joined.prefix(maxChars)) + "…"
+    }
+    return [
+        "page_count": pageCount,
+        "text": joined,
+    ]
+}
+
+if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--read-pdf" {
+    let pdfPath = (CommandLine.arguments[2] as NSString).expandingTildeInPath
+    let outObj = extractPDFTextJSON(path: pdfPath)
+    let outData = try JSONSerialization.data(withJSONObject: outObj, options: [])
+    FileHandle.standardOutput.write(outData)
+    FileHandle.standardOutput.write(Data("\n".utf8))
+    exit(0)
+}
+
 let concealedTypes: Set<String> = [
     "org.nspasteboard.ConcealedType",
     "org.nspasteboard.TransientType",
@@ -42,44 +85,82 @@ let isConcealed = !concealedTypes.isDisjoint(with: rawTypes)
 // do not read or serialize plaintext secrets or images out of NSPasteboard.
 let text = isConcealed ? "" : (pb.string(forType: .string) ?? "")
 
+var filePaths: [String] = []
+if !isConcealed {
+    if let urls = pb.readObjects(
+        forClasses: [NSURL.self],
+        options: [.urlReadingFileURLsOnly: true]
+    ) as? [URL] {
+        var seen: Set<String> = []
+        for url in urls where url.isFileURL {
+            let p = url.path
+            if !p.isEmpty && !seen.contains(p) {
+                seen.insert(p)
+                filePaths.append(p)
+                if filePaths.count >= 10 {
+                    break
+                }
+            }
+        }
+    }
+}
+
 var imagePath = ""
 var imageMime = ""
 var ocrText = ""
 
-if !isConcealed && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-    let hasImage = rawTypes.contains("public.png") || rawTypes.contains("public.tiff")
-    if hasImage {
-        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        let targetName = "clipagent-img-\(changeCount).png"
-        let targetURL = tmpDir.appendingPathComponent(targetName)
-        let ocrCacheName = "clipagent-img-\(changeCount).ocr.txt"
-        let ocrCacheURL = tmpDir.appendingPathComponent(ocrCacheName)
+if !isConcealed {
+    if let firstFile = filePaths.first, filePaths.count == 1 {
+        let firstURL = URL(fileURLWithPath: firstFile)
+        let ext = firstURL.pathExtension.lowercased()
+        let supportedImageExts: [String: String] = [
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "webp": "image/webp",
+        ]
+        if let mime = supportedImageExts[ext],
+           let attrs = try? FileManager.default.attributesOfItem(atPath: firstFile),
+           let fsize = attrs[.size] as? Int64,
+           fsize > 0 && fsize <= 15_000_000 {
+            imagePath = firstFile
+            imageMime = mime
+            ocrText = recognizeTextInImage(url: firstURL)
+        }
+    } else if filePaths.isEmpty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let hasImage = rawTypes.contains("public.png") || rawTypes.contains("public.tiff")
+        if hasImage {
+            let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            let targetName = "clipagent-img-\(changeCount).png"
+            let targetURL = tmpDir.appendingPathComponent(targetName)
+            let ocrCacheName = "clipagent-img-\(changeCount).ocr.txt"
+            let ocrCacheURL = tmpDir.appendingPathComponent(ocrCacheName)
 
-        if !FileManager.default.fileExists(atPath: targetURL.path) {
-            // Clean up older cached pasteboard screenshots
-            if let existing = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
-                for url in existing where url.lastPathComponent.hasPrefix("clipagent-img-") && url.lastPathComponent != targetName && url.lastPathComponent != ocrCacheName {
-                    try? FileManager.default.removeItem(at: url)
+            if !FileManager.default.fileExists(atPath: targetURL.path) {
+                if let existing = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                    for url in existing where url.lastPathComponent.hasPrefix("clipagent-img-") && url.lastPathComponent != targetName && url.lastPathComponent != ocrCacheName {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                }
+
+                if let pngData = pb.data(forType: .png) {
+                    try? pngData.write(to: targetURL, options: .atomic)
+                } else if let tiffData = pb.data(forType: .tiff),
+                          let rep = NSBitmapImageRep(data: tiffData),
+                          let pngData = rep.representation(using: .png, properties: [:]) {
+                    try? pngData.write(to: targetURL, options: .atomic)
                 }
             }
 
-            if let pngData = pb.data(forType: .png) {
-                try? pngData.write(to: targetURL, options: .atomic)
-            } else if let tiffData = pb.data(forType: .tiff),
-                      let rep = NSBitmapImageRep(data: tiffData),
-                      let pngData = rep.representation(using: .png, properties: [:]) {
-                try? pngData.write(to: targetURL, options: .atomic)
-            }
-        }
-
-        if FileManager.default.fileExists(atPath: targetURL.path) {
-            imagePath = targetURL.path
-            imageMime = "image/png"
-            if let cachedOCR = try? String(contentsOf: ocrCacheURL, encoding: .utf8) {
-                ocrText = cachedOCR
-            } else {
-                ocrText = recognizeTextInImage(url: targetURL)
-                try? ocrText.write(to: ocrCacheURL, atomically: true, encoding: .utf8)
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                imagePath = targetURL.path
+                imageMime = "image/png"
+                if let cachedOCR = try? String(contentsOf: ocrCacheURL, encoding: .utf8) {
+                    ocrText = cachedOCR
+                } else {
+                    ocrText = recognizeTextInImage(url: targetURL)
+                    try? ocrText.write(to: ocrCacheURL, atomically: true, encoding: .utf8)
+                }
             }
         }
     }
@@ -99,6 +180,7 @@ let payload: [String: Any] = [
     "image_path": imagePath,
     "image_mime_type": imageMime,
     "ocr_text": ocrText,
+    "file_paths": filePaths,
 ]
 
 let data = try JSONSerialization.data(withJSONObject: payload, options: [])

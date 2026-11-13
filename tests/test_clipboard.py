@@ -84,6 +84,7 @@ class ClipboardTrackerTests(unittest.TestCase):
                 "frontmost_app": "Google Chrome",
                 "bundle_id": "com.google.Chrome",
                 "timestamp": 1762500000.5,
+                "file_paths": ["/Users/pawan/Downloads/report.pdf"],
             }
         )
         snap = parse_probe_payload(raw)
@@ -91,6 +92,7 @@ class ClipboardTrackerTests(unittest.TestCase):
         self.assertEqual(snap.frontmost_app, "Google Chrome")
         self.assertEqual(snap.bundle_id, "com.google.Chrome")
         self.assertIn("public.utf8-plain-text", snap.types)
+        self.assertEqual(snap.file_paths, ("/Users/pawan/Downloads/report.pdf",))
 
 
 if __name__ == "__main__":

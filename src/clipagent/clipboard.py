@@ -26,6 +26,7 @@ def parse_probe_payload(raw_json: str) -> ClipboardSnapshot:
         image_path=str(data.get("image_path") or ""),
         image_mime_type=str(data.get("image_mime_type") or ""),
         ocr_text=str(data.get("ocr_text") or ""),
+        file_paths=tuple(str(p).strip() for p in (data.get("file_paths") or ()) if str(p).strip()),
     )
 
 

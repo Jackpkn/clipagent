@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import json
 import os
@@ -12,6 +13,7 @@ from typing import Any, Callable
 from clipagent.actions import ActionExecutor
 from clipagent.context import (
     capture_active_screen_image,
+    extract_copied_files_context,
     extract_single_http_url,
     fetch_url_readable_context,
     should_auto_capture_screen,
@@ -295,8 +297,17 @@ def build_copy_nudge_event(
     can_mute = bool(app and app not in {"macOS", "Tori", "ClipAgent"})
     text = snapshot.text.strip()
     ocr = snapshot.ocr_text.strip()
+    has_files = bool(snapshot.file_paths)
 
-    if snapshot.has_image and not text:
+    if has_files:
+        first_name = Path(snapshot.file_paths[0]).name
+        if len(snapshot.file_paths) == 1:
+            title = f"Copied file in {app}"
+            subtitle = first_name
+        else:
+            title = f"Copied {len(snapshot.file_paths)} files in {app}"
+            subtitle = f"{first_name} (+{len(snapshot.file_paths) - 1} more)"
+    elif snapshot.has_image and not text:
         title = "Screenshot captured"
         subtitle = ocr.replace("\n", " ")[:56] if ocr else f"Captured in {app}"
     else:
@@ -307,6 +318,7 @@ def build_copy_nudge_event(
         "type": "nudge",
         "source_app": app,
         "has_image": bool(snapshot.has_image),
+        "has_file": has_files,
         "title": title[:44],
         "subtitle": subtitle[:58],
         "can_mute_app": can_mute,
@@ -382,6 +394,7 @@ def run_inline_prompt(
     state_dir: Path | None = None,
     screen_capturer: Callable[[], str] | None = None,
     url_fetcher: Callable[[str], dict[str, str] | None] | None = None,
+    file_reader: Callable[[Sequence[str]], dict[str, Any]] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Route an explicit user instruction ('explain', 'remind me', search, snip, or voice) with optional context."""
@@ -421,7 +434,9 @@ def run_inline_prompt(
     eff_app = source_app_override.strip() or raw_snap.frontmost_app or "Tori"
     safe_clip_text = raw_snap.text.strip() if not is_blocked else ""
     safe_image_path = raw_snap.image_path if not is_blocked else ""
+    safe_image_mime = raw_snap.image_mime_type if safe_image_path else ""
     safe_ocr_text = raw_snap.ocr_text.strip() if not is_blocked else ""
+    safe_file_paths = tuple(raw_snap.file_paths) if not is_blocked else ()
 
     context_blocks: list[str] = [f"User instruction: {clean_instruction}"]
     if clean_history:
@@ -430,6 +445,20 @@ def run_inline_prompt(
             context_blocks.append(f"Previous Tori output to refine:\n{clean_prev}")
     elif clean_prev:
         context_blocks.append(f"Previous Tori output to refine:\n{clean_prev}")
+    elif safe_file_paths and not has_explicit_img:
+        if on_thinking is not None:
+            on_thinking("Reading copied file…")
+        reader_fn = file_reader or extract_copied_files_context
+        file_doc = reader_fn(safe_file_paths)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        file_content = str(file_doc.get("content") or "").strip()
+        if file_content:
+            context_blocks.append(f"[Copied Finder File(s) Context]:\n{file_content}")
+        doc_img = str(file_doc.get("image_path") or "").strip()
+        if doc_img and not safe_image_path:
+            safe_image_path = doc_img
+            safe_image_mime = str(file_doc.get("image_mime_type") or "image/png")
     elif safe_clip_text and not has_explicit_img:
         copied_url = extract_single_http_url(safe_clip_text)
         fetched_url_doc: dict[str, str] | None = None
@@ -464,10 +493,12 @@ def run_inline_prompt(
         final_ocr_text = ""
     else:
         final_image_path = safe_image_path
-        final_mime = raw_snap.image_mime_type if final_image_path else ""
+        final_mime = safe_image_mime if final_image_path else ""
         final_ocr_text = safe_ocr_text if final_image_path else ""
 
-    has_explicit_ctx = bool(clean_prev or clean_history or safe_clip_text or final_image_path)
+    has_explicit_ctx = bool(
+        clean_prev or clean_history or safe_clip_text or safe_file_paths or final_image_path
+    )
     need_screen = include_screen or (
         not final_image_path
         and should_auto_capture_screen(clean_instruction, has_explicit_context=has_explicit_ctx)

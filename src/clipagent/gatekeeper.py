@@ -36,6 +36,10 @@ def _image_digest(image_path: str) -> str:
     return f"img:{image_path}"
 
 
+def _file_paths_digest(file_paths: tuple[str, ...]) -> str:
+    return "files:" + hashlib.sha256("\n".join(file_paths).encode("utf-8")).hexdigest()
+
+
 class Gatekeeper:
     """Minimal password-manager & muted-app filter — never blocks URLs, Mail, numbers, or normal copies."""
 
@@ -87,6 +91,12 @@ class Gatekeeper:
                     return GateVerdict(allowed=False, reason="duplicate")
                 self._last_allowed_hash = img_hash
                 return GateVerdict(allowed=True, reason="passed_image")
+            if snapshot.file_paths:
+                files_hash = _file_paths_digest(snapshot.file_paths)
+                if not allow_duplicate and files_hash == self._last_allowed_hash:
+                    return GateVerdict(allowed=False, reason="duplicate")
+                self._last_allowed_hash = files_hash
+                return GateVerdict(allowed=True, reason="passed_files")
             return GateVerdict(allowed=False, reason="empty")
 
         text_hash = _digest(text)

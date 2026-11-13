@@ -69,6 +69,10 @@ class CompanionBinaryTests(unittest.TestCase):
             "MarkdownTableView",
             "cancelActiveRequest",
             "cancel_request",
+            "collectPermissionHealth",
+            "parseGitHubLatestRelease",
+            "Check for Updates…",
+            "macOS Permissions",
             "Pause Tori",
             "Quit Tori",
         ):
@@ -97,6 +101,8 @@ class CompanionBinaryTests(unittest.TestCase):
         probe_src = (self.repo_root / "native" / "clipprobe.swift").read_text(encoding="utf-8")
         self.assertIn("VNRecognizeTextRequest", probe_src)
         self.assertIn("ocr_text", probe_src)
+        self.assertIn("file_paths", probe_src)
+        self.assertIn("PDFDocument", probe_src)
 
     def test_companion_binary_executable_and_self_test(self) -> None:
         self.assertTrue(self.bin_path.exists(), "bin/tori-companion should be compiled")
