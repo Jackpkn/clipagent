@@ -1,5 +1,6 @@
 """PIME Brain package."""
 
+from pime_brain.briefs import BriefCompiler
 from pime_brain.config import BrainConfig, PrivacyTier, load_config
 from pime_brain.db import PostgresMemoryStore, create_in_memory_connection_factory
 from pime_brain.graph import (
@@ -22,6 +23,10 @@ from pime_brain.models import (
     RetrieveRequest,
     RetrieveResponse,
     WorldClaim,
+)
+from pime_brain.reflector import (
+    ConsolidationPatch,
+    System2Reflector,
 )
 from pime_brain.scrubber import (
     compute_dedupe_hash,
@@ -53,6 +58,9 @@ __all__ = [
     "create_in_memory_graph",
     "ModelGateway",
     "OllamaOfflineForLocalTierError",
+    "BriefCompiler",
+    "ConsolidationPatch",
+    "System2Reflector",
     "compute_dedupe_hash",
     "resolve_privacy_tier",
     "scrub_payload",

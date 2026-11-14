@@ -16,7 +16,14 @@ except ImportError:  # pragma: no cover
     Jsonb = None  # type: ignore[assignment]
 
 from pime_brain.config import BrainConfig, PrivacyTier
-from pime_brain.models import EventIn, EventRecord
+from pime_brain.graph import allowed_tiers_for
+from pime_brain.models import (
+    EventIn,
+    EventRecord,
+    IntentHypothesis,
+    MemoryRecord,
+    OpenLoop,
+)
 from pime_brain.scrubber import (
     compute_dedupe_hash,
     resolve_privacy_tier,
@@ -111,7 +118,6 @@ class PostgresMemoryStore:
         """Configures ingestion permissions and policies for an event source."""
         with self.get_connection() as conn:
             with conn.cursor() as cur:
-                # 1. Ensure foreign key in sources
                 cur.execute(
                     """
                     INSERT INTO sources (source, description)
@@ -120,7 +126,6 @@ class PostgresMemoryStore:
                     """,
                     (source, description),
                 )
-                # 2. Upsert source permissions
                 cur.execute(
                     """
                     INSERT INTO source_permissions (
@@ -141,7 +146,6 @@ class PostgresMemoryStore:
         """Ingests raw event, scrubs secrets, resolves privacy tier, and enforces dedupe idempotency."""
         with self.get_connection() as conn:
             with conn.cursor() as cur:
-                # 1. Query source permissions
                 cur.execute(
                     """
                     SELECT allowed, paused, default_privacy_tier, retention_days
@@ -157,13 +161,11 @@ class PostgresMemoryStore:
                 else:
                     allowed, paused, default_tier = True, False, None
 
-                # 2. Scrub secrets from content and payload BEFORE computing dedupe_hash
                 resolved_tier = resolve_privacy_tier(event, default_tier)
                 scrubbed_title = scrub_secrets(event.title)
                 scrubbed_content = scrub_secrets(event.content_text)
                 scrubbed_payload = scrub_payload(event.raw_payload)
 
-                # 3. Compute dedupe hash on scrubbed content
                 scrubbed_event_in = event.model_copy(
                     update={
                         "title": scrubbed_title,
@@ -174,7 +176,6 @@ class PostgresMemoryStore:
                 )
                 dedupe_hash = compute_dedupe_hash(scrubbed_event_in)
 
-                # 4. If source is not allowed or paused, drop ingestion cleanly returning record stub
                 if not allowed or paused:
                     stub = EventRecord(
                         id=uuid4(),
@@ -192,10 +193,13 @@ class PostgresMemoryStore:
                     )
                     return stub, False
 
-                # 5. Persist to Postgres with ON CONFLICT (dedupe_hash) DO NOTHING
                 event_id = uuid4()
                 now_utc = datetime.now(timezone.utc)
-                payload_param = Jsonb(scrubbed_payload) if Jsonb is not None else json.dumps(scrubbed_payload)
+                payload_param = (
+                    Jsonb(scrubbed_payload)
+                    if Jsonb is not None
+                    else json.dumps(scrubbed_payload)
+                )
 
                 cur.execute(
                     """
@@ -243,7 +247,6 @@ class PostgresMemoryStore:
                     )
                     return record, True
 
-                # Duplicate detected: fetch existing record
                 cur.execute(
                     """
                     SELECT id, source, event_type, timestamp, ingested_at, dedupe_hash,
@@ -257,7 +260,6 @@ class PostgresMemoryStore:
                 if existing_row is not None:
                     return self._row_to_event_record(existing_row), False
 
-                # Fallback record stub
                 fallback = EventRecord(
                     id=event_id,
                     source=event.source,
@@ -313,6 +315,481 @@ class PostgresMemoryStore:
                     (ids_as_str,),
                 )
 
+    # ========================================================================
+    # Task 5 Domain CRUD: Memories & Provenance Evidence
+    # ========================================================================
+
+    def insert_memory(
+        self,
+        memory: MemoryRecord,
+        evidence_event_ids: list[UUID | str] = (),
+    ) -> MemoryRecord:
+        """Inserts or updates a MemoryRecord and its supporting evidence provenance."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                emb_param = (
+                    f"[{','.join(str(float(x)) for x in memory.embedding)}]"
+                    if memory.embedding is not None
+                    else None
+                )
+                cur.execute(
+                    """
+                    INSERT INTO memories (
+                        id, plane, privacy_tier, summary, detail, status, confidence,
+                        embedding, embedding_model, first_seen_at, last_seen_at, superseded_by,
+                        created_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        plane = EXCLUDED.plane,
+                        privacy_tier = EXCLUDED.privacy_tier,
+                        summary = EXCLUDED.summary,
+                        detail = EXCLUDED.detail,
+                        status = EXCLUDED.status,
+                        confidence = EXCLUDED.confidence,
+                        embedding = EXCLUDED.embedding,
+                        embedding_model = EXCLUDED.embedding_model,
+                        last_seen_at = EXCLUDED.last_seen_at,
+                        superseded_by = EXCLUDED.superseded_by,
+                        updated_at = NOW();
+                    """,
+                    (
+                        str(memory.id),
+                        memory.plane,
+                        memory.privacy_tier,
+                        memory.summary,
+                        memory.detail,
+                        memory.status,
+                        float(memory.confidence),
+                        emb_param,
+                        memory.embedding_model,
+                        memory.first_seen_at,
+                        memory.last_seen_at,
+                        str(memory.superseded_by) if memory.superseded_by else None,
+                    ),
+                )
+                for eid in evidence_event_ids:
+                    cur.execute(
+                        """
+                        INSERT INTO memory_evidence (
+                            id, memory_id, event_id, relation, weight, created_at
+                        )
+                        VALUES (
+                            %s, %s, %s, 'supports', 1.0, NOW()
+                        )
+                        ON CONFLICT (memory_id, event_id, relation) DO NOTHING;
+                        """,
+                        (str(uuid4()), str(memory.id), str(eid)),
+                    )
+        return memory
+
+    def supersede_memory(
+        self,
+        old_memory_id: UUID | str,
+        new_memory: MemoryRecord,
+        evidence_event_ids: list[UUID | str] = (),
+    ) -> MemoryRecord:
+        """Marks old_memory_id as outdated and superseded_by new_memory.id, inserting new_memory."""
+        saved_new = self.insert_memory(new_memory, evidence_event_ids)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE memories
+                    SET status = 'outdated',
+                        superseded_by = %s,
+                        updated_at = NOW()
+                    WHERE id = %s;
+                    """,
+                    (str(saved_new.id), str(old_memory_id)),
+                )
+        return saved_new
+
+    def list_memories(
+        self,
+        *,
+        max_privacy_tier: PrivacyTier = "local_only",
+        status: str | None = "active",
+        plane: str | None = None,
+        limit: int = 100,
+    ) -> list[MemoryRecord]:
+        """Lists memories respecting privacy tier boundary, status, and plane filters."""
+        allowed_tiers = list(allowed_tiers_for(max_privacy_tier))
+        query = [
+            """
+            SELECT id, plane, privacy_tier, summary, detail, status, confidence,
+                   embedding, embedding_model, first_seen_at, last_seen_at, superseded_by
+            FROM memories
+            WHERE privacy_tier = ANY(%s)
+            """
+        ]
+        params: list[Any] = [allowed_tiers]
+
+        if status is not None:
+            query.append("AND status = %s")
+            params.append(status)
+
+        if plane is not None:
+            query.append("AND plane = %s")
+            params.append(plane)
+
+        query.append("ORDER BY last_seen_at DESC, created_at DESC LIMIT %s;")
+        params.append(limit)
+
+        sql = " ".join(query)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [self._row_to_memory_record(row) for row in rows]
+
+    # ========================================================================
+    # Task 5 Domain CRUD: Intent Hypotheses
+    # ========================================================================
+
+    def upsert_intent_hypothesis(self, intent: IntentHypothesis) -> IntentHypothesis:
+        """Inserts or updates an IntentHypothesis record."""
+        sup_json = (
+            Jsonb(intent.supporting_evidence)
+            if Jsonb is not None
+            else json.dumps(intent.supporting_evidence)
+        )
+        contra_json = (
+            Jsonb(intent.contradictory_evidence)
+            if Jsonb is not None
+            else json.dumps(intent.contradictory_evidence)
+        )
+        entities = list(intent.related_entities)
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO intent_hypotheses (
+                        id, title, latent_goal, privacy_tier, status, confidence,
+                        supporting_evidence, contradictory_evidence, related_entities,
+                        first_observed_at, last_observed_at, reassessment_date, user_feedback_note,
+                        created_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        title = EXCLUDED.title,
+                        latent_goal = EXCLUDED.latent_goal,
+                        privacy_tier = EXCLUDED.privacy_tier,
+                        status = EXCLUDED.status,
+                        confidence = EXCLUDED.confidence,
+                        supporting_evidence = EXCLUDED.supporting_evidence,
+                        contradictory_evidence = EXCLUDED.contradictory_evidence,
+                        related_entities = EXCLUDED.related_entities,
+                        last_observed_at = EXCLUDED.last_observed_at,
+                        reassessment_date = EXCLUDED.reassessment_date,
+                        user_feedback_note = EXCLUDED.user_feedback_note,
+                        updated_at = NOW();
+                    """,
+                    (
+                        str(intent.id),
+                        intent.title,
+                        intent.latent_goal,
+                        intent.privacy_tier,
+                        intent.status,
+                        float(intent.confidence),
+                        sup_json,
+                        contra_json,
+                        entities,
+                        intent.first_observed_at,
+                        intent.last_observed_at,
+                        intent.reassessment_date,
+                        intent.user_feedback_note,
+                    ),
+                )
+        return intent
+
+    def get_intent_hypothesis(self, intent_id: UUID | str) -> IntentHypothesis | None:
+        """Retrieves an IntentHypothesis by ID, or None if not found."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, title, latent_goal, privacy_tier, status, confidence,
+                           supporting_evidence, contradictory_evidence, related_entities,
+                           first_observed_at, last_observed_at, reassessment_date, user_feedback_note
+                    FROM intent_hypotheses
+                    WHERE id = %s;
+                    """,
+                    (str(intent_id),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                return self._row_to_intent_hypothesis(row)
+
+    def find_intent_by_title(self, title: str) -> IntentHypothesis | None:
+        """Finds an IntentHypothesis by case-insensitive title match."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, title, latent_goal, privacy_tier, status, confidence,
+                           supporting_evidence, contradictory_evidence, related_entities,
+                           first_observed_at, last_observed_at, reassessment_date, user_feedback_note
+                    FROM intent_hypotheses
+                    WHERE LOWER(title) = LOWER(%s)
+                    LIMIT 1;
+                    """,
+                    (title.strip(),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                return self._row_to_intent_hypothesis(row)
+
+    def list_intent_hypotheses(
+        self,
+        *,
+        max_privacy_tier: PrivacyTier = "local_only",
+        statuses: list[str] | None = None,
+    ) -> list[IntentHypothesis]:
+        """Lists IntentHypotheses filtered by privacy tier and optional statuses."""
+        allowed_tiers = list(allowed_tiers_for(max_privacy_tier))
+        query = [
+            """
+            SELECT id, title, latent_goal, privacy_tier, status, confidence,
+                   supporting_evidence, contradictory_evidence, related_entities,
+                   first_observed_at, last_observed_at, reassessment_date, user_feedback_note
+            FROM intent_hypotheses
+            WHERE privacy_tier = ANY(%s)
+            """
+        ]
+        params: list[Any] = [allowed_tiers]
+
+        if statuses is not None:
+            query.append("AND status = ANY(%s)")
+            params.append(list(statuses))
+
+        query.append("ORDER BY confidence DESC, last_observed_at DESC;")
+        sql = " ".join(query)
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [self._row_to_intent_hypothesis(row) for row in rows]
+
+    # ========================================================================
+    # Task 5 Domain CRUD: Open Loops
+    # ========================================================================
+
+    def upsert_open_loop(self, open_loop: OpenLoop) -> OpenLoop:
+        """Inserts or updates an OpenLoop record."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO open_loops (
+                        id, intent_id, watch_type, sanitized_query_or_url, match_criteria,
+                        cadence_hours, last_checked_at, next_check_at, last_content_hash,
+                        quiet_cooldown_until, status, created_at, updated_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW()
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        intent_id = EXCLUDED.intent_id,
+                        watch_type = EXCLUDED.watch_type,
+                        sanitized_query_or_url = EXCLUDED.sanitized_query_or_url,
+                        match_criteria = EXCLUDED.match_criteria,
+                        cadence_hours = EXCLUDED.cadence_hours,
+                        last_checked_at = EXCLUDED.last_checked_at,
+                        next_check_at = EXCLUDED.next_check_at,
+                        last_content_hash = EXCLUDED.last_content_hash,
+                        quiet_cooldown_until = EXCLUDED.quiet_cooldown_until,
+                        status = EXCLUDED.status,
+                        updated_at = NOW();
+                    """,
+                    (
+                        str(open_loop.id),
+                        str(open_loop.intent_id) if open_loop.intent_id else None,
+                        open_loop.watch_type,
+                        open_loop.sanitized_query_or_url,
+                        open_loop.match_criteria,
+                        open_loop.cadence_hours,
+                        open_loop.last_checked_at,
+                        open_loop.next_check_at,
+                        open_loop.last_content_hash,
+                        open_loop.quiet_cooldown_until,
+                        open_loop.status,
+                    ),
+                )
+        return open_loop
+
+    def list_open_loops(self, *, status: str | None = None) -> list[OpenLoop]:
+        """Lists OpenLoops optionally filtered by status."""
+        query = [
+            """
+            SELECT id, intent_id, watch_type, sanitized_query_or_url, match_criteria,
+                   cadence_hours, last_checked_at, next_check_at, last_content_hash,
+                   quiet_cooldown_until, status
+            FROM open_loops
+            """
+        ]
+        params: list[Any] = []
+        if status is not None:
+            query.append("WHERE status = %s")
+            params.append(status)
+
+        query.append("ORDER BY next_check_at ASC;")
+        sql = " ".join(query)
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params) if params else ())
+                rows = cur.fetchall()
+                return [self._row_to_open_loop(row) for row in rows]
+
+    def cancel_or_snooze_loops_for_intent(
+        self,
+        intent_id: UUID | str,
+        *,
+        status: str | None = None,
+        next_check_at: datetime | None = None,
+    ) -> int:
+        """Cancels or snoozes all open loops linked to an intent hypothesis."""
+        set_clauses: list[str] = ["updated_at = NOW()"]
+        params: list[Any] = []
+
+        if status is not None:
+            set_clauses.append("status = %s")
+            params.append(status)
+
+        if next_check_at is not None:
+            set_clauses.append("next_check_at = %s")
+            params.append(next_check_at)
+
+        params.append(str(intent_id))
+        sql = f"""
+        UPDATE open_loops
+        SET {', '.join(set_clauses)}
+        WHERE intent_id = %s;
+        """
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                return cur.rowcount
+
+    # ========================================================================
+    # Task 5 Domain CRUD: Learning Topics
+    # ========================================================================
+
+    def upsert_learning_topic(
+        self,
+        topic_slug: str,
+        concept_name: str,
+        mastery_delta: float = 0.0,
+        demonstrated_signals: list[dict] = (),
+        gaps: list[str] = (),
+    ) -> dict[str, Any]:
+        """Upserts a user learning topic, adjusting mastery estimate and merging signals and gaps."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT topic_slug, concept_name, mastery_estimate, demonstrated_signals, gaps,
+                           last_practiced_at, created_at, updated_at
+                    FROM learning_topics
+                    WHERE topic_slug = %s;
+                    """,
+                    (topic_slug,),
+                )
+                existing = cur.fetchone()
+
+                if existing is not None:
+                    _, cur_name, cur_mastery, cur_signals, cur_gaps, _, _, _ = existing
+                    if isinstance(cur_signals, str):
+                        try:
+                            cur_signals = json.loads(cur_signals)
+                        except Exception:
+                            cur_signals = []
+                    elif hasattr(cur_signals, "obj"):
+                        cur_signals = cur_signals.obj
+                    if isinstance(cur_gaps, str):
+                        try:
+                            cur_gaps = json.loads(cur_gaps)
+                        except Exception:
+                            cur_gaps = []
+                    elif hasattr(cur_gaps, "obj"):
+                        cur_gaps = cur_gaps.obj
+
+                    new_mastery = min(1.0, max(0.0, float(cur_mastery) + float(mastery_delta)))
+                    new_signals = list(cur_signals or []) + list(demonstrated_signals or [])
+                    merged_gaps = list(dict.fromkeys(list(cur_gaps or []) + list(gaps or [])))
+                    sig_json = Jsonb(new_signals) if Jsonb is not None else json.dumps(new_signals)
+                    gaps_json = Jsonb(merged_gaps) if Jsonb is not None else json.dumps(merged_gaps)
+
+                    cur.execute(
+                        """
+                        UPDATE learning_topics
+                        SET concept_name = %s,
+                            mastery_estimate = %s,
+                            demonstrated_signals = %s,
+                            gaps = %s,
+                            last_practiced_at = NOW(),
+                            updated_at = NOW()
+                        WHERE topic_slug = %s
+                        RETURNING topic_slug, concept_name, mastery_estimate, demonstrated_signals, gaps,
+                                  last_practiced_at, created_at, updated_at;
+                        """,
+                        (concept_name or cur_name, new_mastery, sig_json, gaps_json, topic_slug),
+                    )
+                    row = cur.fetchone()
+                else:
+                    new_mastery = min(1.0, max(0.0, float(mastery_delta)))
+                    new_signals = list(demonstrated_signals or [])
+                    merged_gaps = list(dict.fromkeys(list(gaps or [])))
+                    sig_json = Jsonb(new_signals) if Jsonb is not None else json.dumps(new_signals)
+                    gaps_json = Jsonb(merged_gaps) if Jsonb is not None else json.dumps(merged_gaps)
+
+                    cur.execute(
+                        """
+                        INSERT INTO learning_topics (
+                            topic_slug, concept_name, mastery_estimate, demonstrated_signals, gaps,
+                            last_practiced_at, created_at, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, NOW(), NOW(), NOW())
+                        RETURNING topic_slug, concept_name, mastery_estimate, demonstrated_signals, gaps,
+                                  last_practiced_at, created_at, updated_at;
+                        """,
+                        (topic_slug, concept_name, new_mastery, sig_json, gaps_json),
+                    )
+                    row = cur.fetchone()
+
+                return self._row_to_learning_topic(row)
+
+    def list_learning_topics(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Lists learning topics ordered by last_practiced_at descending."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT topic_slug, concept_name, mastery_estimate, demonstrated_signals, gaps,
+                           last_practiced_at, created_at, updated_at
+                    FROM learning_topics
+                    ORDER BY last_practiced_at DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+                rows = cur.fetchall()
+                return [self._row_to_learning_topic(row) for row in rows]
+
+    # ========================================================================
+    # Row conversion helpers
+    # ========================================================================
+
     def _row_to_event_record(self, row: tuple[Any, ...]) -> EventRecord:
         """Converts raw database tuple into validated EventRecord model."""
         (
@@ -355,6 +832,171 @@ class PostgresMemoryStore:
             consolidated_at=r_consolidated_at,
         )
 
+    def _row_to_memory_record(self, row: tuple[Any, ...]) -> MemoryRecord:
+        """Converts raw database tuple into validated MemoryRecord model."""
+        (
+            r_id,
+            r_plane,
+            r_privacy_tier,
+            r_summary,
+            r_detail,
+            r_status,
+            r_confidence,
+            r_embedding,
+            r_embedding_model,
+            r_first_seen_at,
+            r_last_seen_at,
+            r_superseded_by,
+        ) = row
+
+        if isinstance(r_id, str):
+            r_id = UUID(r_id)
+        if isinstance(r_superseded_by, str):
+            r_superseded_by = UUID(r_superseded_by)
+
+        vec: list[float] | None = None
+        if isinstance(r_embedding, str):
+            cleaned = r_embedding.strip("[]")
+            if cleaned:
+                try:
+                    vec = [float(x.strip()) for x in cleaned.split(",")]
+                except ValueError:
+                    vec = None
+        elif isinstance(r_embedding, list):
+            vec = [float(x) for x in r_embedding]
+
+        return MemoryRecord(
+            id=r_id,
+            plane=r_plane,
+            privacy_tier=r_privacy_tier,
+            summary=r_summary,
+            detail=r_detail or "",
+            status=r_status,
+            confidence=float(r_confidence),
+            embedding=vec,
+            embedding_model=r_embedding_model,
+            first_seen_at=r_first_seen_at,
+            last_seen_at=r_last_seen_at,
+            superseded_by=r_superseded_by,
+        )
+
+    def _row_to_intent_hypothesis(self, row: tuple[Any, ...]) -> IntentHypothesis:
+        """Converts raw database tuple into validated IntentHypothesis model."""
+        (
+            r_id,
+            r_title,
+            r_latent_goal,
+            r_privacy_tier,
+            r_status,
+            r_confidence,
+            r_supporting,
+            r_contradictory,
+            r_entities,
+            r_first_obs,
+            r_last_obs,
+            r_reassess,
+            r_feedback,
+        ) = row
+
+        if isinstance(r_id, str):
+            r_id = UUID(r_id)
+        if isinstance(r_supporting, str):
+            try:
+                r_supporting = json.loads(r_supporting)
+            except Exception:
+                r_supporting = []
+        elif hasattr(r_supporting, "obj"):
+            r_supporting = r_supporting.obj
+
+        if isinstance(r_contradictory, str):
+            try:
+                r_contradictory = json.loads(r_contradictory)
+            except Exception:
+                r_contradictory = []
+        elif hasattr(r_contradictory, "obj"):
+            r_contradictory = r_contradictory.obj
+
+        return IntentHypothesis(
+            id=r_id,
+            title=r_title,
+            latent_goal=r_latent_goal,
+            privacy_tier=r_privacy_tier,
+            status=r_status,
+            confidence=float(r_confidence),
+            supporting_evidence=r_supporting or [],
+            contradictory_evidence=r_contradictory or [],
+            related_entities=list(r_entities or []),
+            first_observed_at=r_first_obs,
+            last_observed_at=r_last_obs,
+            reassessment_date=r_reassess,
+            user_feedback_note=r_feedback or "",
+        )
+
+    def _row_to_open_loop(self, row: tuple[Any, ...]) -> OpenLoop:
+        """Converts raw database tuple into validated OpenLoop model."""
+        (
+            r_id,
+            r_intent_id,
+            r_watch_type,
+            r_query_or_url,
+            r_criteria,
+            r_cadence,
+            r_last_checked,
+            r_next_check,
+            r_last_hash,
+            r_cooldown,
+            r_status,
+        ) = row
+
+        if isinstance(r_id, str):
+            r_id = UUID(r_id)
+        if isinstance(r_intent_id, str):
+            r_intent_id = UUID(r_intent_id)
+
+        return OpenLoop(
+            id=r_id,
+            intent_id=r_intent_id,
+            watch_type=r_watch_type,
+            sanitized_query_or_url=r_query_or_url,
+            match_criteria=r_criteria or "",
+            cadence_hours=int(r_cadence),
+            last_checked_at=r_last_checked,
+            next_check_at=r_next_check,
+            last_content_hash=r_last_hash or "",
+            quiet_cooldown_until=r_cooldown,
+            status=r_status,
+        )
+
+    def _row_to_learning_topic(self, row: tuple[Any, ...]) -> dict[str, Any]:
+        """Converts raw database tuple into learning topic dictionary."""
+        slug, name, mastery, signals, gaps, practiced_at, created_at, updated_at = row
+        if isinstance(signals, str):
+            try:
+                signals = json.loads(signals)
+            except Exception:
+                signals = []
+        elif hasattr(signals, "obj"):
+            signals = signals.obj
+
+        if isinstance(gaps, str):
+            try:
+                gaps = json.loads(gaps)
+            except Exception:
+                gaps = []
+        elif hasattr(gaps, "obj"):
+            gaps = gaps.obj
+
+        return {
+            "topic_slug": slug,
+            "concept_name": name,
+            "mastery_estimate": float(mastery),
+            "demonstrated_signals": signals or [],
+            "gaps": gaps or [],
+            "last_practiced_at": practiced_at,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+
 
 # ============================================================================
 # In-Memory Database Double for Hermetic Unit Testing
@@ -369,6 +1011,11 @@ class _InMemoryDatabaseState:
         self.source_permissions: dict[str, dict[str, Any]] = {}
         self.events: dict[str, dict[str, Any]] = {}
         self.events_by_hash: dict[str, str] = {}
+        self.memories: dict[str, dict[str, Any]] = {}
+        self.memory_evidence: list[dict[str, Any]] = []
+        self.intent_hypotheses: dict[str, dict[str, Any]] = {}
+        self.open_loops: dict[str, dict[str, Any]] = {}
+        self.learning_topics: dict[str, dict[str, Any]] = {}
         self.schema_ensured: bool = False
 
 
@@ -479,7 +1126,6 @@ class _InMemoryCursor:
             ) = params
 
             if e_hash in self.state.events_by_hash:
-                # Conflict on dedupe_hash
                 self.results = []
                 self.rowcount = 0
                 return
@@ -587,9 +1233,428 @@ class _InMemoryCursor:
             self.rowcount = updated_count
             return
 
+        # 9. INSERT INTO memories
+        if "INSERT INTO memories" in q:
+            (
+                m_id,
+                m_plane,
+                m_tier,
+                m_summary,
+                m_detail,
+                m_status,
+                m_conf,
+                m_emb,
+                m_model,
+                m_first_seen,
+                m_last_seen,
+                m_superseded,
+            ) = params
+            m_id_str = str(m_id)
+            vec: list[float] | None = None
+            if isinstance(m_emb, str):
+                cleaned = m_emb.strip("[]")
+                if cleaned:
+                    vec = [float(x.strip()) for x in cleaned.split(",")]
+            elif isinstance(m_emb, list):
+                vec = [float(x) for x in m_emb]
+
+            now_val = datetime.now(timezone.utc)
+            self.state.memories[m_id_str] = {
+                "id": UUID(m_id_str),
+                "plane": m_plane,
+                "privacy_tier": m_tier,
+                "summary": m_summary,
+                "detail": m_detail or "",
+                "status": m_status,
+                "confidence": float(m_conf),
+                "embedding": vec,
+                "embedding_model": m_model,
+                "first_seen_at": m_first_seen or now_val,
+                "last_seen_at": m_last_seen or now_val,
+                "superseded_by": UUID(str(m_superseded)) if m_superseded else None,
+                "created_at": now_val,
+                "updated_at": now_val,
+            }
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 10. UPDATE memories SET status = 'outdated'
+        if "UPDATE memories" in q and "status = 'outdated'" in q:
+            new_id, old_id = params[0], params[1]
+            old_id_str = str(old_id)
+            if old_id_str in self.state.memories:
+                self.state.memories[old_id_str]["status"] = "outdated"
+                self.state.memories[old_id_str]["superseded_by"] = UUID(str(new_id))
+                self.state.memories[old_id_str]["updated_at"] = datetime.now(timezone.utc)
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 11. SELECT FROM memories
+        if "FROM memories" in q:
+            allowed_tiers = params[0]
+            status_filter = None
+            plane_filter = None
+            param_idx = 1
+            if "AND status = %s" in q:
+                status_filter = params[param_idx]
+                param_idx += 1
+            if "AND plane = %s" in q:
+                plane_filter = params[param_idx]
+                param_idx += 1
+            limit = params[param_idx] if param_idx < len(params) else 100
+
+            matching = [
+                m
+                for m in self.state.memories.values()
+                if m["privacy_tier"] in allowed_tiers
+                and (status_filter is None or m["status"] == status_filter)
+                and (plane_filter is None or m["plane"] == plane_filter)
+            ]
+            matching.sort(key=lambda x: (x["last_seen_at"], x["created_at"]), reverse=True)
+            sliced = matching[:limit]
+            self.results = [
+                (
+                    m["id"],
+                    m["plane"],
+                    m["privacy_tier"],
+                    m["summary"],
+                    m["detail"],
+                    m["status"],
+                    m["confidence"],
+                    m["embedding"],
+                    m["embedding_model"],
+                    m["first_seen_at"],
+                    m["last_seen_at"],
+                    m["superseded_by"],
+                )
+                for m in sliced
+            ]
+            self.rowcount = len(self.results)
+            return
+
+        # 12. INSERT INTO memory_evidence
+        if "INSERT INTO memory_evidence" in q:
+            ev_id, mem_id, event_id = params[0], params[1], params[2]
+            self.state.memory_evidence.append({
+                "id": UUID(str(ev_id)),
+                "memory_id": UUID(str(mem_id)),
+                "event_id": UUID(str(event_id)),
+                "relation": "supports",
+                "weight": 1.0,
+                "created_at": datetime.now(timezone.utc),
+            })
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 13. INSERT INTO intent_hypotheses
+        if "INSERT INTO intent_hypotheses" in q:
+            (
+                i_id,
+                i_title,
+                i_goal,
+                i_tier,
+                i_status,
+                i_conf,
+                i_sup,
+                i_contra,
+                i_entities,
+                i_first_obs,
+                i_last_obs,
+                i_reassess,
+                i_feedback,
+            ) = params
+            i_id_str = str(i_id)
+
+            if isinstance(i_sup, str):
+                try:
+                    sup_list = json.loads(i_sup)
+                except Exception:
+                    sup_list = []
+            elif hasattr(i_sup, "obj"):
+                sup_list = i_sup.obj
+            else:
+                sup_list = i_sup
+
+            if isinstance(i_contra, str):
+                try:
+                    contra_list = json.loads(i_contra)
+                except Exception:
+                    contra_list = []
+            elif hasattr(i_contra, "obj"):
+                contra_list = i_contra.obj
+            else:
+                contra_list = i_contra
+
+            now_val = datetime.now(timezone.utc)
+            self.state.intent_hypotheses[i_id_str] = {
+                "id": UUID(i_id_str),
+                "title": i_title,
+                "latent_goal": i_goal,
+                "privacy_tier": i_tier,
+                "status": i_status,
+                "confidence": float(i_conf),
+                "supporting_evidence": sup_list or [],
+                "contradictory_evidence": contra_list or [],
+                "related_entities": list(i_entities or []),
+                "first_observed_at": i_first_obs or now_val,
+                "last_observed_at": i_last_obs or now_val,
+                "reassessment_date": i_reassess,
+                "user_feedback_note": i_feedback or "",
+                "created_at": now_val,
+                "updated_at": now_val,
+            }
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 14. SELECT FROM intent_hypotheses
+        if "FROM intent_hypotheses" in q:
+            if "WHERE id = %s" in q:
+                target_id = str(params[0])
+                if target_id in self.state.intent_hypotheses:
+                    i = self.state.intent_hypotheses[target_id]
+                    self.results = [self._intent_to_tuple(i)]
+                else:
+                    self.results = []
+            elif "WHERE LOWER(title) = LOWER(%s)" in q:
+                t_lower = params[0].strip().lower()
+                matches = [
+                    i
+                    for i in self.state.intent_hypotheses.values()
+                    if i["title"].strip().lower() == t_lower
+                ]
+                self.results = [self._intent_to_tuple(matches[0])] if matches else []
+            elif "WHERE privacy_tier = ANY(%s)" in q:
+                allowed_tiers = params[0]
+                status_list = params[1] if len(params) > 1 else None
+                matches = [
+                    i
+                    for i in self.state.intent_hypotheses.values()
+                    if i["privacy_tier"] in allowed_tiers
+                    and (status_list is None or i["status"] in status_list)
+                ]
+                matches.sort(key=lambda x: (x["confidence"], x["last_observed_at"]), reverse=True)
+                self.results = [self._intent_to_tuple(i) for i in matches]
+            else:
+                self.results = [self._intent_to_tuple(i) for i in self.state.intent_hypotheses.values()]
+
+            self.rowcount = len(self.results)
+            return
+
+        # 15. INSERT INTO open_loops
+        if "INSERT INTO open_loops" in q:
+            (
+                o_id,
+                o_intent_id,
+                o_watch_type,
+                o_query,
+                o_criteria,
+                o_cadence,
+                o_last_chk,
+                o_next_chk,
+                o_hash,
+                o_cooldown,
+                o_status,
+            ) = params
+            o_id_str = str(o_id)
+            now_val = datetime.now(timezone.utc)
+            self.state.open_loops[o_id_str] = {
+                "id": UUID(o_id_str),
+                "intent_id": UUID(str(o_intent_id)) if o_intent_id else None,
+                "watch_type": o_watch_type,
+                "sanitized_query_or_url": o_query,
+                "match_criteria": o_criteria or "",
+                "cadence_hours": int(o_cadence),
+                "last_checked_at": o_last_chk,
+                "next_check_at": o_next_chk or now_val,
+                "last_content_hash": o_hash or "",
+                "quiet_cooldown_until": o_cooldown,
+                "status": o_status,
+                "created_at": now_val,
+                "updated_at": now_val,
+            }
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 16. SELECT FROM open_loops
+        if "FROM open_loops" in q:
+            status_filter = params[0] if "WHERE status = %s" in q else None
+            matching = [
+                l
+                for l in self.state.open_loops.values()
+                if status_filter is None or l["status"] == status_filter
+            ]
+            matching.sort(key=lambda x: x["next_check_at"])
+            self.results = [
+                (
+                    l["id"],
+                    l["intent_id"],
+                    l["watch_type"],
+                    l["sanitized_query_or_url"],
+                    l["match_criteria"],
+                    l["cadence_hours"],
+                    l["last_checked_at"],
+                    l["next_check_at"],
+                    l["last_content_hash"],
+                    l["quiet_cooldown_until"],
+                    l["status"],
+                )
+                for l in matching
+            ]
+            self.rowcount = len(self.results)
+            return
+
+        # 17. UPDATE open_loops ... WHERE intent_id = %s
+        if "UPDATE open_loops" in q and "WHERE intent_id = %s" in q:
+            target_intent_id = str(params[-1])
+            updated_count = 0
+            for loop in self.state.open_loops.values():
+                if loop["intent_id"] and str(loop["intent_id"]) == target_intent_id:
+                    if "status = %s" in q:
+                        # status is first param
+                        loop["status"] = params[0]
+                    if "next_check_at = %s" in q:
+                        next_chk_idx = 1 if "status = %s" in q else 0
+                        loop["next_check_at"] = params[next_chk_idx]
+                    loop["updated_at"] = datetime.now(timezone.utc)
+                    updated_count += 1
+            self.results = []
+            self.rowcount = updated_count
+            return
+
+        # 18. SELECT FROM learning_topics
+        if "FROM learning_topics" in q:
+            if "WHERE topic_slug = %s" in q:
+                slug = params[0]
+                if slug in self.state.learning_topics:
+                    t = self.state.learning_topics[slug]
+                    self.results = [self._topic_to_tuple(t)]
+                else:
+                    self.results = []
+            else:
+                limit = params[0] if params else 50
+                topics = list(self.state.learning_topics.values())
+                topics.sort(key=lambda x: x["last_practiced_at"], reverse=True)
+                self.results = [self._topic_to_tuple(t) for t in topics[:limit]]
+            self.rowcount = len(self.results)
+            return
+
+        # 19. INSERT INTO learning_topics
+        if "INSERT INTO learning_topics" in q:
+            slug, name, mastery, sigs, gaps = params[0], params[1], params[2], params[3], params[4]
+            now_val = datetime.now(timezone.utc)
+            if isinstance(sigs, str):
+                try:
+                    sigs = json.loads(sigs)
+                except Exception:
+                    sigs = []
+            elif hasattr(sigs, "obj"):
+                sigs = sigs.obj
+
+            if isinstance(gaps, str):
+                try:
+                    gaps = json.loads(gaps)
+                except Exception:
+                    gaps = []
+            elif hasattr(gaps, "obj"):
+                gaps = gaps.obj
+
+            t_dict = {
+                "topic_slug": slug,
+                "concept_name": name,
+                "mastery_estimate": float(mastery),
+                "demonstrated_signals": sigs or [],
+                "gaps": gaps or [],
+                "last_practiced_at": now_val,
+                "created_at": now_val,
+                "updated_at": now_val,
+            }
+            self.state.learning_topics[slug] = t_dict
+            self.results = [self._topic_to_tuple(t_dict)]
+            self.rowcount = 1
+            return
+
+        # 20. UPDATE learning_topics
+        if "UPDATE learning_topics" in q:
+            name, mastery, sigs, gaps, slug = params[0], params[1], params[2], params[3], params[4]
+            now_val = datetime.now(timezone.utc)
+            if isinstance(sigs, str):
+                try:
+                    sigs = json.loads(sigs)
+                except Exception:
+                    sigs = []
+            elif hasattr(sigs, "obj"):
+                sigs = sigs.obj
+
+            if isinstance(gaps, str):
+                try:
+                    gaps = json.loads(gaps)
+                except Exception:
+                    gaps = []
+            elif hasattr(gaps, "obj"):
+                gaps = gaps.obj
+
+            if slug in self.state.learning_topics:
+                t_dict = self.state.learning_topics[slug]
+                t_dict["concept_name"] = name
+                t_dict["mastery_estimate"] = float(mastery)
+                t_dict["demonstrated_signals"] = sigs or []
+                t_dict["gaps"] = gaps or []
+                t_dict["last_practiced_at"] = now_val
+                t_dict["updated_at"] = now_val
+            else:
+                t_dict = {
+                    "topic_slug": slug,
+                    "concept_name": name,
+                    "mastery_estimate": float(mastery),
+                    "demonstrated_signals": sigs or [],
+                    "gaps": gaps or [],
+                    "last_practiced_at": now_val,
+                    "created_at": now_val,
+                    "updated_at": now_val,
+                }
+                self.state.learning_topics[slug] = t_dict
+
+            self.results = [self._topic_to_tuple(t_dict)]
+            self.rowcount = 1
+            return
+
         # Fallback for unrecognized queries
         self.results = []
         self.rowcount = 0
+
+    def _intent_to_tuple(self, i: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            i["id"],
+            i["title"],
+            i["latent_goal"],
+            i["privacy_tier"],
+            i["status"],
+            i["confidence"],
+            i["supporting_evidence"],
+            i["contradictory_evidence"],
+            i["related_entities"],
+            i["first_observed_at"],
+            i["last_observed_at"],
+            i["reassessment_date"],
+            i["user_feedback_note"],
+        )
+
+    def _topic_to_tuple(self, t: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            t["topic_slug"],
+            t["concept_name"],
+            t["mastery_estimate"],
+            t["demonstrated_signals"],
+            t["gaps"],
+            t["last_practiced_at"],
+            t["created_at"],
+            t["updated_at"],
+        )
 
 
 class _InMemoryConnection:

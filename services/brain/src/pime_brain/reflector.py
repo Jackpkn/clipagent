@@ -1,0 +1,569 @@
+"""System 2 Reflection Cycle, Intent Lifecycle, and Patch Consolidation."""
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID, uuid4
+from pydantic import BaseModel, Field
+
+from pime_brain.briefs import BriefCompiler
+from pime_brain.config import BrainConfig, PrivacyTier
+from pime_brain.db import PostgresMemoryStore
+from pime_brain.graph import BiTemporalGraphStore
+from pime_brain.llm import ModelGateway, OllamaOfflineForLocalTierError
+from pime_brain.models import (
+    EventRecord,
+    IntentHypothesis,
+    IntentStatus,
+    MemoryPlane,
+    MemoryRecord,
+    OpenLoop,
+    WatchType,
+)
+from pime_brain.scrubber import scrub_secrets
+
+
+# ============================================================================
+# LLM Consolidation Patch Schemas
+# ============================================================================
+
+
+class MemoryProposal(BaseModel):
+    """Proposal for a consolidated memory record."""
+
+    summary: str
+    detail: str = ""
+    plane: MemoryPlane = "semantic"
+    privacy_tier: PrivacyTier = "local_only"
+    confidence: float = 1.0
+    supporting_event_ids: list[str] = Field(default_factory=list)
+    supersedes_summary: str | None = None
+
+
+class GraphNodeProposal(BaseModel):
+    """Proposal for a graph entity node."""
+
+    label: str = "Entity"
+    slug: str
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    privacy_tier: PrivacyTier = "local_only"
+
+
+class GraphEdgeProposal(BaseModel):
+    """Proposal for a bi-temporal graph relationship."""
+
+    src_slug: str
+    rel_type: str
+    dst_slug: str
+    confidence: float = 1.0
+    privacy_tier: PrivacyTier = "local_only"
+    exclusive_rel: bool = False
+    source_event_id: str = ""
+
+
+class IntentProposal(BaseModel):
+    """Proposal for user intent hypothesis update or emergence."""
+
+    title: str
+    latent_goal: str
+    privacy_tier: PrivacyTier = "local_only"
+    status: IntentStatus = "emerging"
+    confidence: float = 0.5
+    supporting_event_ids: list[str] = Field(default_factory=list)
+    contradictory_event_ids: list[str] = Field(default_factory=list)
+    related_entities: list[str] = Field(default_factory=list)
+    reassessment_date: datetime | None = None
+
+
+class OpenLoopProposal(BaseModel):
+    """Proposal for a future watch trigger loop."""
+
+    intent_title: str | None = None
+    watch_type: WatchType = "web_search"
+    sanitized_query_or_url: str
+    match_criteria: str = ""
+    cadence_hours: int = 24
+
+
+class LearningTopicProposal(BaseModel):
+    """Proposal for user concept mastery adjustment."""
+
+    topic_slug: str
+    concept_name: str
+    mastery_delta: float = 0.0
+    demonstrated_signals: list[dict[str, Any]] = Field(default_factory=list)
+    gaps: list[str] = Field(default_factory=list)
+
+
+class ProceduralSkillProposal(BaseModel):
+    """Proposal for procedural skill guidance notes."""
+
+    name: str
+    slug: str
+    privacy_tier: PrivacyTier = "local_only"
+    triggers: list[str] = Field(default_factory=list)
+    guidance: str = ""
+
+
+class ConsolidationPatch(BaseModel):
+    """Structured LLM extraction proposal for System 2 reflection."""
+
+    memories: list[MemoryProposal] = Field(default_factory=list)
+    graph_nodes: list[GraphNodeProposal] = Field(default_factory=list)
+    graph_edges: list[GraphEdgeProposal] = Field(default_factory=list)
+    intent_hypotheses: list[IntentProposal] = Field(default_factory=list)
+    open_loops: list[OpenLoopProposal] = Field(default_factory=list)
+    learning_topics: list[LearningTopicProposal] = Field(default_factory=list)
+    procedural_skills: list[ProceduralSkillProposal] = Field(default_factory=list)
+
+
+# ============================================================================
+# Heuristic Gate Helpers
+# ============================================================================
+
+
+def _cluster_sessions(events: list[EventRecord]) -> int:
+    """Calculates count of distinct sessions across events.
+
+    Uses session_id if present in raw_payload, or splits events separated
+    by >30min or distinct (source, date/hour).
+    """
+    if not events:
+        return 0
+
+    explicit_sessions: set[str] = set()
+    no_session_events: list[EventRecord] = []
+
+    for e in events:
+        sess = e.raw_payload.get("session_id")
+        if sess:
+            explicit_sessions.add(str(sess))
+        else:
+            no_session_events.append(e)
+
+    if not no_session_events:
+        return len(explicit_sessions)
+
+    # Sort events without explicit session_id by timestamp
+    no_session_events.sort(key=lambda x: x.timestamp)
+    heuristic_sessions = 1
+    for i in range(1, len(no_session_events)):
+        delta = no_session_events[i].timestamp - no_session_events[i - 1].timestamp
+        diff_source = no_session_events[i].source != no_session_events[i - 1].source
+        if delta > timedelta(minutes=30) or diff_source:
+            heuristic_sessions += 1
+
+    return len(explicit_sessions) + heuristic_sessions
+
+
+def _has_explicit_goal(events: list[EventRecord]) -> bool:
+    """Checks whether any event carries explicit user goal expression."""
+    for e in events:
+        if e.raw_payload.get("explicit_user_intent") is True:
+            return True
+        if e.source in ("ai_chat", "tori_prompt"):
+            text = (e.content_text + " " + e.title).lower()
+            intent_keywords = [
+                "i want to",
+                "i need to",
+                "help me prepare",
+                "my goal is",
+                "i have decided to",
+                "apply for",
+                "plan to",
+            ]
+            if any(phrase in text for phrase in intent_keywords):
+                return True
+    return False
+
+
+# ============================================================================
+# System 2 Reflector Engine
+# ============================================================================
+
+
+class System2Reflector:
+    """System 2 async consolidation engine for memory planes, intent lifecycle, and briefs."""
+
+    def __init__(
+        self,
+        config: BrainConfig,
+        store: PostgresMemoryStore,
+        graph: BiTemporalGraphStore,
+        gateway: ModelGateway,
+        brief_compiler: BriefCompiler | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.graph = graph
+        self.gateway = gateway
+        self.brief_compiler = brief_compiler
+
+    def run_cycle(
+        self,
+        now: datetime | None = None,
+        batch_limit: int = 50,
+    ) -> dict[str, Any]:
+        """Executes a reflection consolidation cycle across privacy tiers."""
+        cycle_now = now or datetime.now(timezone.utc)
+        tiers: list[PrivacyTier] = ["local_only", "sanitized_cloud", "public"]
+
+        total_processed = 0
+        tier_reports: dict[str, Any] = {}
+
+        for tier in tiers:
+            events = self.store.list_unconsolidated_events(tier, limit=batch_limit)
+            if not events:
+                tier_reports[tier] = {"status": "empty", "count": 0}
+                continue
+
+            try:
+                # 1. Dispatch consolidation extraction via ModelGateway
+                patch = self._extract_consolidation_patch(events, tier)
+
+                # 2. Deterministic validation & state commit
+                self._apply_consolidation_patch(patch, events, tier, cycle_now)
+
+                # 3. Mark events consolidated only after successful validation and commit
+                self.store.mark_events_consolidated([e.id for e in events])
+
+                total_processed += len(events)
+                tier_reports[tier] = {
+                    "status": "completed",
+                    "count": len(events),
+                }
+
+            except OllamaOfflineForLocalTierError as err:
+                if tier == "local_only":
+                    # Spec Section 5.3: Leave local_only unconsolidated when Ollama offline
+                    tier_reports[tier] = {
+                        "status": "deferred_ollama_offline",
+                        "error": str(err),
+                        "count": len(events),
+                    }
+                    continue
+                else:
+                    tier_reports[tier] = {"status": "error", "error": str(err)}
+            except Exception as exc:
+                tier_reports[tier] = {"status": "error", "error": str(exc)}
+
+        # Recompile L0/L1 and topic briefs
+        compiled_briefs: dict[str, Path] = {}
+        if self.brief_compiler is not None:
+            compiled_briefs = self.brief_compiler.compile_all()
+
+        return {
+            "processed_events": total_processed,
+            "tiers": tier_reports,
+            "compiled_briefs": {k: str(v) for k, v in compiled_briefs.items()},
+        }
+
+    def _extract_consolidation_patch(
+        self,
+        events: list[EventRecord],
+        tier: PrivacyTier,
+    ) -> ConsolidationPatch:
+        """Invokes ModelGateway.complete_json with strict privacy tier enforcement."""
+        event_lines: list[str] = [
+            f"Consolidate the following {len(events)} events into memory, graph, intent, and learning updates:"
+        ]
+        for e in events:
+            snippet = e.content_text[:300].strip().replace("\n", " ")
+            event_lines.append(
+                f"- ID: {e.id} | Source: {e.source} | Time: {e.timestamp.isoformat()} | "
+                f"Title: {e.title} | Snippet: {snippet}"
+            )
+
+        prompt = "\n".join(event_lines)
+        system_prompt = (
+            "You are PIME Brain System 2 Reflector. Analyze the unconsolidated events and "
+            "propose high-confidence consolidation updates matching the ConsolidationPatch schema."
+        )
+
+        return self.gateway.complete_json(
+            prompt=prompt,
+            privacy_tier=tier,
+            schema_model=ConsolidationPatch,
+            system=system_prompt,
+        )
+
+    def _apply_consolidation_patch(
+        self,
+        patch: ConsolidationPatch,
+        events: list[EventRecord],
+        tier: PrivacyTier,
+        now: datetime,
+    ) -> None:
+        """Validates and persists proposals from ConsolidationPatch."""
+        events_by_id = {str(e.id): e for e in events}
+
+        # 1. Persist Memories & Evidence
+        for mem_prop in patch.memories:
+            emb: list[float] | None = None
+            try:
+                emb = self.gateway.embed(mem_prop.summary)
+            except OllamaOfflineForLocalTierError:
+                if tier == "local_only":
+                    raise
+                emb = None
+            except Exception:
+                emb = None
+
+            mem_record = MemoryRecord(
+                plane=mem_prop.plane,
+                privacy_tier=mem_prop.privacy_tier,
+                summary=mem_prop.summary,
+                detail=mem_prop.detail,
+                confidence=mem_prop.confidence,
+                embedding=emb,
+                first_seen_at=now,
+                last_seen_at=now,
+            )
+
+            # Check superseding
+            if mem_prop.supersedes_summary:
+                existing_mems = self.store.list_memories(
+                    max_privacy_tier=tier,
+                    status="active",
+                    plane=mem_prop.plane,
+                )
+                matching_old = [
+                    m for m in existing_mems
+                    if mem_prop.supersedes_summary.lower() in m.summary.lower()
+                ]
+                if matching_old:
+                    self.store.supersede_memory(
+                        matching_old[0].id,
+                        mem_record,
+                        evidence_event_ids=mem_prop.supporting_event_ids,
+                    )
+                    continue
+
+            self.store.insert_memory(
+                mem_record,
+                evidence_event_ids=mem_prop.supporting_event_ids,
+            )
+
+        # 2. Persist Graph Nodes & Edges
+        for node_prop in patch.graph_nodes:
+            self.graph.upsert_node(
+                label=node_prop.label,
+                slug=node_prop.slug,
+                name=node_prop.name,
+                aliases=node_prop.aliases,
+                privacy_tier=node_prop.privacy_tier,
+            )
+
+        for edge_prop in patch.graph_edges:
+            # Ensure endpoints exist
+            if not self.graph.get_node(edge_prop.src_slug):
+                self.graph.upsert_node(
+                    "Entity", edge_prop.src_slug, edge_prop.src_slug, privacy_tier=edge_prop.privacy_tier
+                )
+            if not self.graph.get_node(edge_prop.dst_slug):
+                self.graph.upsert_node(
+                    "Entity", edge_prop.dst_slug, edge_prop.dst_slug, privacy_tier=edge_prop.privacy_tier
+                )
+
+            src_ev_id = edge_prop.source_event_id or (
+                str(events[0].id) if events else "system2_reflector"
+            )
+            self.graph.assert_edge(
+                src_slug=edge_prop.src_slug,
+                rel_type=edge_prop.rel_type,
+                dst_slug=edge_prop.dst_slug,
+                valid_at=now,
+                source_event_id=src_ev_id,
+                confidence=edge_prop.confidence,
+                privacy_tier=edge_prop.privacy_tier,
+                exclusive_rel=edge_prop.exclusive_rel,
+            )
+
+        # 3. Intent Hypotheses & Heuristic Gating (Review Focus #2)
+        for intent_prop in patch.intent_hypotheses:
+            existing = self.store.find_intent_by_title(intent_prop.title)
+
+            if existing is not None:
+                # --- UPDATE EXISTING INTENT ---
+                # A. Contradictions: append without deleting supporting history & decay confidence
+                if intent_prop.contradictory_event_ids:
+                    for cid in intent_prop.contradictory_event_ids:
+                        ev = events_by_id.get(cid)
+                        existing.contradictory_evidence.append({
+                            "event_id": str(cid),
+                            "summary": ev.title if ev else "Contradicting observation",
+                            "timestamp": ev.timestamp.isoformat() if ev else now.isoformat(),
+                            "source": ev.source if ev else "observation",
+                        })
+
+                    # Monotonically decay confidence, floor at 0.05
+                    new_conf = min(existing.confidence * 0.6, intent_prop.confidence)
+                    if new_conf >= existing.confidence:
+                        new_conf = existing.confidence - 0.2
+                    existing.confidence = round(max(0.05, new_conf), 4)
+
+                    # Transition to dormant if confidence drops below 0.25
+                    if existing.confidence < 0.25 and existing.status in ("emerging", "active"):
+                        existing.status = "dormant"
+
+                # B. Supporting evidence: append without duplicate event_ids
+                if intent_prop.supporting_event_ids:
+                    existing_sup_ids = {
+                        str(e.get("event_id")) for e in existing.supporting_evidence
+                    }
+                    for sid in intent_prop.supporting_event_ids:
+                        if sid not in existing_sup_ids:
+                            ev = events_by_id.get(sid)
+                            existing.supporting_evidence.append({
+                                "event_id": str(sid),
+                                "summary": ev.title if ev else "Supporting observation",
+                                "timestamp": ev.timestamp.isoformat() if ev else now.isoformat(),
+                                "source": ev.source if ev else "observation",
+                            })
+
+                existing.last_observed_at = now
+                self.store.upsert_intent_hypothesis(existing)
+
+            else:
+                # --- NEW INTENT HYPOTHESIS ---
+                # Heuristic gate: evaluate supporting events across sessions
+                supporting_evs = [
+                    events_by_id[eid]
+                    for eid in intent_prop.supporting_event_ids
+                    if eid in events_by_id
+                ]
+                if not supporting_evs and events:
+                    supporting_evs = list(events)
+
+                distinct_sessions = _cluster_sessions(supporting_evs)
+                explicit_goal = _has_explicit_goal(supporting_evs)
+
+                # Gate check: require >= 3 distinct sessions OR explicit user goal
+                if distinct_sessions < 3 and not explicit_goal:
+                    # Single stray search session fails heuristic -> drop cleanly
+                    continue
+
+                # Review Focus #2: Auto-detected hypotheses ALWAYS start with status="emerging"
+                new_status: IntentStatus = "emerging"
+                conf = min(0.85, max(0.05, intent_prop.confidence))
+
+                sup_evidence = [
+                    {
+                        "event_id": str(e.id),
+                        "summary": e.title or e.content_text[:100],
+                        "timestamp": e.timestamp.isoformat(),
+                        "source": e.source,
+                    }
+                    for e in supporting_evs
+                ]
+
+                new_intent = IntentHypothesis(
+                    title=intent_prop.title,
+                    latent_goal=intent_prop.latent_goal,
+                    privacy_tier=intent_prop.privacy_tier,
+                    status=new_status,
+                    confidence=conf,
+                    supporting_evidence=sup_evidence,
+                    contradictory_evidence=[],
+                    related_entities=intent_prop.related_entities,
+                    first_observed_at=now,
+                    last_observed_at=now,
+                    reassessment_date=intent_prop.reassessment_date,
+                )
+                self.store.upsert_intent_hypothesis(new_intent)
+
+        # 4. Open Loops
+        for loop_prop in patch.open_loops:
+            linked_intent: IntentHypothesis | None = None
+            if loop_prop.intent_title:
+                linked_intent = self.store.find_intent_by_title(loop_prop.intent_title)
+                if linked_intent is not None:
+                    # Require confidence >= 0.55 and active/emerging/confirmed status
+                    if (
+                        linked_intent.status not in ("active", "confirmed", "emerging")
+                        or linked_intent.confidence < 0.55
+                    ):
+                        continue
+
+            sanitized_target = scrub_secrets(loop_prop.sanitized_query_or_url)
+            open_loop = OpenLoop(
+                intent_id=linked_intent.id if linked_intent else None,
+                watch_type=loop_prop.watch_type,
+                sanitized_query_or_url=sanitized_target,
+                match_criteria=loop_prop.match_criteria,
+                cadence_hours=loop_prop.cadence_hours,
+                next_check_at=now + timedelta(hours=loop_prop.cadence_hours),
+                status="active",
+            )
+            self.store.upsert_open_loop(open_loop)
+
+        # 5. Learning Topics
+        for topic_prop in patch.learning_topics:
+            self.store.upsert_learning_topic(
+                topic_slug=topic_prop.topic_slug,
+                concept_name=topic_prop.concept_name,
+                mastery_delta=topic_prop.mastery_delta,
+                demonstrated_signals=topic_prop.demonstrated_signals,
+                gaps=topic_prop.gaps,
+            )
+
+        # 6. Procedural Skills
+        if self.brief_compiler is not None:
+            for skill_prop in patch.procedural_skills:
+                self.brief_compiler.write_procedural_skill(
+                    name=skill_prop.name,
+                    slug=skill_prop.slug,
+                    privacy_tier=skill_prop.privacy_tier,
+                    triggers=skill_prop.triggers,
+                    guidance=skill_prop.guidance,
+                )
+
+    def apply_intent_feedback(
+        self,
+        intent_id: str | UUID,
+        action: str,
+        note: str = "",
+        now: datetime | None = None,
+    ) -> IntentHypothesis:
+        """Applies explicit user feedback from HUD / CLI to an IntentHypothesis.
+
+        Supported actions:
+        - confirm: status -> 'confirmed', confidence -> max(conf, 0.9)
+        - reject: status -> 'rejected', cancels linked open_loops
+        - snooze: status -> 'dormant', reassessment_date -> now + 30d, snoozes linked open_loops
+        - complete: status -> 'completed', completes linked open_loops
+        - abandon: status -> 'abandoned'
+        """
+        intent = self.store.get_intent_hypothesis(intent_id)
+        if intent is None:
+            raise ValueError(f"Intent hypothesis {intent_id} not found")
+
+        feedback_now = now or datetime.now(timezone.utc)
+        normalized_action = action.strip().lower()
+
+        if normalized_action == "confirm":
+            intent.status = "confirmed"
+            intent.confidence = max(intent.confidence, 0.9)
+        elif normalized_action == "reject":
+            intent.status = "rejected"
+            self.store.cancel_or_snooze_loops_for_intent(intent.id, status="cancelled")
+        elif normalized_action == "snooze":
+            intent.status = "dormant"
+            intent.reassessment_date = feedback_now + timedelta(days=30)
+            self.store.cancel_or_snooze_loops_for_intent(
+                intent.id,
+                next_check_at=feedback_now + timedelta(days=30),
+            )
+        elif normalized_action == "complete":
+            intent.status = "completed"
+            self.store.cancel_or_snooze_loops_for_intent(intent.id, status="completed")
+        elif normalized_action == "abandon":
+            intent.status = "abandoned"
+        else:
+            raise ValueError(f"Unknown action: {action!r}")
+
+        if note:
+            intent.user_feedback_note = note
+
+        intent.last_observed_at = feedback_now
+        return self.store.upsert_intent_hypothesis(intent)
