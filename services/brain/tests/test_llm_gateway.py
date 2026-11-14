@@ -132,7 +132,8 @@ def test_sanitized_cloud_and_public_scrubs_secrets_before_gemini(tmp_path: Path)
 
     def mock_handler(request: httpx.Request) -> httpx.Response:
         assert "generativelanguage.googleapis.com" in str(request.url)
-        assert "key=AIzaSyValidDummyKey987654321012345678" in str(request.url)
+        assert "key=" not in str(request.url), f"API key must NOT leak into URL query parameters: {request.url}"
+        assert request.headers.get("x-goog-api-key") == "AIzaSyValidDummyKey987654321012345678"
         body = json.loads(request.content.decode("utf-8"))
         recorded_bodies.append(body)
         return httpx.Response(
@@ -508,4 +509,194 @@ def test_http_client_lifecycle_injected_vs_owned(tmp_path: Path) -> None:
     assert not gw2._client.is_closed
     gw2.close()
     assert gw2._client.is_closed
+
+
+# =========================================================================
+# Fix Round 1 Regression Tests (Findings 1 - 5)
+# =========================================================================
+
+
+def test_invalid_privacy_tier_raises_value_error_fail_closed(tmp_path: Path) -> None:
+    """Finding 1 [Critical]: Fail-closed routing on invalid or unknown privacy_tier."""
+    from pime_brain import ModelGateway
+
+    requests_recorded: list[httpx.Request] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        requests_recorded.append(request)
+        pytest.fail(f"No HTTP request should be dispatched for invalid privacy_tier! URL: {request.url}")
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    invalid_tiers = ["confidential", "local", "secret", "private", "", "LOCAL_ONLY", "Sanitized_Cloud"]
+
+    with ModelGateway(config=config, transport=transport, cloud_api_key="AIzaSyDummy1234567890") as gateway:
+        for bad_tier in invalid_tiers:
+            # complete_text
+            with pytest.raises(ValueError) as exc_info:
+                gateway.complete_text("test", privacy_tier=bad_tier)  # type: ignore[arg-type]
+            assert "Invalid or unrecognized privacy_tier" in str(exc_info.value)
+            assert repr(bad_tier) in str(exc_info.value)
+
+            # complete_json
+            with pytest.raises(ValueError) as exc_info_json:
+                gateway.complete_json("test", privacy_tier=bad_tier, schema_model=SampleSchema)  # type: ignore[arg-type]
+            assert "Invalid or unrecognized privacy_tier" in str(exc_info_json.value)
+
+    # STRICT ASSERTION: Exactly 0 HTTP requests issued across all bad tier calls
+    assert len(requests_recorded) == 0
+
+
+def test_gemini_url_never_leaks_api_key_in_query_params(tmp_path: Path) -> None:
+    """Finding 2 [Critical]: API key must NOT be formatted as ?key=... in the URL query string."""
+    from pime_brain import ModelGateway
+
+    seen_urls: list[str] = []
+    seen_headers: list[dict[str, str]] = []
+
+    cloud_key = "AIzaSySuperSecretKey1234567890abcdef"
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "Gemini response text"}]}}
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, cloud_api_key=cloud_key) as gateway:
+        gateway.complete_text("Hello Gemini", privacy_tier="sanitized_cloud")
+
+    assert len(seen_urls) == 1
+    dispatched_url = seen_urls[0]
+    # URL must not contain ?key= or any query string with the key
+    assert "key=" not in dispatched_url
+    assert cloud_key not in dispatched_url
+    assert dispatched_url == f"https://generativelanguage.googleapis.com/v1beta/models/{gateway.cloud_model}:generateContent"
+
+    # Header must carry x-goog-api-key
+    assert seen_headers[0].get("x-goog-api-key") == cloud_key
+
+
+def test_is_loopback_or_local_host_scheme_and_hostname_validation() -> None:
+    """Finding 3 [Important]: URL scheme and hostname validation in _is_loopback_or_local_host."""
+    from pime_brain.llm import _is_loopback_or_local_host
+
+    # Valid loopback URLs with HTTP / HTTPS schemes
+    assert _is_loopback_or_local_host("http://127.0.0.1:11434") is True
+    assert _is_loopback_or_local_host("http://localhost:11434") is True
+    assert _is_loopback_or_local_host("https://localhost:11434") is True
+    assert _is_loopback_or_local_host("http://[::1]:11434") is True
+    assert _is_loopback_or_local_host("http://127.0.0.2:11434") is True
+
+    # Invalid non-HTTP schemes (e.g. ftp://, file://)
+    assert _is_loopback_or_local_host("ftp://127.0.0.1:11434") is False
+    assert _is_loopback_or_local_host("file://localhost/path") is False
+    assert _is_loopback_or_local_host("gopher://127.0.0.1:11434") is False
+
+    # Scheme-less strings (parsed.scheme is empty)
+    assert _is_loopback_or_local_host("127.0.0.1:11434") is False
+    assert _is_loopback_or_local_host("localhost:11434") is False
+
+    # Non-loopback / remote hosts
+    assert _is_loopback_or_local_host("http://0.0.0.0:11434") is False
+    assert _is_loopback_or_local_host("http://example.com:11434") is False
+    assert _is_loopback_or_local_host("http://192.168.1.1:11434") is False
+    assert _is_loopback_or_local_host("http://remote.host.internal:11434") is False
+
+    # Empty / malformed inputs
+    assert _is_loopback_or_local_host("") is False
+    assert _is_loopback_or_local_host(None) is False  # type: ignore[arg-type]
+
+
+def test_embed_validates_ollama_host_is_loopback(tmp_path: Path) -> None:
+    """Finding 4 [Important]: embed() validates self.config.ollama_host is loopback before calling HTTP."""
+    from pime_brain import ModelGateway
+
+    requests_made: list[httpx.Request] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        requests_made.append(request)
+        pytest.fail(f"embed() should NEVER make HTTP calls to non-loopback hosts! URL: {request.url}")
+
+    transport = httpx.MockTransport(mock_handler)
+
+    # 1. Remote host
+    config_remote = make_test_config(tmp_path, ollama_host="http://remote-ollama.internal:11434")
+    with ModelGateway(config=config_remote, transport=transport, test_mode=False) as gateway:
+        with pytest.raises(ValueError) as exc_info:
+            gateway.embed("Personal sensitive file embedding")
+        assert "not a loopback/local address" in str(exc_info.value)
+        assert "embedding dispatch" in str(exc_info.value)
+
+    # 2. Non-http scheme (ftp://)
+    config_ftp = make_test_config(tmp_path, ollama_host="ftp://127.0.0.1:11434")
+    with ModelGateway(config=config_ftp, transport=transport, test_mode=False) as gateway:
+        with pytest.raises(ValueError) as exc_info:
+            gateway.embed("Personal sensitive file embedding")
+        assert "not a loopback/local address" in str(exc_info.value)
+
+    # 3. Scheme-less host
+    config_schemeless = make_test_config(tmp_path, ollama_host="127.0.0.1:11434")
+    with ModelGateway(config=config_schemeless, transport=transport, test_mode=False) as gateway:
+        with pytest.raises(ValueError) as exc_info:
+            gateway.embed("Personal sensitive file embedding")
+        assert "not a loopback/local address" in str(exc_info.value)
+
+    assert len(requests_made) == 0
+
+
+def test_complete_json_repair_fences_previous_output_and_avoids_duplication(tmp_path: Path) -> None:
+    """Finding 5 [Important]: complete_json repair fences raw_output in <previous_output> without raw text duplication in error summary."""
+    from pime_brain import ModelGateway
+
+    dispatched_prompts: list[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        msgs = body.get("messages", [])
+        if msgs:
+            dispatched_prompts.append(msgs[-1]["content"])
+
+        if len(dispatched_prompts) == 1:
+            # First attempt returns malformed JSON with a distinct marker
+            return httpx.Response(
+                200,
+                json={"message": {"role": "assistant", "content": "MALFORMED_OUTPUT_TOKEN_XYZ123 {bad_key: missing_val"}},
+            )
+        # Second attempt succeeds
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": '{"summary": "repaired", "confidence": 0.99, "tags": []}',
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport) as gateway:
+        res = gateway.complete_json("Extract entity", privacy_tier="local_only", schema_model=SampleSchema)
+        assert res.summary == "repaired"
+
+    assert len(dispatched_prompts) == 2
+    retry_prompt = dispatched_prompts[1]
+
+    # Verify explicit <previous_output> fencing
+    assert "<previous_output>\nMALFORMED_OUTPUT_TOKEN_XYZ123 {bad_key: missing_val\n</previous_output>" in retry_prompt
+
+    # Verify that the malformed token appears EXACTLY ONCE (inside the fence, NOT duplicated in error message)
+    assert retry_prompt.count("MALFORMED_OUTPUT_TOKEN_XYZ123") == 1
+
 

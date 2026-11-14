@@ -22,16 +22,24 @@ T = TypeVar("T", bound=BaseModel)
 DEFAULT_LOCAL_MODEL = "gemma4:26b"
 DEFAULT_CLOUD_MODEL = "gemini-2.5-flash"
 
+VALID_PRIVACY_TIERS: set[str] = {"local_only", "sanitized_cloud", "public"}
+
 
 class OllamaOfflineForLocalTierError(RuntimeError):
     """Raised whenever privacy_tier == 'local_only' encounters Ollama connection/transport/offline errors."""
 
 
 def _is_loopback_or_local_host(url: str) -> bool:
-    """Validates whether a URL points strictly to a local loopback interface."""
+    """Validates whether a URL points strictly to a local loopback interface via HTTP/HTTPS."""
+    if not url or not isinstance(url, str):
+        return False
     parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
     hostname = (parsed.hostname or "").lower()
-    if hostname in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+    if not hostname:
+        return False
+    if hostname in ("127.0.0.1", "localhost", "::1"):
         return True
     try:
         ip = ipaddress.ip_address(hostname)
@@ -50,21 +58,25 @@ def _strip_json_fences(raw: str) -> str:
 
 
 def _extract_and_validate(raw_text: str, schema_model: type[T]) -> T:
-    """Parses raw text into JSON and validates against schema_model."""
+    """Parses raw text into JSON and validates against schema_model without echoing raw text in errors."""
     cleaned = _strip_json_fences(raw_text)
     data: Any
     try:
         data = json.loads(cleaned)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as err:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             try:
                 data = json.loads(cleaned[start : end + 1])
-            except json.JSONDecodeError as err:
-                raise ValueError(f"Could not parse valid JSON from response: {raw_text!r}") from err
+            except json.JSONDecodeError as inner_err:
+                raise ValueError(
+                    f"Invalid JSON: {inner_err.msg} at line {inner_err.lineno} col {inner_err.colno}"
+                ) from inner_err
         else:
-            raise ValueError(f"Could not parse valid JSON from response: {raw_text!r}")
+            raise ValueError(
+                f"Invalid JSON: {err.msg} at line {err.lineno} col {err.colno}"
+            ) from err
 
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object (dict), got {type(data).__name__}")
@@ -101,6 +113,7 @@ class ModelGateway:
     - 'sanitized_cloud' / 'public': Scrubs secrets from prompt & system before dispatch.
       Routes to Gemini (generativelanguage.googleapis.com) when cloud API key is configured,
       or falls back to Ollama if no cloud key is configured (never falling back from local_only!).
+    - Invalid or unknown tiers fail-closed by raising ValueError with zero dispatched requests.
     """
 
     def __init__(
@@ -146,10 +159,17 @@ class ModelGateway:
         """Generates embedding vector.
 
         If test_mode is True, returns deterministic unit-normalized vector without network calls.
-        If test_mode is False, calls Ollama embeddings API and validates dimension == config.embedding_dim.
+        If test_mode is False, validates ollama_host is loopback, calls Ollama embeddings API,
+        and validates dimension == config.embedding_dim.
         """
         if self.test_mode:
             return _deterministic_hash_embedding(text, dim=self.config.embedding_dim)
+
+        if not _is_loopback_or_local_host(self.config.ollama_host):
+            raise ValueError(
+                f"ollama_host ({self.config.ollama_host}) is not a loopback/local address; "
+                f"refusing embedding dispatch."
+            )
 
         url = f"{self.config.ollama_host.rstrip('/')}/api/embeddings"
         payload = {"model": self.config.embedding_model, "prompt": text}
@@ -190,6 +210,8 @@ class ModelGateway:
         system: str = "",
     ) -> str:
         """Completes text prompt enforcing strict privacy tier routing."""
+        if privacy_tier not in VALID_PRIVACY_TIERS:
+            raise ValueError(f"Invalid or unrecognized privacy_tier: {privacy_tier!r}")
         return self._dispatch(
             prompt=prompt,
             privacy_tier=privacy_tier,
@@ -206,6 +228,9 @@ class ModelGateway:
         system: str = "",
     ) -> T:
         """Completes JSON prompt, validating against schema_model with 1 repair retry on error."""
+        if privacy_tier not in VALID_PRIVACY_TIERS:
+            raise ValueError(f"Invalid or unrecognized privacy_tier: {privacy_tier!r}")
+
         # Attempt 1
         raw_output = self._dispatch(
             prompt=prompt,
@@ -220,10 +245,12 @@ class ModelGateway:
             first_err = exc
 
         # Attempt 2: Automatic repair retry asking the SAME allowed tier/provider
+        err_type = type(first_err).__name__
+        err_msg = str(first_err).strip()
         repair_prompt = (
             f"{prompt}\n\n"
-            f"Your previous output failed validation with error:\n{first_err}\n\n"
-            f"Previous output:\n{raw_output}\n\n"
+            f"Your previous output failed validation ({err_type}):\n{err_msg}\n\n"
+            f"<previous_output>\n{raw_output}\n</previous_output>\n\n"
             f"Please fix the error and output ONLY the valid JSON object conforming to the schema."
         )
 
@@ -245,6 +272,9 @@ class ModelGateway:
         system: str = "",
         json_mode: bool = False,
     ) -> str:
+        if privacy_tier not in VALID_PRIVACY_TIERS:
+            raise ValueError(f"Invalid or unrecognized privacy_tier: {privacy_tier!r}")
+
         if privacy_tier == "local_only":
             if not _is_loopback_or_local_host(self.config.ollama_host):
                 raise ValueError(
@@ -356,7 +386,6 @@ class ModelGateway:
     ) -> str:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.cloud_model}:generateContent"
-            f"?key={self.cloud_api_key}"
         )
         body: dict[str, Any] = {
             "contents": [
