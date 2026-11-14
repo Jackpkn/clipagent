@@ -1,0 +1,511 @@
+"""Tests for privacy-tiered ModelGateway and embedding provider."""
+
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any
+
+import httpx
+from pydantic import BaseModel
+import pytest
+
+from pime_brain.config import BrainConfig, PrivacyTier
+
+
+class SampleSchema(BaseModel):
+    summary: str
+    confidence: float
+    tags: list[str] = []
+
+
+def make_test_config(tmp_path: Path, ollama_host: str = "http://127.0.0.1:11434") -> BrainConfig:
+    return BrainConfig(
+        pime_dir=tmp_path,
+        auth_token="test_token_123",
+        ollama_host=ollama_host,
+        embedding_model="nomic-embed-text",
+        embedding_dim=768,
+    )
+
+
+def test_review_focus_1_local_only_isolation_under_failure_with_gemini_key_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review Focus #1:
+
+    When privacy_tier="local_only" and Ollama encounters a transport failure (ConnectError),
+    complete_text / complete_json MUST raise OllamaOfflineForLocalTierError AND record
+    ZERO HTTP requests to any Gemini/Vertex endpoint even when GEMINI_API_KEY is present!
+    """
+    from pime_brain import ModelGateway, OllamaOfflineForLocalTierError
+
+    dummy_gemini_key = "AIzaTestDummyKey12345678901234567890"
+    monkeypatch.setenv("GEMINI_API_KEY", dummy_gemini_key)
+    monkeypatch.setenv("GOOGLE_API_KEY", dummy_gemini_key)
+
+    recorded_requests: list[httpx.Request] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        recorded_requests.append(request)
+        url_str = str(request.url)
+        # Verify if any cloud endpoint is attempted
+        if "googleapis.com" in url_str:
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "cloud reply"}]}}]})
+        # Ollama endpoint simulates offline / unreachable connection error
+        if "127.0.0.1:11434" in url_str:
+            raise httpx.ConnectError(f"Connection refused to {url_str}")
+        return httpx.Response(404, text="Not Found")
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, cloud_api_key=dummy_gemini_key) as gateway:
+        # 1. Test complete_text with local_only
+        with pytest.raises(OllamaOfflineForLocalTierError) as exc_info:
+            gateway.complete_text(
+                "My secret personal journal entry",
+                privacy_tier="local_only",
+                system="Confidential system instructions",
+            )
+        assert "offline" in str(exc_info.value).lower() or "local_only" in str(exc_info.value).lower()
+
+        # 2. Test complete_json with local_only
+        with pytest.raises(OllamaOfflineForLocalTierError):
+            gateway.complete_json(
+                "Extract structured facts from personal file",
+                privacy_tier="local_only",
+                schema_model=SampleSchema,
+            )
+
+    # STRICT ASSERTION: Zero calls to any Google / Gemini / Vertex endpoint
+    cloud_requests = [
+        req for req in recorded_requests if "googleapis.com" in str(req.url) or "vertex" in str(req.url)
+    ]
+    assert len(cloud_requests) == 0, f"Expected 0 cloud requests, but recorded: {cloud_requests}"
+
+    # Verify all attempted requests were strictly to local Ollama and carried NO cloud API key
+    assert len(recorded_requests) >= 2
+    for req in recorded_requests:
+        assert "127.0.0.1:11434" in str(req.url)
+        assert dummy_gemini_key not in str(req.url)
+        assert req.headers.get("x-goog-api-key") is None
+        assert req.headers.get("authorization") is None
+
+
+def test_local_only_rejects_non_loopback_host(tmp_path: Path) -> None:
+    """ModelGateway must reject local_only dispatch if ollama_host is not a loopback address."""
+    from pime_brain import ModelGateway
+
+    config = make_test_config(tmp_path, ollama_host="http://remote-external-server.com:11434")
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"No HTTP request should be sent to remote host for local_only! URL: {request.url}")
+
+    transport = httpx.MockTransport(mock_handler)
+    with ModelGateway(config=config, transport=transport) as gateway:
+        with pytest.raises(ValueError) as exc_info:
+            gateway.complete_text("Sensitive notes", privacy_tier="local_only")
+        assert "loopback" in str(exc_info.value).lower() or "local" in str(exc_info.value).lower()
+
+
+def test_local_only_ollama_5xx_raises_ollama_offline_error(tmp_path: Path) -> None:
+    """When Ollama returns HTTP 500 or 503, local_only raises OllamaOfflineForLocalTierError."""
+    from pime_brain import ModelGateway, OllamaOfflineForLocalTierError
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable: model loading")
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+    with ModelGateway(config=config, transport=transport) as gateway:
+        with pytest.raises(OllamaOfflineForLocalTierError) as exc_info:
+            gateway.complete_text("Local query", privacy_tier="local_only")
+        assert "503" in str(exc_info.value) or "offline" in str(exc_info.value).lower()
+
+
+def test_sanitized_cloud_and_public_scrubs_secrets_before_gemini(tmp_path: Path) -> None:
+    """sanitized_cloud and public tiers MUST scrub secrets before hitting Gemini."""
+    from pime_brain import ModelGateway
+
+    recorded_bodies: list[dict[str, Any]] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        assert "generativelanguage.googleapis.com" in str(request.url)
+        assert "key=AIzaSyValidDummyKey987654321012345678" in str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": json.dumps({"summary": "Cloud summary", "confidence": 0.95, "tags": ["tag1"]})}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    cloud_key = "AIzaSyValidDummyKey987654321012345678"
+    with ModelGateway(config=config, transport=transport, cloud_api_key=cloud_key) as gateway:
+        prompt_with_secrets = (
+            "Analyze repo for user. Secret token is sk-proj-1234567890abcdef12345678 and db password is "
+            "postgresql://admin:super_secret_password_123@prod-db.internal:5432/main."
+        )
+        system_with_secrets = "System prompt with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.token"
+
+        # 1. sanitized_cloud
+        result = gateway.complete_text(
+            prompt_with_secrets,
+            privacy_tier="sanitized_cloud",
+            system=system_with_secrets,
+        )
+        assert "Cloud summary" in result
+
+        # 2. public
+        result_json = gateway.complete_json(
+            prompt_with_secrets,
+            privacy_tier="public",
+            schema_model=SampleSchema,
+            system=system_with_secrets,
+        )
+        assert isinstance(result_json, SampleSchema)
+        assert result_json.confidence == 0.95
+
+    # Verify that in all dispatched cloud payloads, the secrets were redacted
+    assert len(recorded_bodies) == 2
+    for body in recorded_bodies:
+        body_text = json.dumps(body)
+        assert "sk-proj-1234567890abcdef12345678" not in body_text
+        assert "super_secret_password_123" not in body_text
+        assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in body_text
+        assert "[REDACTED]" in body_text
+
+
+def test_sanitized_cloud_falls_back_to_ollama_when_no_cloud_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no cloud key is configured, sanitized_cloud routes to Ollama fallback (with scrubbing)."""
+    from pime_brain import ModelGateway
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    recorded_requests: list[httpx.Request] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        recorded_requests.append(request)
+        assert "127.0.0.1:11434" in str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "Ollama fallback answer"}
+            },
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, cloud_api_key=None) as gateway:
+        prompt = "Explain quantum computing. Secret: sk-ant-123456789012345678901234."
+        reply = gateway.complete_text(prompt, privacy_tier="sanitized_cloud")
+        assert reply == "Ollama fallback answer"
+
+    assert len(recorded_requests) == 1
+    req_body = recorded_requests[0].content.decode("utf-8")
+    assert "sk-ant-123456789012345678901234" not in req_body
+    assert "[REDACTED]" in req_body
+
+
+def test_complete_json_repair_retry_success(tmp_path: Path) -> None:
+    """When attempt 1 returns invalid JSON or schema error, complete_json repairs once and succeeds."""
+    from pime_brain import ModelGateway
+
+    call_count = 0
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # First attempt: Malformed JSON
+            return httpx.Response(
+                200,
+                json={"message": {"role": "assistant", "content": "```json\n{ summary: 'broken', confidence: invalid\n```"}},
+            )
+        # Second attempt (repair): Correct JSON matching SampleSchema
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": '```json\n{"summary": "repaired summary", "confidence": 0.88, "tags": ["repaired"]}\n```',
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport) as gateway:
+        result = gateway.complete_json(
+            "Extract entity summary",
+            privacy_tier="local_only",
+            schema_model=SampleSchema,
+        )
+        assert isinstance(result, SampleSchema)
+        assert result.summary == "repaired summary"
+        assert result.confidence == 0.88
+        assert result.tags == ["repaired"]
+
+    assert call_count == 2
+
+
+def test_complete_json_repair_retry_fails_and_raises(tmp_path: Path) -> None:
+    """When both attempt 1 and repair attempt fail, complete_json raises without infinite retries."""
+    from pime_brain import ModelGateway
+
+    call_count = 0
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        # Always return malformed JSON
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "Still totally invalid JSON {{"}},
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport) as gateway:
+        with pytest.raises((ValueError, Exception)) as exc_info:
+            gateway.complete_json(
+                "Extract entity summary",
+                privacy_tier="local_only",
+                schema_model=SampleSchema,
+            )
+        assert "json" in str(exc_info.value).lower() or "validation" in str(exc_info.value).lower()
+
+    # Crucial: exactly 2 attempts, zero infinite loop
+    assert call_count == 2
+
+
+def test_embed_parses_768_dim_vector_from_ollama(tmp_path: Path) -> None:
+    """embed parses 768-dim vector from Ollama /api/embeddings."""
+    from pime_brain import ModelGateway
+
+    mock_vector = [0.01 * (i % 10) for i in range(768)]
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        assert "/api/embeddings" in str(request.url) or "/api/embed" in str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "nomic-embed-text"
+        assert body["prompt"] == "Embed this text"
+        return httpx.Response(200, json={"embedding": mock_vector})
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, test_mode=False) as gateway:
+        vec = gateway.embed("Embed this text")
+        assert len(vec) == 768
+        assert vec == mock_vector
+
+
+def test_embed_handles_ollama_api_embed_shape(tmp_path: Path) -> None:
+    """embed also accepts Ollama /api/embed response shape (embeddings list-of-lists)."""
+    from pime_brain import ModelGateway
+
+    mock_vector = [0.02 * (i % 5) for i in range(768)]
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"embeddings": [mock_vector]})
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, test_mode=False) as gateway:
+        vec = gateway.embed("Another text")
+        assert len(vec) == 768
+        assert vec == mock_vector
+
+
+def test_embed_raises_on_dimension_mismatch(tmp_path: Path) -> None:
+    """embed raises ValueError if returned vector dimension does not match config.embedding_dim."""
+    from pime_brain import ModelGateway
+
+    short_vector = [0.1] * 512
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"embedding": short_vector})
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)  # config.embedding_dim = 768
+
+    with ModelGateway(config=config, transport=transport, test_mode=False) as gateway:
+        with pytest.raises(ValueError) as exc_info:
+            gateway.embed("Test mismatch")
+        assert "768" in str(exc_info.value)
+        assert "512" in str(exc_info.value)
+
+
+def test_embed_raises_when_ollama_offline_in_production_mode(tmp_path: Path) -> None:
+    """When test_mode=False and Ollama is offline, embed raises an error (zero silent fake vectors)."""
+    from pime_brain import ModelGateway
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Ollama daemon is not running")
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, test_mode=False) as gateway:
+        with pytest.raises(Exception):
+            gateway.embed("Should fail because production mode must not fake vectors")
+
+
+def test_embed_test_mode_deterministic_unit_normalized(tmp_path: Path) -> None:
+    """When test_mode=True, embed produces deterministic unit-normalized 768-dim vectors without network calls."""
+    from pime_brain import ModelGateway
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"test_mode=True must NEVER make network calls! Called: {request.url}")
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, test_mode=True) as gateway:
+        v1 = gateway.embed("Machine learning with graph neural networks")
+        v2 = gateway.embed("Machine learning with graph neural networks")
+        v3 = gateway.embed("Completely different sentence about cooking")
+
+        assert len(v1) == 768
+        assert len(v2) == 768
+        assert len(v3) == 768
+
+        # Determinism
+        assert v1 == v2
+        assert v1 != v3
+
+        # Unit-normalized L2 norm == 1.0
+        norm1 = math.sqrt(sum(x * x for x in v1))
+        norm3 = math.sqrt(sum(x * x for x in v3))
+        assert math.isclose(norm1, 1.0, rel_tol=1e-5)
+        assert math.isclose(norm3, 1.0, rel_tol=1e-5)
+
+
+def test_reexports_in_init() -> None:
+    """Verify ModelGateway and OllamaOfflineForLocalTierError are cleanly exported from pime_brain."""
+    import pime_brain
+
+    assert hasattr(pime_brain, "ModelGateway")
+    assert hasattr(pime_brain, "OllamaOfflineForLocalTierError")
+
+
+def test_local_only_timeout_and_dns_error_raises_ollama_offline_error(tmp_path: Path) -> None:
+    """httpx.TimeoutException and OSError (DNS/connection failure) raise OllamaOfflineForLocalTierError."""
+    from pime_brain import ModelGateway, OllamaOfflineForLocalTierError
+
+    # 1. Timeout
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("Timeout waiting for Ollama")
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(config=config, transport=httpx.MockTransport(timeout_handler)) as gateway:
+        with pytest.raises(OllamaOfflineForLocalTierError):
+            gateway.complete_text("Slow prompt", privacy_tier="local_only")
+
+    # 2. OSError (e.g. DNS resolution failure)
+    def oserror_handler(request: httpx.Request) -> httpx.Response:
+        raise OSError("Host unreachable or getaddrinfo failed")
+
+    with ModelGateway(config=config, transport=httpx.MockTransport(oserror_handler)) as gateway:
+        with pytest.raises(OllamaOfflineForLocalTierError):
+            gateway.complete_text("Unreachable prompt", privacy_tier="local_only")
+
+
+def test_local_only_preserves_raw_content_for_local_ollama(tmp_path: Path) -> None:
+    """local_only does NOT scrub secrets because local Ollama processes raw personal data locally."""
+    from pime_brain import ModelGateway
+
+    recorded_prompt: str = ""
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal recorded_prompt
+        body = json.loads(request.content.decode("utf-8"))
+        # Check user message prompt
+        msgs = body.get("messages", [])
+        if msgs:
+            recorded_prompt = msgs[-1]["content"]
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "Local response"}})
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    secret_key = "sk-proj-LocalSecret1234567890abcdef"
+    with ModelGateway(config=config, transport=transport) as gateway:
+        reply = gateway.complete_text(f"Debugging key {secret_key}", privacy_tier="local_only")
+        assert reply == "Local response"
+
+    # Crucial: local_only sends to local Ollama intact without redaction
+    assert secret_key in recorded_prompt
+    assert "[REDACTED]" not in recorded_prompt
+
+
+def test_gemini_candidate_skips_thought_parts(tmp_path: Path) -> None:
+    """Gemini response extraction skips parts marked with thought=True."""
+    from pime_brain import ModelGateway
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Deep thinking about user intent..."},
+                                {"thought": False, "text": "Clean final output"},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(mock_handler)
+    config = make_test_config(tmp_path)
+
+    with ModelGateway(config=config, transport=transport, cloud_api_key="AIzaSyDummy123456789012345678") as gateway:
+        out = gateway.complete_text("Analyze this", privacy_tier="public")
+        assert out == "Clean final output"
+        assert "Deep thinking" not in out
+
+
+def test_http_client_lifecycle_injected_vs_owned(tmp_path: Path) -> None:
+    """Injected http_client is not closed by ModelGateway.close(); owned client is closed."""
+    from pime_brain import ModelGateway
+
+    config = make_test_config(tmp_path)
+
+    # 1. Injected client
+    injected_client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+    gw1 = ModelGateway(config=config, http_client=injected_client)
+    gw1.close()
+    assert not injected_client.is_closed  # Must remain open!
+    injected_client.close()
+
+    # 2. Owned client
+    gw2 = ModelGateway(config=config, transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+    assert not gw2._client.is_closed
+    gw2.close()
+    assert gw2._client.is_closed
+

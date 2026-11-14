@@ -7,6 +7,10 @@ from pime_brain.graph import (
     allowed_tiers_for,
     create_in_memory_graph,
 )
+from pime_brain.llm import (
+    ModelGateway,
+    OllamaOfflineForLocalTierError,
+)
 from pime_brain.models import (
     ActionProposal,
     EventIn,
@@ -47,6 +51,8 @@ __all__ = [
     "BiTemporalGraphStore",
     "allowed_tiers_for",
     "create_in_memory_graph",
+    "ModelGateway",
+    "OllamaOfflineForLocalTierError",
     "compute_dedupe_hash",
     "resolve_privacy_tier",
     "scrub_payload",
