@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import logging
 import os
@@ -10,7 +11,6 @@ from pathlib import Path
 import re
 import secrets
 import threading
-from typing import Any
 import pypdf
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -89,24 +89,43 @@ SENSITIVE_KEYWORDS_REGEX = re.compile(
 )
 
 
+def is_env_variant(name: str) -> bool:
+    """Returns True if string matches any .env prefix, infix, or suffix pattern."""
+    s_lower = name.lower()
+    return (
+        s_lower == ".env"
+        or s_lower.startswith(".env.")
+        or s_lower.startswith(".env_")
+        or s_lower.endswith(".env")
+        or ".env." in s_lower
+        or ".env_" in s_lower
+    )
+
+
 def is_excluded_local_path(
     path: Path,
     allowlisted_roots: list[Path] | None = None,
 ) -> bool:
-    """Returns True if path violates allowlist containment, symlink traversal, or privacy denylists."""
+    """Returns True if path violates allowlist containment, symlink traversal, or privacy denylists.
+
+    Inspects BOTH lexical path and canonical resolved target against allowlists and denylists.
+    """
     try:
+        path_parent_res = path.expanduser().parent.resolve()
+        path_lexical = path_parent_res / path.name
         resolved = path.resolve()
     except (OSError, RuntimeError, ValueError):
         return True
 
-    # 1. Symlink / path traversal guard against allowlisted roots
     matched_root: Path | None = None
     if allowlisted_roots:
         contained = False
         for root in allowlisted_roots:
             try:
                 root_res = root.resolve()
-                if resolved.is_relative_to(root_res):
+                # Bidirectional containment guard:
+                # Require BOTH lexical parent confinement AND canonical target confinement.
+                if path_lexical.is_relative_to(root_res) and resolved.is_relative_to(root_res):
                     contained = True
                     matched_root = root_res
                     break
@@ -115,70 +134,78 @@ def is_excluded_local_path(
         if not contained:
             return True
 
-    # 2. Blocked directory or component names
-    all_parts = [p.lower() for p in path.parts]
-    for part in all_parts:
-        if part in BLOCKED_DIR_OR_PART_NAMES:
-            return True
-        if part == ".env" or part.startswith(".env.") or part.startswith(".env_"):
-            return True
+    # Critical: inspect BOTH raw path AND canonical resolved target against ALL denylists
+    targets = [path, resolved] if path != resolved else [path]
 
-    # 3. Directory keyword checks (only on parts inside matched allowlisted root, or relative path parts)
-    parts_to_scan: list[str] = []
-    if matched_root is not None:
-        try:
-            parts_to_scan = [p.lower() for p in resolved.relative_to(matched_root).parts]
-        except Exception:
-            parts_to_scan = all_parts
-    elif not path.is_absolute():
-        parts_to_scan = all_parts
+    for t in targets:
+        name_lower = t.name.lower()
+        stem_lower = t.stem.lower()
+        ext_lower = t.suffix.lower()
 
-    for part in parts_to_scan[:-1]:  # check directories leading up to file
-        norm_part = re.sub(r"[-_.]+", " ", part)
-        if SENSITIVE_KEYWORDS_REGEX.search(norm_part) or SENSITIVE_KEYWORDS_REGEX.search(part):
+        # 1. .env variants on filename
+        if is_env_variant(name_lower):
             return True
 
-    # 4. Filename & extension checks
-    name_lower = path.name.lower()
-    stem_lower = path.stem.lower()
-    ext_lower = path.suffix.lower()
+        # 2. Exact blocked filenames
+        if name_lower in BLOCKED_EXACT_FILENAMES:
+            return True
 
-    if name_lower == ".env" or name_lower.startswith(".env.") or name_lower.startswith(".env_"):
-        return True
-    if name_lower in BLOCKED_EXACT_FILENAMES:
-        return True
-    if name_lower.endswith(".min.js") or name_lower.endswith(".min.css") or name_lower.endswith(".map"):
-        return True
-    if ext_lower in PRIVATE_KEY_EXTENSIONS:
-        return True
+        # 3. Minified / source map files
+        if name_lower.endswith(".min.js") or name_lower.endswith(".min.css") or name_lower.endswith(".map"):
+            return True
 
-    for prefix in PRIVATE_KEY_PREFIXES:
+        # 4. Private key extensions
+        if ext_lower in PRIVATE_KEY_EXTENSIONS:
+            return True
+
+        # 5. Private key prefixes
+        for prefix in PRIVATE_KEY_PREFIXES:
+            if (
+                name_lower == prefix
+                or stem_lower == prefix
+                or name_lower.startswith(f"{prefix}.")
+                or stem_lower.startswith(f"{prefix}_")
+                or stem_lower.startswith(f"{prefix}-")
+            ):
+                return True
+
+        # 6. Sensitive keywords in filename/stem
+        norm_name = re.sub(r"[-_.]+", " ", name_lower)
+        norm_stem = re.sub(r"[-_.]+", " ", stem_lower)
         if (
-            name_lower == prefix
-            or stem_lower == prefix
-            or name_lower.startswith(f"{prefix}.")
-            or stem_lower.startswith(f"{prefix}_")
-            or stem_lower.startswith(f"{prefix}-")
+            SENSITIVE_KEYWORDS_REGEX.search(norm_name)
+            or SENSITIVE_KEYWORDS_REGEX.search(norm_stem)
+            or SENSITIVE_KEYWORDS_REGEX.search(name_lower)
+            or SENSITIVE_KEYWORDS_REGEX.search(stem_lower)
         ):
             return True
 
-    norm_name = re.sub(r"[-_.]+", " ", name_lower)
-    norm_stem = re.sub(r"[-_.]+", " ", stem_lower)
-    if (
-        SENSITIVE_KEYWORDS_REGEX.search(norm_name)
-        or SENSITIVE_KEYWORDS_REGEX.search(norm_stem)
-        or SENSITIVE_KEYWORDS_REGEX.search(name_lower)
-        or SENSITIVE_KEYWORDS_REGEX.search(stem_lower)
-    ):
-        return True
+        # 7. Check directory path components
+        parts_to_scan: list[str] = []
+        if matched_root is not None:
+            try:
+                parts_to_scan = [p.lower() for p in t.resolve().relative_to(matched_root).parts]
+            except Exception:
+                parts_to_scan = [p.lower() for p in t.parts]
+        else:
+            parts_to_scan = [p.lower() for p in t.parts]
+
+        for part in parts_to_scan:
+            if part in BLOCKED_DIR_OR_PART_NAMES:
+                return True
+            if is_env_variant(part):
+                return True
+            norm_part = re.sub(r"[-_.]+", " ", part)
+            if SENSITIVE_KEYWORDS_REGEX.search(norm_part) or SENSITIVE_KEYWORDS_REGEX.search(part):
+                return True
 
     return False
 
 
-def extract_pdf_text(path: Path, max_chars: int) -> str | None:
-    """Extracts text from PDF file catching corrupt or encrypted PDF exceptions safely."""
+def extract_pdf_text(path: Path, content_bytes: bytes, max_chars: int) -> str | None:
+    """Extracts text from PDF bytes catching corrupt or encrypted PDF exceptions safely."""
     try:
-        reader = pypdf.PdfReader(str(path))
+        reader = pypdf.PdfReader(io.BytesIO(content_bytes))
         if reader.is_encrypted:
             try:
                 decrypt_res = reader.decrypt("")
@@ -215,15 +242,15 @@ def extract_pdf_text(path: Path, max_chars: int) -> str | None:
         return None
 
 
-def extract_file_text(path: Path, max_chars: int) -> str | None:
-    """Extracts text from PDF or text/code file."""
+def extract_file_text(path: Path, content_bytes: bytes, max_chars: int) -> str | None:
+    """Extracts text from in-memory bytes with strict UTF-8 decoding for non-PDFs."""
     ext = path.suffix.lower()
     if ext == ".pdf":
-        return extract_pdf_text(path, max_chars)
+        return extract_pdf_text(path, content_bytes, max_chars)
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except Exception as exc:
-        logger.warning("Failed to read file %s: %s", path, exc)
+        return content_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        logger.warning("File %s is not valid UTF-8 text: %s", path, exc)
         return None
 
 
@@ -323,7 +350,7 @@ class LocalFileCollector:
             if self._cache.get(resolved_str) == digest:
                 return False
 
-            raw_text = extract_file_text(path, self.max_chars)
+            raw_text = extract_file_text(path, content_bytes, self.max_chars)
             if raw_text is None:
                 return False
 

@@ -98,12 +98,12 @@ def collect_git_snapshots(
                 check=False,
             )
             changed_exts_set: set[str] = set()
-            if res_status.returncode == 0 and res_status.stdout.strip():
+            if res_status.returncode == 0 and res_status.stdout:
                 for line in res_status.stdout.splitlines():
-                    line = line.strip()
-                    if len(line) < 3:
+                    if len(line) < 4:
                         continue
-                    entry_path = line[2:].strip()
+                    # Porcelain format: 2 status chars in cols 0-1, space delimiter in col 2, path in col 3+
+                    entry_path = line[3:].strip()
                     if " -> " in entry_path:
                         entry_path = entry_path.split(" -> ")[-1].strip()
                     entry_path = entry_path.strip('"').strip("'")

@@ -423,3 +423,195 @@ def test_collect_git_snapshots(tmp_path: Path) -> None:
     count_fourth = collect_git_snapshots([repo_dir], state_file, emitted.append)
     assert count_fourth == 0
     assert len(emitted) == 0
+
+
+def test_symlink_inside_allowlist_pointing_to_denied_target_blocked(tmp_path: Path) -> None:
+    """Critical #1: Symlinks inside allowlisted root pointing to denied targets (.env, bank pdf, ssh) are blocked."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_file = tmp_path / "state.json"
+
+    # 1. Denied files inside workspace
+    env_file = workspace / ".env"
+    env_file.write_text("SECRET=1")
+
+    bank_pdf = workspace / "bank_statement.pdf"
+    bank_pdf.write_bytes(_create_minimal_pdf("Account balance"))
+
+    ssh_dir = workspace / ".ssh"
+    ssh_dir.mkdir()
+    key_file = ssh_dir / "id_rsa"
+    key_file.write_text("private key")
+
+    # 2. Innocent-looking symlinks pointing to denied targets
+    sym_env = workspace / "innocent_env.md"
+    sym_env.symlink_to(env_file)
+
+    sym_bank = workspace / "innocent_bank.pdf"
+    sym_bank.symlink_to(bank_pdf)
+
+    sym_ssh = workspace / "innocent_ssh.txt"
+    sym_ssh.symlink_to(key_file)
+
+    # All symlinks pointing to denied targets must be excluded
+    assert is_excluded_local_path(sym_env, [workspace]) is True
+    assert is_excluded_local_path(sym_bank, [workspace]) is True
+    assert is_excluded_local_path(sym_ssh, [workspace]) is True
+
+    # Backfill must emit 0 events for these
+    emitted: list[EventIn] = []
+    collector = LocalFileCollector(
+        allowlisted_dirs=[workspace],
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+    count = collector.run_backfill()
+    assert count == 0
+    assert len(emitted) == 0
+
+
+def test_symlink_outside_allowlist_pointing_inward_blocked(tmp_path: Path) -> None:
+    """Important #2: Symlink outside allowlisted dir pointing inward to valid note is blocked by bidirectional containment."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    state_file = tmp_path / "state.json"
+
+    valid_note = workspace / "valid_note.md"
+    valid_note.write_text("# Valid Note\nInside allowlisted dir.")
+
+    outside_link = outside / "outside_link.md"
+    outside_link.symlink_to(valid_note)
+
+    # Bidirectional containment: outside symlink pointing inward is excluded
+    assert is_excluded_local_path(outside_link, [workspace]) is True
+    assert is_excluded_local_path(valid_note, [workspace]) is False
+
+    emitted: list[EventIn] = []
+    collector = LocalFileCollector(
+        allowlisted_dirs=[workspace],
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+    assert collector.process_path(outside_link) is False
+    assert len(emitted) == 0
+
+    assert collector.process_path(valid_note) is True
+    assert len(emitted) == 1
+
+
+def test_env_suffix_and_infix_variants_blocked(tmp_path: Path) -> None:
+    """Important #4: Block .env suffix and infix variants like docker.env, staging.env, docker.env.json, app.env.yaml."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    # Suffix variants
+    assert is_excluded_local_path(workspace / "docker.env", [workspace]) is True
+    assert is_excluded_local_path(workspace / "staging.env", [workspace]) is True
+
+    # Infix variants
+    assert is_excluded_local_path(workspace / "docker.env.json", [workspace]) is True
+    assert is_excluded_local_path(workspace / "app.env.yaml", [workspace]) is True
+    assert is_excluded_local_path(workspace / "backup.env_old", [workspace]) is True
+
+    # Legitimate non-env file
+    assert is_excluded_local_path(workspace / "environment.md", [workspace]) is False
+
+
+def test_invalid_non_utf8_binary_bytes_skipped(tmp_path: Path) -> None:
+    """Important #3: Non-UTF-8 binary bytes inside .txt/.md are cleanly skipped with 0 events and no crash."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_file = tmp_path / "state.json"
+
+    corrupt_txt = workspace / "binary_data.txt"
+    corrupt_txt.write_bytes(b"\x80\x81\xff\xfe\x00\x01\xfa\xfb")
+
+    corrupt_md = workspace / "binary_data.md"
+    corrupt_md.write_bytes(b"\xc3\x28\xfe\xed")
+
+    valid_md = workspace / "clean_note.md"
+    valid_md.write_text("# Clean Note\nThis is valid UTF-8 text.")
+
+    emitted: list[EventIn] = []
+    collector = LocalFileCollector(
+        allowlisted_dirs=[workspace],
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+
+    count = collector.run_backfill()
+    assert count == 1
+    assert len(emitted) == 1
+    assert emitted[0].title == "clean_note.md"
+
+
+def test_watchdog_file_moved_event(tmp_path: Path) -> None:
+    """Minor #5/#7: Watchdog FileMovedEvent on_moved processes destination path cleanly."""
+    from watchdog.events import FileMovedEvent
+    from pime_brain.collectors.files import _FileEventHandler
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_file = tmp_path / "state.json"
+
+    emitted: list[EventIn] = []
+    collector = LocalFileCollector(
+        allowlisted_dirs=[workspace],
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+    handler = _FileEventHandler(collector)
+
+    # Initial file with unsupported extension
+    src = workspace / "temp_file.tmp"
+    src.write_text("# Moved Note Content")
+
+    # Destination file with supported extension
+    dest = workspace / "moved_note.md"
+    dest.write_text("# Moved Note Content")
+
+    # Simulate FileMovedEvent dispatch
+    event = FileMovedEvent(src_path=str(src), dest_path=str(dest))
+    handler.on_moved(event)
+
+    assert len(emitted) == 1
+    assert emitted[0].title == "moved_note.md"
+    assert "Moved Note Content" in emitted[0].content_text
+
+
+def test_emit_failure_prevents_cache_update_and_allows_retry(tmp_path: Path) -> None:
+    """Minor #7: Exception raised inside emit_fn prevents updating hash_cache.json, allowing subsequent retry."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_file = tmp_path / "state.json"
+
+    should_fail = True
+    emitted: list[EventIn] = []
+
+    def unreliable_emit(event: EventIn) -> None:
+        if should_fail:
+            raise RuntimeError("Temporary network timeout")
+        emitted.append(event)
+
+    collector = LocalFileCollector(
+        allowlisted_dirs=[workspace],
+        state_file=state_file,
+        emit_fn=unreliable_emit,
+    )
+
+    doc = workspace / "retry_note.md"
+    doc.write_text("# Retry Test\nMust not save state on failure.\n")
+
+    # First attempt: emit_fn raises exception -> returns False and cache not updated
+    assert collector.process_path(doc) is False
+    assert len(emitted) == 0
+    assert str(doc.resolve()) not in collector._cache
+
+    # Second attempt: backend recovered, emit succeeds -> returns True and cache saved
+    should_fail = False
+    assert collector.process_path(doc) is True
+    assert len(emitted) == 1
+    assert str(doc.resolve()) in collector._cache
+
