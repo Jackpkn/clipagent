@@ -1,5 +1,4 @@
 /**
-/**
  * PIME Chrome Extension Privacy Filter, URL Sanitizer, and Secret Scrubber.
  * Enforces client-side denylists, strips URL auth/tracking params, and masks sensitive secrets.
  */
@@ -33,7 +32,7 @@ export interface SanitizedSearchResult {
 /**
  * Default patterns blocked by client-side privacy policy.
  * Covers non-HTTP protocols, internal networks, webmail, auth portals,
- * banking, health portals, and collaboration SaaS.
+ * password vaults, tax portals, banking, health portals, and collaboration SaaS.
  */
 export const DEFAULT_DENY_PATTERNS: string[] = [
   // Webmail & collaboration SaaS
@@ -50,6 +49,26 @@ export const DEFAULT_DENY_PATTERNS: string[] = [
   "outlook.live.com",
   "outlook.office.com",
   "outlook.office365.com",
+  "mail.yahoo.com",
+  "mail.proton.me",
+  "proton.me",
+  "protonmail.com",
+  "mail.aol.com",
+  "fastmail.com",
+
+  // Web password vaults
+  "1password.com",
+  "vault.bitwarden.com",
+  "bitwarden.com",
+  "lastpass.com",
+  "dashlane.com",
+  "keepersecurity.com",
+
+  // Tax portals
+  "turbotax.intuit.com",
+  "taxact.com",
+  "hrblock.com",
+  "irs.gov",
 
   // Auth & Identity providers
   "accounts.google.com",
@@ -78,6 +97,13 @@ export const DEFAULT_DENY_PATTERNS: string[] = [
   "localhost",
   "127.0.0.1",
   "0.0.0.0",
+
+  // Intranet & Local TLD patterns
+  "*.local",
+  "*.internal",
+  "*.corp",
+  "*.lan",
+  "*.home.arpa",
 ];
 
 const BLOCKED_PROTOCOLS = new Set([
@@ -94,7 +120,7 @@ const BLOCKED_PROTOCOLS = new Set([
 const AUTH_PATH_REGEX = /\/(?:login|signin|sign_in|oauth|auth|sso|2fa|mfa)(?:[/?#]|$)/i;
 
 /**
- * Checks if an IPv4 address string falls into RFC1918 or loopback ranges.
+ * Checks if an IPv4 address string falls into RFC1918, CG-NAT, loopback, or link-local ranges.
  */
 function isPrivateOrLoopbackIpv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
@@ -108,6 +134,8 @@ function isPrivateOrLoopbackIpv4(ip: string): boolean {
   if (b0 === 0) return true;
   // 10.0.0.0/8 (RFC1918)
   if (b0 === 10) return true;
+  // 100.64.0.0/10 (CG-NAT RFC 6598)
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true;
   // 172.16.0.0/12 (RFC1918)
   if (b0 === 172 && b1 >= 16 && b1 <= 31) return true;
   // 192.168.0.0/16 (RFC1918)
@@ -119,13 +147,44 @@ function isPrivateOrLoopbackIpv4(ip: string): boolean {
 }
 
 /**
- * Checks if an IPv6 address string is loopback or unique local / link-local.
+ * Checks if an IPv6 address string is loopback, unspecified, unique local, link-local,
+ * or an IPv4-mapped address pointing to private/loopback IPv4.
  */
 function isPrivateOrLoopbackIpv6(host: string): boolean {
   const clean = host.replace(/^\[|\]$/g, "").toLowerCase();
+  // Unspecified address
+  if (clean === "::" || clean === "0:0:0:0:0:0:0:0") return true;
+  // Loopback
   if (clean === "::1" || clean === "0:0:0:0:0:0:0:1") return true;
-  if (clean.startsWith("fe80:") || clean.startsWith("fe80::")) return true; // Link-local
-  if (clean.startsWith("fc00:") || clean.startsWith("fd") || clean.startsWith("fc")) return true; // Unique local
+  // Link-local
+  if (clean.startsWith("fe80:") || clean.startsWith("fe80::")) return true;
+  // Unique local
+  if (clean.startsWith("fc00:") || clean.startsWith("fd") || clean.startsWith("fc")) return true;
+
+  // IPv4-mapped IPv6 (::ffff:...) and transition formats
+  if (clean.startsWith("::ffff:") || clean.startsWith("0:0:0:0:0:ffff:")) {
+    const remainder = clean.replace(/^(?:0:0:0:0:0:ffff:|::ffff:)/, "");
+    if (remainder.includes(".")) {
+      // Dotted-quad (e.g. 127.0.0.1)
+      if (isPrivateOrLoopbackIpv4(remainder)) return true;
+    } else if (remainder.includes(":")) {
+      // Hex-pair (e.g. 7f00:1 or c0a8:101)
+      const [h1, h2] = remainder.split(":");
+      const n1 = parseInt(h1, 16);
+      const n2 = parseInt(h2, 16);
+      if (!isNaN(n1) && !isNaN(n2)) {
+        const b0 = (n1 >> 8) & 0xff;
+        const b1 = n1 & 0xff;
+        const b2 = (n2 >> 8) & 0xff;
+        const b3 = n2 & 0xff;
+        const ipv4 = `${b0}.${b1}.${b2}.${b3}`;
+        if (isPrivateOrLoopbackIpv4(ipv4)) return true;
+      }
+    }
+    // Block all IPv4-mapped / transition addresses by default for safety
+    return true;
+  }
+
   return false;
 }
 
@@ -150,6 +209,10 @@ function matchesHostPattern(host: string, pattern: string): boolean {
 
 /**
  * Determines whether a URL is blocked from capture by Chrome extension privacy rules.
+ * Strictly follows positional and typed argument semantics:
+ * - If userAllowlistOrOptions is an Array, it is ALWAYS treated as an allowlist.
+ * - If userAllowlistOrOptions is an object, explicit allowlist / denylist / blocklist fields are used.
+ * - userDenylist (3rd param) always adds to the custom denylist.
  *
  * @param url The raw URL to evaluate.
  * @param userAllowlistOrOptions Optional list of allowlisted domains, or an options object.
@@ -182,36 +245,12 @@ export function isUrlBlocked(
 
   const hostname = parsed.hostname.toLowerCase();
 
-  // Parse arguments into allowlist and customDenylist
+  // Parse arguments into allowlist and customBlocklist strictly by type/position
   let allowlist: string[] = [];
-  let customBlocklist: string[] = [];
-
-  if (userDenylist && Array.isArray(userDenylist)) {
-    customBlocklist.push(...userDenylist);
-  }
+  const customBlocklist: string[] = [];
 
   if (Array.isArray(userAllowlistOrOptions)) {
-    if (userDenylist !== undefined) {
-      // 3-arg call: (url, allowlist, denylist)
-      allowlist = userAllowlistOrOptions;
-    } else {
-      // 2-arg call: (url, list)
-      // Check whether items in list are intended to allow a default-blocked domain (e.g. notion.so)
-      // or to block an otherwise-allowed domain.
-      const matchesList = userAllowlistOrOptions.some((p) => matchesHostPattern(hostname, p));
-      if (matchesList) {
-        // If the URL matches a default deny pattern, the list acts as an allowlist override
-        const matchesDefault = DEFAULT_DENY_PATTERNS.some((p) => matchesHostPattern(hostname, p));
-        if (matchesDefault) {
-          allowlist = userAllowlistOrOptions;
-        } else {
-          customBlocklist = userAllowlistOrOptions;
-        }
-      } else {
-        // Did not match hostname, keep as customBlocklist
-        customBlocklist = userAllowlistOrOptions;
-      }
-    }
+    allowlist = userAllowlistOrOptions;
   } else if (userAllowlistOrOptions && typeof userAllowlistOrOptions === "object") {
     allowlist = userAllowlistOrOptions.allowlist || [];
     const denylistOptions =
@@ -219,10 +258,14 @@ export function isUrlBlocked(
     customBlocklist.push(...denylistOptions);
   }
 
+  if (userDenylist && Array.isArray(userDenylist)) {
+    customBlocklist.push(...userDenylist);
+  }
+
   // 2. Allowlist override check (takes precedence over default deny patterns)
   const isExplicitlyAllowed = allowlist.some((pattern) => matchesHostPattern(hostname, pattern));
   if (isExplicitlyAllowed) {
-    // If explicitly allowlisted, still check customBlocklist in case of explicit deny override
+    // If explicitly allowlisted, customBlocklist still overrides if explicitly denied
     const isExplicitlyDenied = customBlocklist.some((pattern) =>
       matchesHostPattern(hostname, pattern)
     );
@@ -240,6 +283,22 @@ export function isUrlBlocked(
   if (isPrivateOrLoopbackIpv4(hostname)) return true;
   if (isPrivateOrLoopbackIpv6(hostname)) return true;
 
+  // Single-label hostnames without dots (e.g. http://router, http://nas)
+  if (!hostname.includes(".") && !hostname.startsWith("[")) {
+    return true;
+  }
+
+  // Intranet / local TLD suffixes
+  if (
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    hostname.endsWith(".corp") ||
+    hostname.endsWith(".lan") ||
+    hostname.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+
   // 5. Default deny host patterns
   for (const pattern of DEFAULT_DENY_PATTERNS) {
     if (matchesHostPattern(hostname, pattern)) {
@@ -251,6 +310,10 @@ export function isUrlBlocked(
   if (
     hostname.startsWith("login.") ||
     hostname.startsWith("auth.") ||
+    hostname.startsWith("signin.") ||
+    hostname.startsWith("sso.") ||
+    hostname.startsWith("idp.") ||
+    hostname.startsWith("identity.") ||
     hostname === "okta.com" ||
     hostname.endsWith(".okta.com")
   ) {
@@ -322,6 +385,7 @@ const TRACKING_QUERY_PARAMS = new Set([
 /**
  * Sanitizes a URL by stripping credentials, sensitive auth tokens, and marketing UTM trackers,
  * while extracting the search query from supported engines (Google, Bing, DuckDuckGo, Perplexity).
+ * Both cleanUrl and searchQuery are scrubbed for secrets and PII.
  *
  * @param rawUrl The raw URL string to sanitize.
  * @returns SanitizedSearchResult with cleanUrl, domain, and optional search engine info.
@@ -355,7 +419,12 @@ export function sanitizeUrlAndExtractSearchQuery(rawUrl: string): SanitizedSearc
   let rawSearchQuery: string | null = null;
 
   if (/(?:^|\.)google\.(?:com|[a-z]{2,3}(?:\.[a-z]{2})?)$/i.test(lowerDomain)) {
-    if (lowerPath === "/search" || lowerPath === "/webhp" || lowerPath === "/url") {
+    if (
+      lowerPath === "/search" ||
+      lowerPath === "/webhp" ||
+      lowerPath === "/url" ||
+      (lowerPath === "/" && parsed.searchParams.has("q"))
+    ) {
       engine = "google";
       rawSearchQuery = parsed.searchParams.get("q");
     }
@@ -389,13 +458,29 @@ export function sanitizeUrlAndExtractSearchQuery(rawUrl: string): SanitizedSearc
     parsed.searchParams.delete(k);
   }
 
+  // Scrub extracted search query
+  const scrubbedQuery = rawSearchQuery ? scrubSnippet(rawSearchQuery.trim()) : null;
+
+  // Ensure query parameter on cleanUrl is updated with scrubbed value
+  if (engine && scrubbedQuery !== null) {
+    parsed.searchParams.set("q", scrubbedQuery);
+  }
+
+  // Scrub all other remaining query parameter values
+  const remainingParams: [string, string][] = [];
+  parsed.searchParams.forEach((val, key) => {
+    remainingParams.push([key, scrubSnippet(val)]);
+  });
+  for (const [k, v] of remainingParams) {
+    parsed.searchParams.set(k, v);
+  }
+
   const cleanUrl = parsed.toString();
-  const trimmedQuery = rawSearchQuery ? rawSearchQuery.trim() : null;
   const searchObj =
-    engine && trimmedQuery
+    engine && scrubbedQuery
       ? {
           engine,
-          query: trimmedQuery,
+          query: scrubbedQuery,
         }
       : null;
 
@@ -403,9 +488,9 @@ export function sanitizeUrlAndExtractSearchQuery(rawUrl: string): SanitizedSearc
     cleanUrl,
     sanitizedUrl: cleanUrl,
     domain,
-    searchQuery: trimmedQuery,
+    searchQuery: scrubbedQuery,
     engine: searchObj ? engine : null,
-    query: trimmedQuery,
+    query: scrubbedQuery,
     search: searchObj,
   };
 }
@@ -444,11 +529,29 @@ const EMAIL_PATTERN = /\b(?!REDACTED@)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]
 // 7. Phone numbers
 const PHONE_PATTERN = /\b(?:\+?1[-.\s]?)?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}\b/g;
 
-// 8. Credit card numbers / card-like digits (13-19 digits, optionally spaced or hyphenated)
-const CREDIT_CARD_PATTERN = /\b(?:\d{4}[-\s]?){3}\d{4}\b|\b\d{13,19}\b/g;
+/**
+ * Validates a number string using the Luhn checksum algorithm (Mod 10).
+ */
+function isLuhnValid(numStr: string): boolean {
+  let sum = 0;
+  let alternate = false;
+  for (let i = numStr.length - 1; i >= 0; i--) {
+    let n = parseInt(numStr.charAt(i), 10);
+    if (isNaN(n)) return false;
+    if (alternate) {
+      n *= 2;
+      if (n > 9) n = (n % 10) + 1;
+    }
+    sum += n;
+    alternate = !alternate;
+  }
+  return sum % 10 === 0;
+}
 
 /**
  * Redacts secrets, tokens, and PII from a snippet of text and truncates to maxLength.
+ * Separator-grouped card digits or Luhn-valid contiguous digits are masked,
+ * preserving epoch timestamps.
  *
  * @param text The input text to scrub.
  * @param maxLength Maximum length of the output string (default 4000).
@@ -485,7 +588,15 @@ export function scrubSnippet(text: string, maxLength = 4000): string {
   scrubbed = scrubbed.replace(PHONE_PATTERN, "[REDACTED_PHONE]");
 
   // 8. Mask credit card numbers
-  scrubbed = scrubbed.replace(CREDIT_CARD_PATTERN, "[REDACTED_CARD]");
+  // Separator-grouped 13-19 digits (e.g. 4532-1234-5678-9012 or Amex 4-6-5 format)
+  scrubbed = scrubbed.replace(
+    /\b(?:\d{4}[-\s]){3}\d{1,7}\b|\b\d{4}[-\s]\d{6}[-\s]\d{5}\b/g,
+    "[REDACTED_CARD]"
+  );
+  // Contiguous digits (13-19 digits) must pass Luhn check to prevent epoch timestamps from being mangled
+  scrubbed = scrubbed.replace(/\b\d{13,19}\b/g, (match) => {
+    return isLuhnValid(match) ? "[REDACTED_CARD]" : match;
+  });
 
   // 9. Enforce max length cap cleanly
   if (scrubbed.length > maxLength) {

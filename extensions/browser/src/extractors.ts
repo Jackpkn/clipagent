@@ -23,6 +23,12 @@ const STRIP_SELECTORS = [
   "nav",
   "aside",
   "footer",
+  "header",
+  "form",
+  "textarea",
+  "select",
+  "button",
+  "dialog",
   "noscript",
   "iframe",
   "svg",
@@ -37,7 +43,8 @@ const STRIP_SELECTORS = [
 
 /**
  * Extracts a clean readable text snippet from a DOM Document, stripping boilerplate,
- * navigation, scripts, and sensitive form fields, and redacting secrets/PII.
+ * navigation, scripts, headers, forms, dialogs, and sensitive form fields,
+ * and redacting secrets/PII. Clones the document root so the live DOM is never mutated.
  *
  * @param doc The Document object to extract text from.
  * @param maxLength Maximum length of the returned snippet (default 4000).
@@ -141,28 +148,51 @@ export function extractAiChatTurn(
         }
       });
     } else {
-      // Fallback: conversation turns container
+      // Fallback: genuinely inspect conversation turn containers ([data-testid^="conversation-turn-"])
       const turnNodes = doc.querySelectorAll('[data-testid^="conversation-turn-"]');
-      turnNodes.forEach((node) => {
-        const userEl = node.querySelector('[data-message-author-role="user"]');
-        const asstEl = node.querySelector('[data-message-author-role="assistant"]');
-        if (userEl) {
-          const text = scrubSnippet((userEl.textContent || "").trim());
-          if (text) turns.push({ role: "user", text });
-        }
-        if (asstEl) {
-          const text = scrubSnippet((asstEl.textContent || "").trim());
-          if (text) turns.push({ role: "assistant", text });
+      turnNodes.forEach((node, index) => {
+        const userEl = node.querySelector(
+          '[data-message-author-role="user"], [data-testid*="user"], .font-user-message'
+        );
+        const asstEl = node.querySelector(
+          '[data-message-author-role="assistant"], [data-testid*="assistant"], .markdown, .agent-turn'
+        );
+
+        if (userEl && asstEl) {
+          const userText = scrubSnippet((userEl.textContent || "").trim());
+          const asstText = scrubSnippet((asstEl.textContent || "").trim());
+          if (userText) turns.push({ role: "user", text: userText });
+          if (asstText) turns.push({ role: "assistant", text: asstText });
+        } else if (userEl) {
+          const userText = scrubSnippet((userEl.textContent || "").trim());
+          if (userText) turns.push({ role: "user", text: userText });
+        } else if (asstEl) {
+          const asstText = scrubSnippet((asstEl.textContent || "").trim());
+          if (asstText) turns.push({ role: "assistant", text: asstText });
+        } else {
+          // If sub-selectors are missing, extract turn text directly and infer role by turn index
+          const text = scrubSnippet((node.textContent || "").trim());
+          if (text) {
+            const role: "user" | "assistant" = index % 2 === 0 ? "user" : "assistant";
+            turns.push({ role, text });
+          }
         }
       });
     }
   } else if (isClaude) {
     // 2. Claude: user messages vs claude messages
-    const messageNodes = doc.querySelectorAll(
-      ".font-user-message, [data-testid='user-message'], .font-claude-message, .claude-message"
+    const messageNodes = Array.from(
+      doc.querySelectorAll(
+        ".font-user-message, [data-testid='user-message'], .font-claude-message, .claude-message"
+      )
     );
 
-    messageNodes.forEach((node) => {
+    // Deduplicate nested matching elements so parent+child wrappers never produce duplicate turns
+    const topLevelNodes = messageNodes.filter(
+      (node) => !messageNodes.some((other) => other !== node && other.contains(node))
+    );
+
+    topLevelNodes.forEach((node) => {
       const isUser =
         node.classList.contains("font-user-message") ||
         node.getAttribute("data-testid") === "user-message";
@@ -182,9 +212,20 @@ export function extractAiChatTurn(
     geminiNodes.forEach((node) => {
       const tagName = node.tagName.toLowerCase();
       const role: "user" | "assistant" = tagName === "user-query" ? "user" : "assistant";
+
+      // Clone node so we do not mutate caller document
+      const clone = node.cloneNode(true) as HTMLElement;
+
+      // Strip buttons, action bars, and icons from model responses
+      clone
+        .querySelectorAll("button, .actions, .action-bar, [role='button'], mat-icon")
+        .forEach((el) => el.remove());
+
+      // If specific content container exists, use it; otherwise use entire cleaned clone
       const contentEl =
-        node.querySelector(".query-content, .response-content, .query-text, .response-text") ||
-        node;
+        clone.querySelector(".query-content, .response-content, .query-text, .response-text") ||
+        clone;
+
       const text = scrubSnippet((contentEl.textContent || "").trim());
       if (text) {
         turns.push({ role, text });

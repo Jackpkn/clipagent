@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import {
   DEFAULT_DENY_PATTERNS,
   isUrlBlocked,
@@ -18,6 +18,10 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
     expect(DEFAULT_DENY_PATTERNS).toContain("docs.google.com");
     expect(DEFAULT_DENY_PATTERNS).toContain("slack.com");
     expect(DEFAULT_DENY_PATTERNS).toContain("notion.so");
+    expect(DEFAULT_DENY_PATTERNS).toContain("mail.yahoo.com");
+    expect(DEFAULT_DENY_PATTERNS).toContain("1password.com");
+    expect(DEFAULT_DENY_PATTERNS).toContain("turbotax.intuit.com");
+    expect(DEFAULT_DENY_PATTERNS).toContain("*.local");
   });
 
   describe("Non-HTTP protocols and browser internal pages", () => {
@@ -43,7 +47,7 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
     });
   });
 
-  describe("Localhost, Loopback, and RFC1918 Private IP ranges", () => {
+  describe("Localhost, Loopback, CG-NAT, and RFC1918 Private IP ranges", () => {
     it.each([
       "http://localhost",
       "http://localhost:3000",
@@ -67,6 +71,21 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
     });
 
     it.each([
+      "http://100.64.0.1",
+      "http://100.100.50.1:8080",
+      "http://100.127.255.255",
+    ])("blocks CG-NAT RFC6598 addresses (100.64.0.0/10): %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(true);
+    });
+
+    it.each([
+      "http://100.63.255.255",
+      "http://100.128.0.1",
+    ])("allows non-CG-NAT 100.* public IPs: %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(false);
+    });
+
+    it.each([
       "http://[::1]",
       "http://[::1]:8080/test",
       "http://[fe80::1]/path",
@@ -76,10 +95,41 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
       expect(isUrlBlocked(url)).toBe(true);
     });
 
+    it.each([
+      "http://[::]:8420",
+      "http://[0:0:0:0:0:0:0:0]:8420",
+      "http://[::ffff:127.0.0.1]:8420",
+      "http://[::ffff:192.168.1.1]",
+      "http://[::ffff:10.0.0.1]",
+    ])("blocks IPv6 unspecified (::) and IPv4-mapped loopback/private addresses: %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(true);
+    });
+
     it("allows non-private public IP addresses", () => {
       expect(isUrlBlocked("http://8.8.8.8")).toBe(false);
       expect(isUrlBlocked("http://172.32.0.1")).toBe(false);
       expect(isUrlBlocked("http://93.184.216.34")).toBe(false);
+    });
+  });
+
+  describe("Single-label hostnames and Intranet / Local TLDs", () => {
+    it.each([
+      "http://router",
+      "http://router:8080/admin",
+      "http://nas",
+      "http://printer/status",
+    ])("blocks single-label hostnames without dots: %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(true);
+    });
+
+    it.each([
+      "http://device.local",
+      "http://dashboard.internal",
+      "http://wiki.corp",
+      "http://gateway.lan",
+      "http://nas.home.arpa",
+    ])("blocks intranet local TLDs: %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(true);
     });
   });
 
@@ -99,9 +149,37 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
       "https://outlook.live.com/mail/0/",
       "https://outlook.office.com/mail/",
       "https://outlook.office365.com/owa/",
+      "https://mail.yahoo.com",
+      "https://mail.proton.me/u/0/inbox",
+      "https://proton.me",
+      "https://protonmail.com",
+      "https://mail.aol.com",
+      "https://fastmail.com",
       "https://notion.so/my-workspace/page-123",
       "https://www.notion.so/notes",
-    ])("blocks sensitive SaaS domain by default: %s", (url) => {
+    ])("blocks sensitive SaaS / webmail domain by default: %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(true);
+    });
+  });
+
+  describe("Web password vaults and Tax portals", () => {
+    it.each([
+      "https://1password.com",
+      "https://vault.bitwarden.com/#/vault",
+      "https://bitwarden.com",
+      "https://lastpass.com",
+      "https://dashlane.com",
+      "https://keepersecurity.com",
+    ])("blocks password vault portals: %s", (url) => {
+      expect(isUrlBlocked(url)).toBe(true);
+    });
+
+    it.each([
+      "https://turbotax.intuit.com",
+      "https://taxact.com",
+      "https://hrblock.com",
+      "https://irs.gov/payments",
+    ])("blocks tax portals: %s", (url) => {
       expect(isUrlBlocked(url)).toBe(true);
     });
   });
@@ -112,6 +190,10 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
       "https://login.microsoftonline.com/common/oauth2/authorize",
       "https://login.live.com/login.srf",
       "https://login.yahoo.com",
+      "https://signin.aws.amazon.com",
+      "https://sso.acme.com",
+      "https://idp.myorg.net",
+      "https://identity.company.org",
       "https://company.okta.com",
       "https://auth0.com/login",
       "https://auth.github.com",
@@ -158,21 +240,24 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
     });
 
     it("handles punycode domains", () => {
-      // e.g. xn-- accounts or bank spoofs
       expect(isUrlBlocked("https://xn--e1afmkfd.xn--p1ai")).toBe(false);
-      // Punycode for banking/auth if blocked in custom blocklist
       expect(
         isUrlBlocked("https://xn--chse-qqa.com", undefined, ["xn--chse-qqa.com"])
       ).toBe(true);
     });
   });
 
-  describe("User Allowlist Override for notion.so", () => {
-    it("allows notion.so when explicitly in userAllowlist", () => {
+  describe("Critical #1: Strict Positional & Typed Semantics", () => {
+    it("treats second argument array as an allowlist strictly", () => {
+      // 2nd arg array is allowlist: github.com is allowed
+      expect(isUrlBlocked("https://github.com", ["github.com"])).toBe(false);
+      // slack.com is blocked by default; passing github.com allowlist does not unblock slack
+      expect(isUrlBlocked("https://slack.com", ["github.com"])).toBe(true);
+    });
+
+    it("allows notion.so when explicitly in userAllowlist array", () => {
       const notionUrl = "https://www.notion.so/my-org/my-page-123";
-      // Blocked by default
       expect(isUrlBlocked(notionUrl)).toBe(true);
-      // Unblocked with userAllowlist
       expect(isUrlBlocked(notionUrl, ["notion.so"])).toBe(false);
       expect(isUrlBlocked("https://notion.so/notes", ["notion.so"])).toBe(false);
       expect(isUrlBlocked("https://notion.so/notes", { allowlist: ["notion.so"] })).toBe(false);
@@ -183,26 +268,28 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
       expect(isUrlBlocked("https://slack.com", ["notion.so"])).toBe(true);
       expect(isUrlBlocked("https://accounts.google.com", ["notion.so"])).toBe(true);
     });
-  });
 
-  describe("Custom User Denylist / Blocklist", () => {
-    it("blocks custom domains passed in userDenylist or options", () => {
+    it("blocks custom domains passed in userDenylist (3rd arg) or options object", () => {
       const target = "https://custom-competitor.com/pricing";
       expect(isUrlBlocked(target)).toBe(false);
 
       // Using 3rd arg (userDenylist)
       expect(isUrlBlocked(target, undefined, ["custom-competitor.com"])).toBe(true);
-      // Using 2nd arg directly as customBlocklist
-      expect(isUrlBlocked(target, ["custom-competitor.com"])).toBe(true);
       // Using options object
       expect(isUrlBlocked(target, { denylist: ["custom-competitor.com"] })).toBe(true);
       expect(isUrlBlocked(target, { blocklist: ["custom-competitor.com"] })).toBe(true);
     });
 
     it("supports wildcard subdomains in custom denylist", () => {
-      expect(isUrlBlocked("https://api.internal.corp/docs", ["*.internal.corp"])).toBe(true);
-      expect(isUrlBlocked("https://internal.corp", ["*.internal.corp"])).toBe(true);
-      expect(isUrlBlocked("https://unrelated.corp", ["*.internal.corp"])).toBe(false);
+      expect(
+        isUrlBlocked("https://api.custom-corp.org/docs", undefined, ["*.custom-corp.org"])
+      ).toBe(true);
+      expect(
+        isUrlBlocked("https://custom-corp.org", undefined, ["*.custom-corp.org"])
+      ).toBe(true);
+      expect(
+        isUrlBlocked("https://unrelated.org", undefined, ["*.custom-corp.org"])
+      ).toBe(false);
     });
   });
 
@@ -219,7 +306,7 @@ describe("Review Focus #1: Privacy Filter & isUrlBlocked", () => {
   });
 });
 
-describe("Review Focus #1: sanitizeUrlAndExtractSearchQuery", () => {
+describe("Review Focus #1 & Critical #3: sanitizeUrlAndExtractSearchQuery", () => {
   it("strips embedded username and password credentials from URLs", () => {
     const raw = "https://admin:SuperSecretPassword123@example.com/api/v1/resource";
     const res = sanitizeUrlAndExtractSearchQuery(raw);
@@ -251,7 +338,7 @@ describe("Review Focus #1: sanitizeUrlAndExtractSearchQuery", () => {
     expect(res.searchQuery).toBeNull();
   });
 
-  describe("Search Engine Query Extraction", () => {
+  describe("Search Engine Query Extraction and Secret Scrubbing", () => {
     it("extracts Google search query and strips extra tracking params", () => {
       const raw =
         "https://www.google.com/search?q=how+to+build+mv3+chrome+extension&oq=how+to+build&token=secret&utm_source=test";
@@ -266,6 +353,15 @@ describe("Review Focus #1: sanitizeUrlAndExtractSearchQuery", () => {
       expect(res.cleanUrl).toContain("q=how+to+build+mv3+chrome+extension");
       expect(res.cleanUrl).not.toContain("token=secret");
       expect(res.cleanUrl).not.toContain("utm_source=");
+    });
+
+    it("handles Google root search path with q parameter", () => {
+      const raw = "https://www.google.com/?q=hello+world";
+      const res = sanitizeUrlAndExtractSearchQuery(raw);
+      expect(res.domain).toBe("www.google.com");
+      expect(res.searchQuery).toBe("hello world");
+      expect(res.engine).toBe("google");
+      expect(res.cleanUrl).toContain("q=hello+world");
     });
 
     it("extracts Bing search query", () => {
@@ -300,6 +396,27 @@ describe("Review Focus #1: sanitizeUrlAndExtractSearchQuery", () => {
       expect(res.searchQuery).toBe("local deep research ollama models");
       expect(res.engine).toBe("perplexity");
       expect(res.cleanUrl).not.toContain("auth_token=");
+    });
+
+    it("scrubs API keys and secrets inside search query and cleanUrl", () => {
+      const raw =
+        "https://www.google.com/search?q=how+to+debug+sk-proj-1234567890abcdefghijklmnopqrstuvw+error";
+      const res = sanitizeUrlAndExtractSearchQuery(raw);
+      expect(res.searchQuery).not.toContain("sk-proj-");
+      expect(res.searchQuery).toContain("[REDACTED]");
+      expect(res.cleanUrl).not.toContain("sk-proj-");
+      expect(decodeURIComponent(res.cleanUrl)).toContain("[REDACTED]");
+    });
+
+    it("scrubs Bearer tokens and email addresses in Perplexity search URLs", () => {
+      const raw =
+        "https://www.perplexity.ai/search?q=check+Bearer+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig+for+user@company.com";
+      const res = sanitizeUrlAndExtractSearchQuery(raw);
+      expect(res.searchQuery).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+      expect(res.searchQuery).not.toContain("user@company.com");
+      expect(res.searchQuery).toContain("Bearer [REDACTED]");
+      expect(res.searchQuery).toContain("[REDACTED_EMAIL]");
+      expect(res.cleanUrl).not.toContain("user@company.com");
     });
 
     it("returns null searchQuery for non-search engines or pages without query", () => {
@@ -387,12 +504,22 @@ describe("Review Focus #3: Secret & PII Scrubber (scrubSnippet)", () => {
     expect(scrubbed).toContain("[REDACTED_PHONE]");
   });
 
-  it("redacts credit card and card-like numbers", () => {
-    const text = "Payment with card 4532-1234-5678-9012 or 4532123456789012";
-    const scrubbed = scrubSnippet(text);
-    expect(scrubbed).not.toContain("4532-1234-5678-9012");
-    expect(scrubbed).not.toContain("4532123456789012");
-    expect(scrubbed).toContain("[REDACTED_CARD]");
+  describe("Minor Polish: Credit card vs Timestamp distinction", () => {
+    it("redacts separator-grouped cards and Luhn-valid cards", () => {
+      const text =
+        "Payment with card 4532-1234-5678-9012 and contiguous valid card 4111111111111111";
+      const scrubbed = scrubSnippet(text);
+      expect(scrubbed).not.toContain("4532-1234-5678-9012");
+      expect(scrubbed).not.toContain("4111111111111111");
+      expect(scrubbed).toContain("[REDACTED_CARD]");
+    });
+
+    it("does NOT mangle epoch millisecond timestamps into [REDACTED_CARD]", () => {
+      const text = "Event recorded at timestamp 1731500000000 in cluster logs";
+      const scrubbed = scrubSnippet(text);
+      expect(scrubbed).toContain("1731500000000");
+      expect(scrubbed).not.toContain("[REDACTED_CARD]");
+    });
   });
 
   it("bounds output length strictly at maxChars (default 4000)", () => {
@@ -405,8 +532,8 @@ describe("Review Focus #3: Secret & PII Scrubber (scrubSnippet)", () => {
   });
 });
 
-describe("Review Focus #3: DOM Readable Snippet Extractor (extractReadableSnippet)", () => {
-  it("strips script, style, nav, aside, footer, aria-hidden, and sensitive inputs", () => {
+describe("Review Focus #3 & Important #5: DOM Readable Snippet Extractor (extractReadableSnippet)", () => {
+  it("strips script, style, nav, aside, footer, header, form, textarea, select, button, dialog, and sensitive inputs", () => {
     const html = `
       <!DOCTYPE html>
       <html>
@@ -415,6 +542,9 @@ describe("Review Focus #3: DOM Readable Snippet Extractor (extractReadableSnippe
           <script>console.log("secret inline code");</script>
         </head>
         <body>
+          <header>
+            <p>Header user@domain.com banner</p>
+          </header>
           <nav>
             <a href="/">Home</a>
             <a href="/login">Login</a>
@@ -422,12 +552,18 @@ describe("Review Focus #3: DOM Readable Snippet Extractor (extractReadableSnippe
           <aside>
             <p>Sponsored ad sidebar content</p>
           </aside>
+          <dialog open>
+            <p>Modal alert dialog message</p>
+          </dialog>
           <main>
             <article>
               <h1>Deep Dive into TypeScript 5.7</h1>
               <p>TypeScript 5.7 brings incredible performance improvements and type safety.</p>
               <div aria-hidden="true">Hidden decorative icon label</div>
               <form>
+                <textarea>secret user feedback in textarea</textarea>
+                <select><option>Option 1</option></select>
+                <button type="submit">Submit Payment</button>
                 <label>Card: <input autocomplete="cc-number" value="4532-1234-5678-9012" /></label>
                 <input type="password" value="SuperSecretPassword" />
                 <input type="hidden" name="csrf" value="token_val" />
@@ -447,10 +583,19 @@ describe("Review Focus #3: DOM Readable Snippet Extractor (extractReadableSnippe
     expect(snippet).toContain("TypeScript 5.7 brings incredible performance improvements");
     expect(snippet).not.toContain("color: red");
     expect(snippet).not.toContain("secret inline code");
+    expect(snippet).not.toContain("Header user@domain.com");
     expect(snippet).not.toContain("Sponsored ad sidebar");
+    expect(snippet).not.toContain("Modal alert dialog");
+    expect(snippet).not.toContain("secret user feedback in textarea");
+    expect(snippet).not.toContain("Submit Payment");
     expect(snippet).not.toContain("Hidden decorative icon");
     expect(snippet).not.toContain("SuperSecretPassword");
     expect(snippet).not.toContain("4532-1234-5678-9012");
+
+    // Verify original document was not mutated
+    expect(doc.querySelector("header")).not.toBeNull();
+    expect(doc.querySelector("textarea")).not.toBeNull();
+    expect(doc.querySelector("form")).not.toBeNull();
   });
 
   it("enforces max length cap cleanly", () => {
@@ -486,7 +631,7 @@ describe("Review Focus #3: DOM Readable Snippet Extractor (extractReadableSnippe
   });
 });
 
-describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
+describe("Review Focus #3 & Important #6: AI Chat Turn Extractor (extractAiChatTurn)", () => {
   it("returns null for unsupported domains", () => {
     const doc = new DOMParser().parseFromString("<html><body>Hello</body></html>", "text/html");
     expect(extractAiChatTurn("https://wikipedia.org", doc)).toBeNull();
@@ -501,7 +646,7 @@ describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
     expect(extractAiChatTurn("https://gemini.google.com", doc)).toBeNull();
   });
 
-  it("extracts user and assistant turns for chatgpt.com", () => {
+  it("extracts user and assistant turns for chatgpt.com via data-message-author-role", () => {
     const html = `
       <html>
         <body>
@@ -529,15 +674,41 @@ describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
     expect(turns![1].text).toContain("Use chrome.storage.local for batching events");
   });
 
-  it("extracts user and assistant turns for claude.ai", () => {
+  it("extracts turns via ChatGPT fallback container when data-message-author-role is missing", () => {
     const html = `
       <html>
         <body>
-          <div class="font-user-message">
-            Can you explain personalized PageRank?
+          <div data-testid="conversation-turn-1">
+            <p>User question without role attribute</p>
+          </div>
+          <div data-testid="conversation-turn-2">
+            <p>Assistant response without role attribute</p>
+          </div>
+        </body>
+      </html>
+    `;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const turns = extractAiChatTurn("chatgpt.com", doc);
+
+    expect(turns).not.toBeNull();
+    expect(turns!.length).toBe(2);
+    expect(turns![0].role).toBe("user");
+    expect(turns![0].text).toBe("User question without role attribute");
+    expect(turns![1].role).toBe("assistant");
+    expect(turns![1].text).toBe("Assistant response without role attribute");
+  });
+
+  it("extracts user and assistant turns for claude.ai and deduplicates nested wrappers", () => {
+    const html = `
+      <html>
+        <body>
+          <div class="font-user-message" data-testid="user-message">
+            <span class="font-user-message">Can you explain personalized PageRank?</span>
           </div>
           <div class="font-claude-message">
-            Personalized PageRank computes random walks starting from user seed nodes.
+            <div class="claude-message">
+              Personalized PageRank computes random walks starting from user seed nodes.
+            </div>
           </div>
         </body>
       </html>
@@ -546,6 +717,7 @@ describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
     const turns = extractAiChatTurn("claude.ai", doc);
 
     expect(turns).not.toBeNull();
+    // Must NOT have 4 turns from nested matches, only 2 top-level turns
     expect(turns!.length).toBe(2);
     expect(turns![0].role).toBe("user");
     expect(turns![0].text).toContain("Can you explain personalized PageRank?");
@@ -553,7 +725,7 @@ describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
     expect(turns![1].text).toContain("Personalized PageRank computes random walks");
   });
 
-  it("extracts user and assistant turns for gemini.google.com", () => {
+  it("extracts multi-paragraph Gemini responses and strips action bars", () => {
     const html = `
       <html>
         <body>
@@ -561,7 +733,14 @@ describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
             <div class="query-content">Show me SQLite FTS5 syntax</div>
           </user-query>
           <model-response>
-            <div class="response-content">CREATE VIRTUAL TABLE documents USING fts5(content);</div>
+            <div class="response-content">
+              <p>CREATE VIRTUAL TABLE documents USING fts5(content);</p>
+              <p>You can also create prefix indexes: tokenize='porter unicode61'.</p>
+            </div>
+            <div class="action-bar">
+              <button>Copy code</button>
+              <button>Share response</button>
+            </div>
           </model-response>
         </body>
       </html>
@@ -574,7 +753,10 @@ describe("Review Focus #3: AI Chat Turn Extractor (extractAiChatTurn)", () => {
     expect(turns![0].role).toBe("user");
     expect(turns![0].text).toContain("Show me SQLite FTS5 syntax");
     expect(turns![1].role).toBe("assistant");
-    expect(turns![1].text).toContain("CREATE VIRTUAL TABLE documents USING fts5");
+    expect(turns![1].text).toContain("CREATE VIRTUAL TABLE documents USING fts5(content);");
+    expect(turns![1].text).toContain("You can also create prefix indexes: tokenize='porter unicode61'.");
+    expect(turns![1].text).not.toContain("Copy code");
+    expect(turns![1].text).not.toContain("Share response");
   });
 
   it("scrubs secrets inside extracted AI turns", () => {
