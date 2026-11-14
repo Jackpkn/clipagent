@@ -19,9 +19,9 @@ URL_PASSWORD_PATTERN = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^:\s/@]*):(?:[^@\s/]+)@"
 )
 
-# 3. .env secret key-value assignments
+# 3. .env secret key-value assignments (including inline, multiline, and semicolon-chained assignments)
 ENV_SECRET_PATTERN = re.compile(
-    r"(?m)^(\s*(?:export\s+)?(?:[A-Za-z0-9_]*?(?:API_KEY|SECRET|PASSWORD|TOKEN|DATABASE_URL)[A-Za-z0-9_]*)\s*=\s*)[^\r\n]+$"
+    r"(?m)((?:^|(?<=[;&|\n\s]))\s*(?:export\s+)?(?:[A-Za-z0-9_]*?(?:API_KEY|SECRET|PASSWORD|TOKEN|DATABASE_URL)[A-Za-z0-9_]*)\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s;&|\r\n]+|[^\r\n]+$)"
 )
 
 # 4. Bearer tokens: Bearer <token> (enforce >= 8 chars so normal phrases like 'Bearer of bad news' are not matched)

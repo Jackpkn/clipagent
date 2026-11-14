@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from pathlib import Path
 import sys
 from typing import Any, Sequence
 
@@ -44,6 +45,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     # watch-once
     subparsers.add_parser("watch-once", help="Check and execute due open loop watches once")
+
+    # collect
+    collect_p = subparsers.add_parser("collect", help="Run local surface collectors (files, git, apps, zsh)")
+    collect_p.add_argument(
+        "--watch-dir",
+        action="append",
+        type=Path,
+        default=None,
+        help="Directory to index and watch for file modifications (repeatable)",
+    )
+    collect_p.add_argument(
+        "--repo",
+        action="append",
+        type=Path,
+        default=None,
+        help="Git repository root to observe (repeatable)",
+    )
+    collect_p.add_argument(
+        "--history-path",
+        type=Path,
+        default=None,
+        help="Path to .zsh_history file (default: ~/.zsh_history)",
+    )
+    collect_p.add_argument(
+        "--interval",
+        type=float,
+        default=15.0,
+        help="Polling interval in seconds for periodic collector runs (default: 15.0)",
+    )
+    collect_p.add_argument(
+        "--once",
+        action="store_true",
+        help="Run collectors once and exit",
+    )
 
     return parser
 
@@ -138,6 +173,26 @@ def main(
         notifs = wat.check_due_loops()
         print(f"Watch check complete: generated {len(notifs)} notifications")
         return 0
+
+    elif args.subcommand == "collect":
+        from pime_brain.collectors import CollectorDaemon
+
+        watch_dirs = args.watch_dir or []
+        repo_dirs = args.repo or []
+        daemon = CollectorDaemon(
+            config=cfg,
+            watch_dirs=watch_dirs,
+            repo_dirs=repo_dirs,
+            history_path=args.history_path,
+        )
+        if args.once:
+            stats = daemon.run_once()
+            print(f"Collection complete: {stats}")
+            return 0
+        else:
+            print(f"Starting collector daemon (polling every {args.interval}s)...")
+            daemon.run_forever(interval_seconds=args.interval)
+            return 0
 
     return 0
 
