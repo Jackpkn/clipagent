@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import threading
 from typing import Any, Callable, Generator
 from uuid import UUID, uuid4
 
@@ -34,6 +35,7 @@ class PostgresMemoryStore:
     ) -> None:
         self.config = config
         self._connection_factory = connection_factory
+        self._local = threading.local()
 
     @contextmanager
     def get_connection(self) -> Generator[Any, None, None]:
@@ -50,16 +52,30 @@ class PostgresMemoryStore:
         if psycopg is None:
             raise RuntimeError("psycopg is required to connect to PostgreSQL")
 
-        conn = psycopg.connect(self.config.postgres_dsn)
-        try:
-            import pgvector.psycopg
+        conn = getattr(self._local, "conn", None)
+        if conn is None or conn.closed:
+            conn = psycopg.connect(self.config.postgres_dsn)
+            try:
+                import pgvector.psycopg
 
-            pgvector.psycopg.register_vector(conn)
-        except Exception:
-            pass
+                pgvector.psycopg.register_vector(conn)
+            except Exception:
+                pass
+            self._local.conn = conn
 
-        with conn:
+        with conn.transaction():
             yield conn
+
+    def close(self) -> None:
+        """Closes any active thread-local persistent connection."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                if not conn.closed:
+                    conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
 
     def ensure_schema(self) -> None:
         """Bootstraps database schema from infra/init.sql."""
@@ -123,9 +139,9 @@ class PostgresMemoryStore:
 
     def ingest_event(self, event: EventIn) -> tuple[EventRecord, bool]:
         """Ingests raw event, scrubs secrets, resolves privacy tier, and enforces dedupe idempotency."""
-        # 1. Query source permissions
         with self.get_connection() as conn:
             with conn.cursor() as cur:
+                # 1. Query source permissions
                 cur.execute(
                     """
                     SELECT allowed, paused, default_privacy_tier, retention_days
@@ -136,53 +152,51 @@ class PostgresMemoryStore:
                 )
                 perm_row = cur.fetchone()
 
-        if perm_row is not None:
-            allowed, paused, default_tier, _ = perm_row
-        else:
-            allowed, paused, default_tier = True, False, None
+                if perm_row is not None:
+                    allowed, paused, default_tier, _ = perm_row
+                else:
+                    allowed, paused, default_tier = True, False, None
 
-        # 2. Scrub secrets from content and payload BEFORE computing dedupe_hash
-        resolved_tier = resolve_privacy_tier(event, default_tier)
-        scrubbed_title = scrub_secrets(event.title)
-        scrubbed_content = scrub_secrets(event.content_text)
-        scrubbed_payload = scrub_payload(event.raw_payload)
+                # 2. Scrub secrets from content and payload BEFORE computing dedupe_hash
+                resolved_tier = resolve_privacy_tier(event, default_tier)
+                scrubbed_title = scrub_secrets(event.title)
+                scrubbed_content = scrub_secrets(event.content_text)
+                scrubbed_payload = scrub_payload(event.raw_payload)
 
-        # 3. Compute dedupe hash on scrubbed content
-        scrubbed_event_in = event.model_copy(
-            update={
-                "title": scrubbed_title,
-                "content_text": scrubbed_content,
-                "raw_payload": scrubbed_payload,
-                "privacy_tier": resolved_tier,
-            }
-        )
-        dedupe_hash = compute_dedupe_hash(scrubbed_event_in)
+                # 3. Compute dedupe hash on scrubbed content
+                scrubbed_event_in = event.model_copy(
+                    update={
+                        "title": scrubbed_title,
+                        "content_text": scrubbed_content,
+                        "raw_payload": scrubbed_payload,
+                        "privacy_tier": resolved_tier,
+                    }
+                )
+                dedupe_hash = compute_dedupe_hash(scrubbed_event_in)
 
-        # 4. If source is not allowed or paused, drop ingestion cleanly returning record stub
-        if not allowed or paused:
-            stub = EventRecord(
-                id=uuid4(),
-                source=event.source,
-                event_type=event.event_type,
-                timestamp=event.timestamp,
-                ingested_at=datetime.now(timezone.utc),
-                dedupe_hash=dedupe_hash,
-                privacy_tier=resolved_tier,
-                domain_or_app=event.domain_or_app,
-                title=scrubbed_title,
-                raw_payload=scrubbed_payload,
-                content_text=scrubbed_content,
-                consolidated_at=None,
-            )
-            return stub, False
+                # 4. If source is not allowed or paused, drop ingestion cleanly returning record stub
+                if not allowed or paused:
+                    stub = EventRecord(
+                        id=uuid4(),
+                        source=event.source,
+                        event_type=event.event_type,
+                        timestamp=event.timestamp,
+                        ingested_at=datetime.now(timezone.utc),
+                        dedupe_hash=dedupe_hash,
+                        privacy_tier=resolved_tier,
+                        domain_or_app=event.domain_or_app,
+                        title=scrubbed_title,
+                        raw_payload=scrubbed_payload,
+                        content_text=scrubbed_content,
+                        consolidated_at=None,
+                    )
+                    return stub, False
 
-        # 5. Persist to Postgres with ON CONFLICT (dedupe_hash) DO NOTHING
-        event_id = uuid4()
-        now_utc = datetime.now(timezone.utc)
-        payload_param = Jsonb(scrubbed_payload) if Jsonb is not None else json.dumps(scrubbed_payload)
+                # 5. Persist to Postgres with ON CONFLICT (dedupe_hash) DO NOTHING
+                event_id = uuid4()
+                now_utc = datetime.now(timezone.utc)
+                payload_param = Jsonb(scrubbed_payload) if Jsonb is not None else json.dumps(scrubbed_payload)
 
-        with self.get_connection() as conn:
-            with conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO events (
@@ -601,6 +615,10 @@ class _InMemoryConnection:
 
     def close(self) -> None:
         pass
+
+    @contextmanager
+    def transaction(self) -> Generator["_InMemoryConnection", None, None]:
+        yield self
 
 
 def create_in_memory_connection_factory() -> Callable[[], _InMemoryConnection]:

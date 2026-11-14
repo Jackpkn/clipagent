@@ -14,9 +14,9 @@ PEM_PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN [A-Z0-9\s_-]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9\s_-]*PRIVATE KEY-----"
 )
 
-# 2. URL embedded passwords: https://user:pass@host -> https://[REDACTED]@host
+# 2. URI embedded passwords: scheme://user:pass@host or scheme://:pass@host -> scheme://[REDACTED]@host
 URL_PASSWORD_PATTERN = re.compile(
-    r"(https?://)(?:[^:\s/@]+):(?:[^@\s/]+)@"
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^:\s/@]*):(?:[^@\s/]+)@"
 )
 
 # 3. .env secret key-value assignments
@@ -24,9 +24,9 @@ ENV_SECRET_PATTERN = re.compile(
     r"(?m)^(\s*(?:export\s+)?(?:[A-Za-z0-9_]*?(?:API_KEY|SECRET|PASSWORD|TOKEN|DATABASE_URL)[A-Za-z0-9_]*)\s*=\s*)[^\r\n]+$"
 )
 
-# 4. Bearer tokens: Bearer <token>
+# 4. Bearer tokens: Bearer <token> (enforce >= 8 chars so normal phrases like 'Bearer of bad news' are not matched)
 BEARER_PATTERN = re.compile(
-    r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"
+    r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]{8,}=*"
 )
 
 # 5. Vendor API Keys & Tokens

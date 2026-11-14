@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import socket
+from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 import pytest
 
@@ -68,6 +69,22 @@ def test_scrub_secrets_masks_bearer_and_auth_headers():
     assert "[REDACTED]" in scrubbed_lower
 
 
+def test_scrub_secrets_preserves_bearer_phrases():
+    """Verify standard English phrases with 'bearer' are preserved while real tokens are masked."""
+    phrases = [
+        "Bearer of bad news attended the debriefing.",
+        "They redeemed a bearer bond at the treasury.",
+        "The bearer of gifts brought fruit.",
+    ]
+    for p in phrases:
+        assert scrub_secrets(p) == p
+
+    # Real tokens (>=8 chars) must still be redacted
+    token_text = "Authorization: Bearer secret_token_value_123"
+    assert "Bearer [REDACTED]" in scrub_secrets(token_text)
+    assert "secret_token_value_123" not in scrub_secrets(token_text)
+
+
 def test_scrub_secrets_masks_url_passwords():
     """Verify embedded passwords in URLs are replaced with [REDACTED]."""
     url1 = "https://user:secretpass123@db.example.com:5432/mydb"
@@ -80,6 +97,30 @@ def test_scrub_secrets_masks_url_passwords():
     scrubbed2 = scrub_secrets(url2)
     assert "p%40ssword" not in scrubbed2
     assert scrubbed2 == "https://[REDACTED]@api.service.io/v1/data?query=test"
+
+
+def test_scrub_secrets_masks_non_http_uri_passwords():
+    """Verify connection URIs across non-HTTP schemes are masked and email addresses are preserved."""
+    test_uris = [
+        ("postgresql://user:secretpass123@localhost:5432/pime_db", "postgresql://[REDACTED]@localhost:5432/pime_db"),
+        ("postgres://admin:pwd987@db.internal:5433/prod", "postgres://[REDACTED]@db.internal:5433/prod"),
+        ("redis://:redispass456@redis.internal:6379/0", "redis://[REDACTED]@redis.internal:6379/0"),
+        ("mongodb://mongo_user:mongopass@cluster0.mongodb.net/app", "mongodb://[REDACTED]@cluster0.mongodb.net/app"),
+        ("mysql://root:toor@127.0.0.1:3306/sys", "mysql://[REDACTED]@127.0.0.1:3306/sys"),
+    ]
+    for raw_uri, expected in test_uris:
+        sample = f"Executing: connect --uri {raw_uri} --timeout 5"
+        scrubbed = scrub_secrets(sample)
+        assert expected in scrubbed
+        assert "secretpass123" not in scrubbed
+        assert "pwd987" not in scrubbed
+        assert "redispass456" not in scrubbed
+        assert "mongopass" not in scrubbed
+        assert "toor" not in scrubbed
+
+    # Normal email addresses must not be matched or corrupted
+    emails = "Contact support@example.com or user.name+tag@domain.co.uk for help."
+    assert scrub_secrets(emails) == emails
 
 
 def test_scrub_secrets_masks_dotenv_lines():
@@ -429,6 +470,57 @@ def test_store_mark_events_consolidated(memory_store: PostgresMemoryStore):
     unconsolidated_after = memory_store.list_unconsolidated_events("local_only")
     assert len(unconsolidated_after) == 1
     assert unconsolidated_after[0].id == rec2.id
+
+
+def test_store_ingest_event_single_connection_acquisition_and_persistent_thread_local(tmp_path: Path):
+    """Verify connection_factory is called exactly once per ingest_event and thread-local conn is cached."""
+    config = load_config(tmp_path)
+
+    # 1. Verify single connection acquisition per ingest_event with mock factory
+    factory_calls = 0
+    base_factory = create_in_memory_connection_factory()
+
+    def counting_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        return base_factory()
+
+    store = PostgresMemoryStore(config=config, connection_factory=counting_factory)
+    store.ensure_schema()
+    baseline_calls = factory_calls
+
+    event = EventIn(
+        source="counted_source",
+        event_type="test_type",
+        title="Testing single acquisition",
+        content_text="Check call count",
+    )
+    store.ingest_event(event)
+
+    # Ingestion must acquire connection exactly once (not twice)
+    assert factory_calls == baseline_calls + 1, (
+        f"Expected exactly 1 connection acquisition per ingest_event, but got {factory_calls - baseline_calls}"
+    )
+
+    # 2. Verify thread-local persistent connection caching and close() behavior
+    mock_conn = MagicMock()
+    mock_conn.closed = False
+    mock_conn.transaction.return_value.__enter__.return_value = mock_conn
+
+    with patch("pime_brain.db.psycopg.connect", return_value=mock_conn) as mock_connect:
+        pg_store = PostgresMemoryStore(config=config)
+        with pg_store.get_connection() as c1:
+            assert c1 is mock_conn
+        with pg_store.get_connection() as c2:
+            assert c2 is mock_conn
+
+        # Reuses single persistent connection across operations
+        assert mock_connect.call_count == 1
+
+        # Closes cleanly
+        pg_store.close()
+        mock_conn.close.assert_called_once()
+        assert getattr(pg_store._local, "conn", None) is None
 
 
 # ============================================================================
