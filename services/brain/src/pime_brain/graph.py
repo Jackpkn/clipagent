@@ -924,3 +924,63 @@ class BiTemporalGraphStore:
         self.graph.query(del_orphans_q, {})
 
         return int(pruned_count)
+
+    def prune_by_domain(self, domain: str) -> int:
+        """Prunes nodes and edges mentioning the domain, plus cleans orphans."""
+        if not domain:
+            return 0
+
+        domain_lower = domain.lower()
+        domain_slug = domain_lower.replace(".", "-")
+
+        # In-memory graph double fast-path
+        if hasattr(self.graph, "nodes") and hasattr(self.graph, "edges"):
+            matching_slugs = {
+                slug for slug, n in self.graph.nodes.items()
+                if (
+                    domain_lower in slug.lower()
+                    or domain_slug in slug.lower()
+                    or domain_lower in n.get("name", "").lower()
+                    or domain_slug in n.get("name", "").lower()
+                )
+            }
+            edges_to_del = [
+                eid for eid, ed in self.graph.edges.items()
+                if ed.get("src_slug") in matching_slugs or ed.get("dst_slug") in matching_slugs
+            ]
+            for eid in edges_to_del:
+                self.graph.edges.pop(eid, None)
+            for slug in matching_slugs:
+                self.graph.nodes.pop(slug, None)
+
+            active_slugs = set()
+            for ed in self.graph.edges.values():
+                active_slugs.add(ed["src_slug"])
+                active_slugs.add(ed["dst_slug"])
+            orphans = [slug for slug in self.graph.nodes if slug not in active_slugs]
+            for slug in orphans:
+                self.graph.nodes.pop(slug, None)
+
+            return len(matching_slugs)
+
+        # FalkorDB Cypher path
+        del_q = """
+        MATCH (n)
+        WHERE toLower(n.slug) CONTAINS toLower($domain)
+           OR toLower(n.slug) CONTAINS toLower($domain_slug)
+           OR toLower(n.name) CONTAINS toLower($domain)
+        DETACH DELETE n
+        RETURN count(n)
+        """
+        res = self.graph.query(del_q, {"domain": domain_lower, "domain_slug": domain_slug})
+        pruned_count = res.result_set[0][0] if res.result_set else 0
+
+        del_orphans_q = """
+        MATCH (n)
+        WHERE NOT (n)-[]-()
+        DELETE n
+        RETURN count(n)
+        """
+        self.graph.query(del_orphans_q, {})
+
+        return int(pruned_count)

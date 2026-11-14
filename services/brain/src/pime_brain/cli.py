@@ -1,0 +1,144 @@
+"""Command-line interface for PIME Brain runtime."""
+
+import argparse
+import sys
+from typing import Any, Sequence
+
+from pime_brain.briefs import BriefCompiler
+from pime_brain.config import BrainConfig, load_config
+from pime_brain.db import PostgresMemoryStore
+from pime_brain.forget import CascadingForgetter
+from pime_brain.graph import BiTemporalGraphStore
+from pime_brain.llm import ModelGateway
+from pime_brain.mcp_server import BrainMcpService, create_mcp_server, run_stdio
+from pime_brain.policy import PolicyEngine
+from pime_brain.reflector import System2Reflector
+from pime_brain.retrieval import HybridRetriever
+from pime_brain.watcher import OpenLoopWatcher
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Builds CLI argument parser with subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="pime-brain",
+        description="Personal Intelligence Memory & Latent-Intent Brain Core CLI",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand", help="Available subcommands")
+
+    # serve
+    serve_p = subparsers.add_parser("serve", help="Run the FastAPI memory runtime HTTP server")
+    serve_p.add_argument("--host", default=None, help="Host to bind (default from config: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=None, help="Port to bind (default from config: 8420)")
+    serve_p.add_argument(
+        "--no-scheduler",
+        action="store_true",
+        help="Disable background asyncio reflection and watch loop",
+    )
+
+    # mcp
+    subparsers.add_parser("mcp", help="Run stdio MCP server for Claude, Cursor, and Antigravity")
+
+    # consolidate
+    subparsers.add_parser("consolidate", help="Run a System 2 reflection consolidation cycle once")
+
+    # watch-once
+    subparsers.add_parser("watch-once", help="Check and execute due open loop watches once")
+
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    connection_factory: Any = None,
+    graph_client: Any = None,
+) -> int:
+    """CLI main entry point."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.subcommand:
+        parser.print_help()
+        return 0
+
+    cfg = load_config()
+
+    if args.subcommand == "serve":
+        import uvicorn
+        from pime_brain.api import create_app
+
+        host = args.host or cfg.api_host
+        port = args.port or cfg.api_port
+        st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
+        gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
+        app = create_app(
+            config=cfg,
+            store=st,
+            graph=gr,
+            start_scheduler=not args.no_scheduler,
+        )
+        print(f"Starting PIME Brain server on http://{host}:{port}")
+        uvicorn.run(app, host=host, port=port)
+        return 0
+
+    elif args.subcommand == "mcp":
+        if connection_factory:
+            st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
+            gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
+            bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
+            gw = ModelGateway(config=cfg, test_mode=True)
+            refl = System2Reflector(config=cfg, store=st, graph=gr, gateway=gw, brief_compiler=bc)
+            retr = HybridRetriever(config=cfg, store=st, graph=gr, gateway=gw, brief_compiler=bc)
+            forg = CascadingForgetter(config=cfg, store=st, graph=gr, brief_compiler=bc)
+            srv = BrainMcpService(config=cfg, store=st, retriever=retr, reflector=refl, forgetter=forg)
+            run_stdio(service=srv, config=cfg)
+        else:
+            run_stdio(config=cfg)
+        return 0
+
+    elif args.subcommand == "consolidate":
+        st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
+        st.ensure_schema()
+        gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
+        bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
+        gw = ModelGateway(config=cfg, test_mode=True)
+        refl = System2Reflector(
+            config=cfg,
+            store=st,
+            graph=gr,
+            gateway=gw,
+            brief_compiler=bc,
+        )
+        report = refl.run_cycle()
+        bc.compile_all()
+        print(f"Consolidation complete: {report}")
+        return 0
+
+    elif args.subcommand == "watch-once":
+        st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
+        st.ensure_schema()
+        gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
+        bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
+        gw = ModelGateway(config=cfg, test_mode=True)
+        retr = HybridRetriever(
+            config=cfg,
+            store=st,
+            graph=gr,
+            gateway=gw,
+            brief_compiler=bc,
+        )
+        wat = OpenLoopWatcher(
+            config=cfg,
+            store=st,
+            graph=gr,
+            gateway=gw,
+            retriever=retr,
+        )
+        notifs = wat.check_due_loops()
+        print(f"Watch check complete: generated {len(notifs)} notifications")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

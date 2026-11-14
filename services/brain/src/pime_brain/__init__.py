@@ -1,8 +1,10 @@
 """PIME Brain package."""
 
+from pime_brain.api import create_app, load_or_create_token
 from pime_brain.briefs import BriefCompiler
 from pime_brain.config import BrainConfig, PrivacyTier, load_config
 from pime_brain.db import PostgresMemoryStore, create_in_memory_connection_factory
+from pime_brain.forget import CascadingForgetter
 from pime_brain.graph import (
     BiTemporalGraphStore,
     allowed_tiers_for,
@@ -12,6 +14,7 @@ from pime_brain.llm import (
     ModelGateway,
     OllamaOfflineForLocalTierError,
 )
+from pime_brain.mcp_server import BrainMcpService, create_mcp_server, run_stdio
 from pime_brain.models import (
     ActionProposal,
     EventIn,
@@ -24,6 +27,7 @@ from pime_brain.models import (
     RetrieveResponse,
     WorldClaim,
 )
+from pime_brain.policy import PolicyEngine
 from pime_brain.reflector import (
     ConsolidationPatch,
     System2Reflector,
@@ -47,6 +51,7 @@ __all__ = [
     "BrainConfig",
     "PrivacyTier",
     "load_config",
+    "load_or_create_token",
     "ActionProposal",
     "EventIn",
     "EventRecord",
@@ -75,4 +80,10 @@ __all__ = [
     "OpenLoopWatcher",
     "fetch_sanitized_web_results",
     "is_safe_public_url",
+    "PolicyEngine",
+    "CascadingForgetter",
+    "create_app",
+    "BrainMcpService",
+    "create_mcp_server",
+    "run_stdio",
 ]

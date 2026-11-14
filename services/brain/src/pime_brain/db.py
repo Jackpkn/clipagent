@@ -20,6 +20,8 @@ except ImportError:  # pragma: no cover
 from pime_brain.config import BrainConfig, PrivacyTier
 from pime_brain.graph import allowed_tiers_for
 from pime_brain.models import (
+    ActionProposal,
+    ActionProposalStatus,
     EventIn,
     EventRecord,
     IntentHypothesis,
@@ -1242,6 +1244,569 @@ class PostgresMemoryStore:
                 rows = cur.fetchall()
                 return [self._row_to_learning_topic(row) for row in rows]
 
+    def insert_audit_log(
+        self,
+        action: str,
+        actor: str = "system",
+        action_proposal_id: UUID | str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> UUID:
+        """Inserts an immutable audit trace entry."""
+        log_id = uuid4()
+        details_val = (
+            Jsonb(details or {})
+            if Jsonb is not None
+            else json.dumps(details or {})
+        )
+        prop_id = UUID(str(action_proposal_id)) if action_proposal_id else None
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO audit_logs (id, action_proposal_id, actor, action, details, created_at)
+                    VALUES (%s, %s, %s, %s, %s, NOW())
+                    RETURNING id;
+                    """,
+                    (log_id, prop_id, actor, action, details_val),
+                )
+                row = cur.fetchone()
+                return UUID(str(row[0])) if row else log_id
+
+    def list_audit_logs(
+        self,
+        limit: int = 50,
+        action: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Lists audit log entries in reverse chronological order."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if action:
+                    cur.execute(
+                        """
+                        SELECT id, action_proposal_id, actor, action, details, created_at
+                        FROM audit_logs
+                        WHERE action = %s
+                        ORDER BY created_at DESC
+                        LIMIT %s;
+                        """,
+                        (action, limit),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, action_proposal_id, actor, action, details, created_at
+                        FROM audit_logs
+                        ORDER BY created_at DESC
+                        LIMIT %s;
+                        """,
+                        (limit,),
+                    )
+                rows = cur.fetchall()
+                return [self._row_to_audit_log(row) for row in rows]
+
+    def insert_action_proposal(self, proposal: ActionProposal) -> ActionProposal:
+        """Inserts or updates an action proposal."""
+        payload_val = (
+            Jsonb(proposal.payload)
+            if Jsonb is not None
+            else json.dumps(proposal.payload)
+        )
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO action_proposals (
+                        id, action_type, source_trusted, target_scope, classification,
+                        policy_rule_reason, client_target, status, payload, created_at, resolved_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        resolved_at = EXCLUDED.resolved_at
+                    RETURNING id, action_type, source_trusted, target_scope, classification,
+                              policy_rule_reason, client_target, status, payload, created_at, resolved_at;
+                    """,
+                    (
+                        proposal.id,
+                        proposal.action_type,
+                        proposal.source_trusted,
+                        proposal.target_scope,
+                        proposal.classification,
+                        proposal.policy_rule_reason,
+                        proposal.client_target,
+                        proposal.status,
+                        payload_val,
+                        proposal.created_at,
+                        proposal.resolved_at,
+                    ),
+                )
+                row = cur.fetchone()
+                return self._row_to_action_proposal(row)
+
+    def list_pending_action_proposals(self, limit: int = 50) -> list[ActionProposal]:
+        """Lists pending action proposals awaiting resolution."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, action_type, source_trusted, target_scope, classification,
+                           policy_rule_reason, client_target, status, payload, created_at, resolved_at
+                    FROM action_proposals
+                    WHERE status = 'pending_approval'
+                    ORDER BY created_at ASC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+                rows = cur.fetchall()
+                return [self._row_to_action_proposal(row) for row in rows]
+
+    def get_action_proposal(self, proposal_id: UUID | str) -> ActionProposal | None:
+        """Retrieves an action proposal by ID."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, action_type, source_trusted, target_scope, classification,
+                           policy_rule_reason, client_target, status, payload, created_at, resolved_at
+                    FROM action_proposals
+                    WHERE id = %s;
+                    """,
+                    (UUID(str(proposal_id)),),
+                )
+                row = cur.fetchone()
+                return self._row_to_action_proposal(row) if row else None
+
+    def resolve_action_proposal(
+        self,
+        proposal_id: UUID | str,
+        status: ActionProposalStatus,
+        resolved_at: datetime | None = None,
+    ) -> ActionProposal | None:
+        """Updates the status and resolution timestamp of an action proposal."""
+        res_at = resolved_at or datetime.now(timezone.utc)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE action_proposals
+                    SET status = %s, resolved_at = %s
+                    WHERE id = %s
+                    RETURNING id, action_type, source_trusted, target_scope, classification,
+                              policy_rule_reason, client_target, status, payload, created_at, resolved_at;
+                    """,
+                    (status, res_at, UUID(str(proposal_id))),
+                )
+                row = cur.fetchone()
+                return self._row_to_action_proposal(row) if row else None
+
+    def count_memories(self, status: str | None = None) -> int:
+        """Counts stored memories, optionally filtering by status."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM memories WHERE status = %s;",
+                        (status,),
+                    )
+                else:
+                    cur.execute("SELECT COUNT(*) FROM memories;")
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+
+    def count_events(self) -> int:
+        """Counts total ingested events."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM events;")
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+
+    def get_source_permissions(self, source: str) -> dict[str, Any] | None:
+        """Fetches permissions for a specific source."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT source, allowed, paused, default_privacy_tier, retention_days, updated_at
+                    FROM source_permissions
+                    WHERE source = %s;
+                    """,
+                    (source,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return {
+                    "source": row[0],
+                    "allowed": row[1],
+                    "paused": row[2],
+                    "default_privacy_tier": row[3],
+                    "retention_days": row[4],
+                    "updated_at": row[5],
+                }
+
+    def list_source_permissions(self) -> list[dict[str, Any]]:
+        """Lists permissions across all registered sources."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT source, allowed, paused, default_privacy_tier, retention_days, updated_at
+                    FROM source_permissions
+                    ORDER BY source ASC;
+                    """
+                )
+                rows = cur.fetchall()
+                return [
+                    {
+                        "source": r[0],
+                        "allowed": r[1],
+                        "paused": r[2],
+                        "default_privacy_tier": r[3],
+                        "retention_days": r[4],
+                        "updated_at": r[5],
+                    }
+                    for r in rows
+                ]
+
+    def cascading_forget_scope(
+        self,
+        scope_type: str,
+        scope_value: str,
+    ) -> tuple[list[str], dict[str, int]]:
+        """Cascades deletion across events, memories, claims, loops, intents, notifications, and topics.
+        Returns (deleted_event_ids, deleted_counts).
+        """
+        if scope_type not in ("memory_id", "domain", "date_range"):
+            raise ValueError(
+                f"Invalid scope_type: '{scope_type}'. Must be 'memory_id', 'domain', or 'date_range'."
+            )
+
+        start_dt: datetime | None = None
+        end_dt: datetime | None = None
+        if scope_type == "date_range":
+            val = scope_value.strip()
+            parts: list[str] = []
+            if ".." in val:
+                parts = [p.strip() for p in val.split("..", 1)]
+            elif "," in val:
+                parts = [p.strip() for p in val.split(",", 1)]
+            elif "/" in val:
+                parts = [p.strip() for p in val.split("/", 1)]
+            else:
+                raise ValueError(
+                    f"Invalid date_range format: '{scope_value}'. Expected 'start..end', 'start,end', or 'start/end'."
+                )
+
+            try:
+                start_raw = parts[0]
+                end_raw = parts[1]
+                start_dt = datetime.fromisoformat(start_raw)
+                end_dt = datetime.fromisoformat(end_raw)
+            except Exception as e:
+                raise ValueError(f"Invalid date_range timestamps in '{scope_value}': {e}") from e
+
+            # If date only (10 chars), expand to full day boundary
+            if len(start_raw) == 10:
+                start_dt = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            if len(end_raw) == 10:
+                end_dt = end_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=timezone.utc)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=timezone.utc)
+
+            if start_dt > end_dt:
+                raise ValueError(f"Invalid date_range: start {start_dt} cannot be after end {end_dt}.")
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                # 1. Identify matching event IDs
+                deleted_event_ids: list[str] = []
+                if scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT id FROM events
+                        WHERE domain_or_app ILIKE %s
+                           OR content_text ILIKE %s
+                           OR title ILIKE %s
+                           OR raw_payload::text ILIKE %s;
+                        """,
+                        (f"%{scope_value}%", f"%{scope_value}%", f"%{scope_value}%", f"%{scope_value}%"),
+                    )
+                    deleted_event_ids = [str(r[0]) for r in cur.fetchall()]
+                elif scope_type == "date_range":
+                    cur.execute(
+                        """
+                        SELECT id FROM events
+                        WHERE timestamp >= %s AND timestamp <= %s;
+                        """,
+                        (start_dt, end_dt),
+                    )
+                    deleted_event_ids = [str(r[0]) for r in cur.fetchall()]
+                elif scope_type == "memory_id":
+                    cur.execute(
+                        """
+                        SELECT event_id FROM memory_evidence
+                        WHERE memory_id = %s;
+                        """,
+                        (UUID(scope_value),),
+                    )
+                    deleted_event_ids = [str(r[0]) for r in cur.fetchall()]
+
+                # 2. Identify target memories to delete
+                target_memory_ids: list[str] = []
+                if scope_type == "memory_id":
+                    target_memory_ids = [scope_value]
+                elif scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT m.id
+                        FROM memories m
+                        LEFT JOIN memory_evidence me ON m.id = me.memory_id
+                        WHERE (me.event_id::text = ANY(%s))
+                           OR m.summary ILIKE %s
+                           OR m.detail ILIKE %s;
+                        """,
+                        (deleted_event_ids, f"%{scope_value}%", f"%{scope_value}%"),
+                    )
+                    target_memory_ids = [str(r[0]) for r in cur.fetchall()]
+                elif scope_type == "date_range":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT m.id
+                        FROM memories m
+                        LEFT JOIN memory_evidence me ON m.id = me.memory_id
+                        WHERE (me.event_id::text = ANY(%s))
+                           OR (m.first_seen_at >= %s AND m.first_seen_at <= %s);
+                        """,
+                        (deleted_event_ids, start_dt, end_dt),
+                    )
+                    target_memory_ids = [str(r[0]) for r in cur.fetchall()]
+
+                # 3. Identify target world claims
+                target_claim_ids: list[str] = []
+                if scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT wc.id
+                        FROM world_claims wc
+                        LEFT JOIN claim_evidence ce ON wc.id = ce.claim_id
+                        WHERE wc.source_url ILIKE %s
+                           OR wc.claim_text ILIKE %s
+                           OR (ce.event_id::text = ANY(%s));
+                        """,
+                        (f"%{scope_value}%", f"%{scope_value}%", deleted_event_ids),
+                    )
+                    target_claim_ids = [str(r[0]) for r in cur.fetchall()]
+                elif scope_type == "date_range":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT wc.id
+                        FROM world_claims wc
+                        LEFT JOIN claim_evidence ce ON wc.id = ce.claim_id
+                        WHERE (wc.observed_timestamp >= %s AND wc.observed_timestamp <= %s)
+                           OR (ce.event_id::text = ANY(%s));
+                        """,
+                        (start_dt, end_dt, deleted_event_ids),
+                    )
+                    target_claim_ids = [str(r[0]) for r in cur.fetchall()]
+                elif scope_type == "memory_id" and deleted_event_ids:
+                    cur.execute(
+                        """
+                        SELECT DISTINCT claim_id FROM claim_evidence
+                        WHERE event_id::text = ANY(%s);
+                        """,
+                        (deleted_event_ids,),
+                    )
+                    target_claim_ids = [str(r[0]) for r in cur.fetchall()]
+
+                # 4. Identify target intent hypotheses
+                target_intent_ids: list[str] = []
+                if scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT id FROM intent_hypotheses
+                        WHERE title ILIKE %s
+                           OR latent_goal ILIKE %s
+                           OR user_feedback_note ILIKE %s
+                           OR supporting_evidence::text ILIKE %s
+                           OR contradictory_evidence::text ILIKE %s;
+                        """,
+                        (
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                        ),
+                    )
+                    target_intent_ids = [str(r[0]) for r in cur.fetchall()]
+
+                # 5. Identify target open loops
+                target_loop_ids: list[str] = []
+                if scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT id FROM open_loops
+                        WHERE sanitized_query_or_url ILIKE %s
+                           OR match_criteria ILIKE %s
+                           OR (intent_id::text = ANY(%s));
+                        """,
+                        (f"%{scope_value}%", f"%{scope_value}%", target_intent_ids),
+                    )
+                    target_loop_ids = [str(r[0]) for r in cur.fetchall()]
+                else:
+                    if target_intent_ids:
+                        cur.execute(
+                            """
+                            SELECT id FROM open_loops
+                            WHERE intent_id::text = ANY(%s);
+                            """,
+                            (target_intent_ids,),
+                        )
+                        target_loop_ids = [str(r[0]) for r in cur.fetchall()]
+
+                # 6. Identify target notifications
+                target_notif_ids: list[str] = []
+                if scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT id FROM notifications
+                        WHERE title ILIKE %s
+                           OR summary ILIKE %s
+                           OR evidence_urls::text ILIKE %s
+                           OR (open_loop_id::text = ANY(%s))
+                           OR (intent_id::text = ANY(%s));
+                        """,
+                        (
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            target_loop_ids,
+                            target_intent_ids,
+                        ),
+                    )
+                    target_notif_ids = [str(r[0]) for r in cur.fetchall()]
+                else:
+                    if target_loop_ids or target_intent_ids:
+                        cur.execute(
+                            """
+                            SELECT id FROM notifications
+                            WHERE (open_loop_id::text = ANY(%s))
+                               OR (intent_id::text = ANY(%s));
+                            """,
+                            (target_loop_ids, target_intent_ids),
+                        )
+                        target_notif_ids = [str(r[0]) for r in cur.fetchall()]
+
+                # 7. Identify target learning topics
+                target_topic_slugs: list[str] = []
+                if scope_type == "domain":
+                    cur.execute(
+                        """
+                        SELECT topic_slug FROM learning_topics
+                        WHERE topic_slug ILIKE %s
+                           OR concept_name ILIKE %s
+                           OR demonstrated_signals::text ILIKE %s
+                           OR gaps::text ILIKE %s;
+                        """,
+                        (
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                            f"%{scope_value}%",
+                        ),
+                    )
+                    target_topic_slugs = [str(r[0]) for r in cur.fetchall()]
+
+                # --- Execute Deletions ---
+                del_counts: dict[str, int] = {
+                    "events": len(deleted_event_ids),
+                    "memories": len(target_memory_ids),
+                    "memory_evidence": 0,
+                    "world_claims": len(target_claim_ids),
+                    "claim_evidence": 0,
+                    "intent_hypotheses": len(target_intent_ids),
+                    "open_loops": len(target_loop_ids),
+                    "notifications": len(target_notif_ids),
+                    "learning_topics": len(target_topic_slugs),
+                }
+
+                # Delete notifications
+                if target_notif_ids:
+                    cur.execute(
+                        "DELETE FROM notifications WHERE id::text = ANY(%s);",
+                        (target_notif_ids,),
+                    )
+
+                # Delete open loops
+                if target_loop_ids:
+                    cur.execute(
+                        "DELETE FROM open_loops WHERE id::text = ANY(%s);",
+                        (target_loop_ids,),
+                    )
+
+                # Delete intent hypotheses
+                if target_intent_ids:
+                    cur.execute(
+                        "DELETE FROM intent_hypotheses WHERE id::text = ANY(%s);",
+                        (target_intent_ids,),
+                    )
+
+                # Delete claim evidence and world claims
+                if target_claim_ids or deleted_event_ids:
+                    cur.execute(
+                        """
+                        DELETE FROM claim_evidence
+                        WHERE (claim_id::text = ANY(%s))
+                           OR (event_id::text = ANY(%s));
+                        """,
+                        (target_claim_ids, deleted_event_ids),
+                    )
+                    del_counts["claim_evidence"] = cur.rowcount
+                if target_claim_ids:
+                    cur.execute(
+                        "DELETE FROM world_claims WHERE id::text = ANY(%s);",
+                        (target_claim_ids,),
+                    )
+
+                # Delete memory evidence and memories
+                if target_memory_ids or deleted_event_ids:
+                    cur.execute(
+                        """
+                        DELETE FROM memory_evidence
+                        WHERE (memory_id::text = ANY(%s))
+                           OR (event_id::text = ANY(%s));
+                        """,
+                        (target_memory_ids, deleted_event_ids),
+                    )
+                    del_counts["memory_evidence"] = cur.rowcount
+                if target_memory_ids:
+                    cur.execute(
+                        "DELETE FROM memories WHERE id::text = ANY(%s);",
+                        (target_memory_ids,),
+                    )
+
+                # Delete learning topics
+                if target_topic_slugs:
+                    cur.execute(
+                        "DELETE FROM learning_topics WHERE topic_slug = ANY(%s);",
+                        (target_topic_slugs,),
+                    )
+
+                # Delete events
+                if deleted_event_ids:
+                    cur.execute(
+                        "DELETE FROM events WHERE id::text = ANY(%s);",
+                        (deleted_event_ids,),
+                    )
+
+                return (deleted_event_ids, del_counts)
+
     # ========================================================================
     # Row conversion helpers
     # ========================================================================
@@ -1529,6 +2094,74 @@ class PostgresMemoryStore:
             acted_at=acted_at,
         )
 
+    def _row_to_action_proposal(self, row: tuple[Any, ...]) -> ActionProposal:
+        """Converts raw database tuple into validated ActionProposal model."""
+        (
+            r_id,
+            r_action_type,
+            r_source_trusted,
+            r_target_scope,
+            r_classification,
+            r_policy_rule_reason,
+            r_client_target,
+            r_status,
+            r_payload,
+            r_created_at,
+            r_resolved_at,
+        ) = row
+
+        payload: dict[str, Any] = {}
+        if isinstance(r_payload, dict):
+            payload = r_payload
+        elif isinstance(r_payload, str):
+            try:
+                payload = json.loads(r_payload)
+            except Exception:
+                payload = {}
+
+        return ActionProposal(
+            id=UUID(str(r_id)),
+            action_type=str(r_action_type),
+            source_trusted=bool(r_source_trusted),
+            target_scope=str(r_target_scope),
+            classification=r_classification,
+            policy_rule_reason=str(r_policy_rule_reason),
+            client_target=r_client_target,
+            status=r_status,
+            payload=payload,
+            created_at=r_created_at,
+            resolved_at=r_resolved_at,
+        )
+
+    def _row_to_audit_log(self, row: tuple[Any, ...]) -> dict[str, Any]:
+        """Converts raw database tuple into audit log dictionary."""
+        (
+            r_id,
+            r_action_proposal_id,
+            r_actor,
+            r_action,
+            r_details,
+            r_created_at,
+        ) = row
+
+        details: dict[str, Any] = {}
+        if isinstance(r_details, dict):
+            details = r_details
+        elif isinstance(r_details, str):
+            try:
+                details = json.loads(r_details)
+            except Exception:
+                details = {}
+
+        return {
+            "id": UUID(str(r_id)),
+            "action_proposal_id": UUID(str(r_action_proposal_id)) if r_action_proposal_id else None,
+            "actor": str(r_actor),
+            "action": str(r_action),
+            "details": details,
+            "created_at": r_created_at,
+        }
+
 
 def _calc_cosine_similarity(v1: list[float] | None, v2: list[float] | None) -> float:
     """Calculates cosine similarity between two float vectors."""
@@ -1594,6 +2227,7 @@ class _InMemoryDatabaseState:
         self.claim_evidence: list[dict[str, Any]] = []
         self.notifications: dict[str, dict[str, Any]] = {}
         self.action_proposals: dict[str, dict[str, Any]] = {}
+        self.audit_logs: list[dict[str, Any]] = []
         self.schema_ensured: bool = False
 
 
@@ -1972,7 +2606,7 @@ class _InMemoryCursor:
             return
 
         # 11c. SELECT FROM memories (generic)
-        if "FROM memories" in q:
+        if "FROM memories" in q and "SELECT" in q and "COUNT(*)" not in q and "LEFT JOIN" not in q:
             allowed_tiers = params[0]
             status_filter = None
             plane_filter = None
@@ -2102,8 +2736,23 @@ class _InMemoryCursor:
             return
 
         # 14. SELECT FROM intent_hypotheses
-        if "FROM intent_hypotheses" in q:
-            if "WHERE id = %s" in q:
+        if "FROM intent_hypotheses" in q and "DELETE" not in q:
+            if "title ILIKE" in q:
+                needle = params[0].replace("%", "").lower()
+                matched = []
+                for iid, ih in self.state.intent_hypotheses.items():
+                    if (
+                        needle in ih.get("title", "").lower()
+                        or needle in ih.get("latent_goal", "").lower()
+                        or needle in ih.get("user_feedback_note", "").lower()
+                        or needle in str(ih.get("supporting_evidence", "")).lower()
+                        or needle in str(ih.get("contradictory_evidence", "")).lower()
+                    ):
+                        matched.append((iid,))
+                self.results = matched
+                self.rowcount = len(matched)
+                return
+            elif "WHERE id = %s" in q:
                 target_id = str(params[0])
                 if target_id in self.state.intent_hypotheses:
                     i = self.state.intent_hypotheses[target_id]
@@ -2179,8 +2828,31 @@ class _InMemoryCursor:
             return
 
         # 16. SELECT FROM open_loops
-        if "FROM open_loops" in q:
-            if "WHERE id = %s" in q:
+        if "FROM open_loops" in q and "DELETE" not in q:
+            if "sanitized_query_or_url ILIKE" in q:
+                needle = params[0].replace("%", "").lower()
+                intents = set(str(x) for x in (params[2] or []))
+                matched_loops = []
+                for lid, ol in self.state.open_loops.items():
+                    if (
+                        needle in ol.get("sanitized_query_or_url", "").lower()
+                        or needle in ol.get("match_criteria", "").lower()
+                        or str(ol.get("intent_id")) in intents
+                    ):
+                        matched_loops.append((lid,))
+                self.results = matched_loops
+                self.rowcount = len(matched_loops)
+                return
+            elif "intent_id::text = ANY" in q:
+                intents = set(str(x) for x in (params[0] or []))
+                matched_loops = [
+                    (lid,) for lid, ol in self.state.open_loops.items()
+                    if str(ol.get("intent_id")) in intents
+                ]
+                self.results = matched_loops
+                self.rowcount = len(matched_loops)
+                return
+            elif "WHERE id = %s" in q:
                 target_id = str(params[0])
                 matching = [self.state.open_loops[target_id]] if target_id in self.state.open_loops else []
             elif "WHERE status = 'active' AND next_check_at <= %s" in q:
@@ -2260,8 +2932,22 @@ class _InMemoryCursor:
             return
 
         # 18. SELECT FROM learning_topics
-        if "FROM learning_topics" in q:
-            if "WHERE topic_slug = %s" in q:
+        if "FROM learning_topics" in q and "DELETE" not in q:
+            if "topic_slug ILIKE" in q:
+                needle = params[0].replace("%", "").lower()
+                matched = []
+                for slug, t in self.state.learning_topics.items():
+                    if (
+                        needle in slug.lower()
+                        or needle in t.get("concept_name", "").lower()
+                        or needle in str(t.get("demonstrated_signals", "")).lower()
+                        or needle in str(t.get("gaps", "")).lower()
+                    ):
+                        matched.append((slug,))
+                self.results = matched
+                self.rowcount = len(matched)
+                return
+            elif "WHERE topic_slug = %s" in q:
                 slug = params[0]
                 if slug in self.state.learning_topics:
                     t = self.state.learning_topics[slug]
@@ -2269,7 +2955,7 @@ class _InMemoryCursor:
                 else:
                     self.results = []
             else:
-                limit = params[0] if params else 50
+                limit = params[0] if (params and isinstance(params[0], int)) else 50
                 topics = list(self.state.learning_topics.values())
                 topics.sort(key=lambda x: x["last_practiced_at"], reverse=True)
                 self.results = [self._topic_to_tuple(t) for t in topics[:limit]]
@@ -2561,8 +3247,35 @@ class _InMemoryCursor:
             return
 
         # 25. SELECT FROM notifications
-        if "FROM notifications" in q:
-            if "WHERE id = %s" in q:
+        if "FROM notifications" in q and "COUNT(*)" not in q and "DELETE" not in q:
+            if "title ILIKE" in q:
+                needle = params[0].replace("%", "").lower()
+                loops = set(str(x) for x in (params[3] or []))
+                intents = set(str(x) for x in (params[4] or []))
+                matched_notifs = []
+                for nid, notif in self.state.notifications.items():
+                    if (
+                        needle in notif.get("title", "").lower()
+                        or needle in notif.get("summary", "").lower()
+                        or needle in str(notif.get("evidence_urls", "")).lower()
+                        or str(notif.get("open_loop_id")) in loops
+                        or str(notif.get("intent_id")) in intents
+                    ):
+                        matched_notifs.append((nid,))
+                self.results = matched_notifs
+                self.rowcount = len(matched_notifs)
+                return
+            elif "open_loop_id::text = ANY" in q:
+                loops = set(str(x) for x in (params[0] or []))
+                intents = set(str(x) for x in (params[1] or []))
+                matched_notifs = [
+                    (nid,) for nid, notif in self.state.notifications.items()
+                    if str(notif.get("open_loop_id")) in loops or str(notif.get("intent_id")) in intents
+                ]
+                self.results = matched_notifs
+                self.rowcount = len(matched_notifs)
+                return
+            elif "WHERE id = %s" in q:
                 target_id = str(params[0])
                 matching = [self.state.notifications[target_id]] if target_id in self.state.notifications else []
             else:
@@ -2599,6 +3312,389 @@ class _InMemoryCursor:
         if "COUNT(*)" in q and "FROM action_proposals" in q:
             self.results = [(len(self.state.action_proposals),)]
             self.rowcount = 1
+            return
+
+        # 28. INSERT INTO audit_logs
+        if "INSERT INTO audit_logs" in q:
+            log_id = params[0]
+            prop_id = params[1]
+            actor = params[2]
+            action = params[3]
+            raw_details = getattr(params[4], "obj", params[4])
+            det = raw_details if isinstance(raw_details, dict) else (json.loads(raw_details) if isinstance(raw_details, str) else {})
+            entry = {
+                "id": log_id,
+                "action_proposal_id": prop_id,
+                "actor": actor,
+                "action": action,
+                "details": det,
+                "created_at": datetime.now(timezone.utc),
+            }
+            self.state.audit_logs.append(entry)
+            self.results = [(str(log_id),)]
+            self.rowcount = 1
+            return
+
+        # 29. SELECT ... FROM audit_logs
+        if "FROM audit_logs" in q and "SELECT" in q:
+            logs = list(self.state.audit_logs)
+            if "WHERE action = %s" in q:
+                act = params[0]
+                logs = [l for l in logs if l["action"] == act]
+            logs.sort(key=lambda x: x["created_at"], reverse=True)
+            limit = params[-1] if (params and isinstance(params[-1], int)) else 50
+            logs = logs[:limit]
+            self.results = [self._audit_log_to_tuple(l) for l in logs]
+            self.rowcount = len(self.results)
+            return
+
+        # 30. INSERT INTO action_proposals
+        if "INSERT INTO action_proposals" in q:
+            p_id = str(params[0])
+            raw_payload = getattr(params[8], "obj", params[8])
+            payload = raw_payload if isinstance(raw_payload, dict) else (json.loads(raw_payload) if isinstance(raw_payload, str) else {})
+            prop = {
+                "id": params[0],
+                "action_type": params[1],
+                "source_trusted": params[2],
+                "target_scope": params[3],
+                "classification": params[4],
+                "policy_rule_reason": params[5],
+                "client_target": params[6],
+                "status": params[7],
+                "payload": payload,
+                "created_at": params[9],
+                "resolved_at": params[10],
+            }
+            self.state.action_proposals[p_id] = prop
+            self.results = [self._action_proposal_to_tuple(prop)]
+            self.rowcount = 1
+            return
+
+        # 31. SELECT ... FROM action_proposals WHERE status = 'pending_approval'
+        if "FROM action_proposals" in q and "status = 'pending_approval'" in q:
+            limit = params[0] if params else 50
+            matching = [p for p in self.state.action_proposals.values() if p["status"] == "pending_approval"]
+            matching.sort(key=lambda x: x["created_at"])
+            self.results = [self._action_proposal_to_tuple(p) for p in matching[:limit]]
+            self.rowcount = len(self.results)
+            return
+
+        # 32. SELECT ... FROM action_proposals WHERE id = %s
+        if "FROM action_proposals" in q and "WHERE id = %s" in q:
+            p_id = str(params[0])
+            if p_id in self.state.action_proposals:
+                self.results = [self._action_proposal_to_tuple(self.state.action_proposals[p_id])]
+                self.rowcount = 1
+            else:
+                self.results = []
+                self.rowcount = 0
+            return
+
+        # 33. UPDATE action_proposals
+        if "UPDATE action_proposals" in q:
+            stat = params[0]
+            res_at = params[1]
+            p_id = str(params[2])
+            if p_id in self.state.action_proposals:
+                self.state.action_proposals[p_id]["status"] = stat
+                self.state.action_proposals[p_id]["resolved_at"] = res_at
+                self.results = [self._action_proposal_to_tuple(self.state.action_proposals[p_id])]
+                self.rowcount = 1
+            else:
+                self.results = []
+                self.rowcount = 0
+            return
+
+        # 34. SELECT COUNT(*) FROM memories
+        if "COUNT(*)" in q and "FROM memories" in q:
+            if "WHERE status = %s" in q:
+                stat = params[0]
+                count = sum(1 for m in self.state.memories.values() if m["status"] == stat)
+            else:
+                count = len(self.state.memories)
+            self.results = [(count,)]
+            self.rowcount = 1
+            return
+
+        # 35. SELECT COUNT(*) FROM events
+        if "COUNT(*)" in q and "FROM events" in q:
+            self.results = [(len(self.state.events),)]
+            self.rowcount = 1
+            return
+
+        # 36. SELECT ... FROM source_permissions
+        if "FROM source_permissions" in q and "SELECT" in q:
+            if "WHERE source = %s" in q:
+                src = params[0]
+                if src in self.state.source_permissions:
+                    sp = self.state.source_permissions[src]
+                    self.results = [
+                        (sp["source"], sp["allowed"], sp["paused"], sp["default_privacy_tier"], sp["retention_days"], sp["updated_at"])
+                    ]
+                else:
+                    self.results = []
+            else:
+                self.results = [
+                    (sp["source"], sp["allowed"], sp["paused"], sp["default_privacy_tier"], sp["retention_days"], sp["updated_at"])
+                    for sp in sorted(self.state.source_permissions.values(), key=lambda x: x["source"])
+                ]
+            self.rowcount = len(self.results)
+            return
+
+        # 37. Cascading forget SELECT helpers
+        if "SELECT id FROM events" in q and "domain_or_app ILIKE" in q:
+            needle = params[0].replace("%", "").lower()
+            matched = []
+            for eid, ev in self.state.events.items():
+                if (
+                    needle in ev.get("domain_or_app", "").lower()
+                    or needle in ev.get("content_text", "").lower()
+                    or needle in ev.get("title", "").lower()
+                    or needle in str(ev.get("raw_payload", "")).lower()
+                ):
+                    matched.append((eid,))
+            self.results = matched
+            self.rowcount = len(matched)
+            return
+
+        if "SELECT id FROM events" in q and "timestamp >=" in q:
+            start_dt, end_dt = params[0], params[1]
+            matched = []
+            for eid, ev in self.state.events.items():
+                ts = ev["timestamp"]
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if _dt_ge(ts, start_dt) and _dt_le(ts, end_dt):
+                    matched.append((eid,))
+            self.results = matched
+            self.rowcount = len(matched)
+            return
+
+        if "SELECT event_id FROM memory_evidence WHERE memory_id = %s" in q:
+            target_mid = str(params[0])
+            eids = [(me["event_id"],) for me in self.state.memory_evidence if str(me["memory_id"]) == target_mid]
+            self.results = eids
+            self.rowcount = len(eids)
+            return
+
+        if "FROM memories m" in q and "LEFT JOIN memory_evidence me" in q:
+            del_eids = set(str(x) for x in (params[0] or []))
+            matched_mids = set()
+            for me in self.state.memory_evidence:
+                if str(me.get("event_id")) in del_eids:
+                    matched_mids.add(str(me["memory_id"]))
+            if len(params) >= 3 and isinstance(params[1], str) and "%" in params[1]:
+                needle = params[1].replace("%", "").lower()
+                for mid, mem in self.state.memories.items():
+                    if needle in mem.get("summary", "").lower() or needle in mem.get("detail", "").lower():
+                        matched_mids.add(mid)
+            elif len(params) >= 3 and isinstance(params[1], datetime):
+                s_dt, e_dt = params[1], params[2]
+                for mid, mem in self.state.memories.items():
+                    fs = mem.get("first_seen_at")
+                    if fs and _dt_ge(fs, s_dt) and _dt_le(fs, e_dt):
+                        matched_mids.add(mid)
+            self.results = [(mid,) for mid in matched_mids]
+            self.rowcount = len(self.results)
+            return
+
+        if "FROM world_claims wc" in q and "LEFT JOIN claim_evidence ce" in q:
+            del_eids = set(str(x) for x in (params[-1] or []))
+            matched_cids = set()
+            for ce in self.state.claim_evidence:
+                if str(ce.get("event_id")) in del_eids:
+                    matched_cids.add(str(ce["claim_id"]))
+            if isinstance(params[0], str) and "%" in params[0]:
+                needle = params[0].replace("%", "").lower()
+                for cid, wc in self.state.world_claims.items():
+                    if needle in wc.get("source_url", "").lower() or needle in wc.get("claim_text", "").lower():
+                        matched_cids.add(cid)
+            elif isinstance(params[0], datetime):
+                s_dt, e_dt = params[0], params[1]
+                for cid, wc in self.state.world_claims.items():
+                    ot = wc.get("observed_timestamp")
+                    if ot and _dt_ge(ot, s_dt) and _dt_le(ot, e_dt):
+                        matched_cids.add(cid)
+            self.results = [(cid,) for cid in matched_cids]
+            self.rowcount = len(self.results)
+            return
+
+        if "FROM claim_evidence" in q and "event_id::text = ANY" in q:
+            del_eids = set(str(x) for x in (params[0] or []))
+            cids = list({str(ce["claim_id"]) for ce in self.state.claim_evidence if str(ce.get("event_id")) in del_eids})
+            self.results = [(cid,) for cid in cids]
+            self.rowcount = len(self.results)
+            return
+
+        if "SELECT id FROM intent_hypotheses" in q and "title ILIKE" in q:
+            needle = params[0].replace("%", "").lower()
+            matched = []
+            for iid, ih in self.state.intent_hypotheses.items():
+                if (
+                    needle in ih.get("title", "").lower()
+                    or needle in ih.get("latent_goal", "").lower()
+                    or needle in ih.get("user_feedback_note", "").lower()
+                    or needle in str(ih.get("supporting_evidence", "")).lower()
+                    or needle in str(ih.get("contradictory_evidence", "")).lower()
+                ):
+                    matched.append((iid,))
+            self.results = matched
+            self.rowcount = len(matched)
+            return
+
+        if "SELECT id FROM open_loops" in q:
+            matched = []
+            if "sanitized_query_or_url ILIKE" in q:
+                needle = params[0].replace("%", "").lower()
+                intents = set(str(x) for x in (params[2] or []))
+                for lid, ol in self.state.open_loops.items():
+                    if (
+                        needle in ol.get("sanitized_query_or_url", "").lower()
+                        or needle in ol.get("match_criteria", "").lower()
+                        or str(ol.get("intent_id")) in intents
+                    ):
+                        matched.append((lid,))
+            elif "intent_id::text = ANY" in q:
+                intents = set(str(x) for x in (params[0] or []))
+                for lid, ol in self.state.open_loops.items():
+                    if str(ol.get("intent_id")) in intents:
+                        matched.append((lid,))
+            self.results = matched
+            self.rowcount = len(matched)
+            return
+
+        if "SELECT id FROM notifications" in q:
+            matched = []
+            if "title ILIKE" in q:
+                needle = params[0].replace("%", "").lower()
+                loops = set(str(x) for x in (params[3] or []))
+                intents = set(str(x) for x in (params[4] or []))
+                for nid, notif in self.state.notifications.items():
+                    if (
+                        needle in notif.get("title", "").lower()
+                        or needle in notif.get("summary", "").lower()
+                        or needle in str(notif.get("evidence_urls", "")).lower()
+                        or str(notif.get("open_loop_id")) in loops
+                        or str(notif.get("intent_id")) in intents
+                    ):
+                        matched.append((nid,))
+            elif "open_loop_id::text = ANY" in q:
+                loops = set(str(x) for x in (params[0] or []))
+                intents = set(str(x) for x in (params[1] or []))
+                for nid, notif in self.state.notifications.items():
+                    if str(notif.get("open_loop_id")) in loops or str(notif.get("intent_id")) in intents:
+                        matched.append((nid,))
+            self.results = matched
+            self.rowcount = len(matched)
+            return
+
+        if "SELECT topic_slug FROM learning_topics" in q and "topic_slug ILIKE" in q:
+            needle = params[0].replace("%", "").lower()
+            matched = []
+            for slug, t in self.state.learning_topics.items():
+                if (
+                    needle in slug.lower()
+                    or needle in t.get("concept_name", "").lower()
+                    or needle in str(t.get("demonstrated_signals", "")).lower()
+                    or needle in str(t.get("gaps", "")).lower()
+                ):
+                    matched.append((slug,))
+            self.results = matched
+            self.rowcount = len(matched)
+            return
+
+        # 38. Cascading forget DELETE helpers
+        if "DELETE FROM notifications WHERE id::text = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = sum(1 for tid in targets if tid in self.state.notifications)
+            for tid in targets:
+                self.state.notifications.pop(tid, None)
+            self.rowcount = del_count
+            self.results = []
+            return
+
+        if "DELETE FROM open_loops WHERE id::text = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = sum(1 for tid in targets if tid in self.state.open_loops)
+            for tid in targets:
+                self.state.open_loops.pop(tid, None)
+            self.rowcount = del_count
+            self.results = []
+            return
+
+        if "DELETE FROM intent_hypotheses WHERE id::text = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = sum(1 for tid in targets if tid in self.state.intent_hypotheses)
+            for tid in targets:
+                self.state.intent_hypotheses.pop(tid, None)
+            self.rowcount = del_count
+            self.results = []
+            return
+
+        if "DELETE FROM claim_evidence" in q:
+            cids = set(str(x) for x in (params[0] or []))
+            eids = set(str(x) for x in (params[1] or []))
+            initial = len(self.state.claim_evidence)
+            self.state.claim_evidence = [
+                ce for ce in self.state.claim_evidence
+                if str(ce.get("claim_id")) not in cids and str(ce.get("event_id")) not in eids
+            ]
+            self.rowcount = initial - len(self.state.claim_evidence)
+            self.results = []
+            return
+
+        if "DELETE FROM world_claims WHERE id::text = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = sum(1 for tid in targets if tid in self.state.world_claims)
+            for tid in targets:
+                self.state.world_claims.pop(tid, None)
+            self.rowcount = del_count
+            self.results = []
+            return
+
+        if "DELETE FROM memory_evidence" in q:
+            mids = set(str(x) for x in (params[0] or []))
+            eids = set(str(x) for x in (params[1] or []))
+            initial = len(self.state.memory_evidence)
+            self.state.memory_evidence = [
+                me for me in self.state.memory_evidence
+                if str(me.get("memory_id")) not in mids and str(me.get("event_id")) not in eids
+            ]
+            self.rowcount = initial - len(self.state.memory_evidence)
+            self.results = []
+            return
+
+        if "DELETE FROM memories WHERE id::text = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = sum(1 for tid in targets if tid in self.state.memories)
+            for tid in targets:
+                self.state.memories.pop(tid, None)
+            self.rowcount = del_count
+            self.results = []
+            return
+
+        if "DELETE FROM learning_topics WHERE topic_slug = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = sum(1 for tid in targets if tid in self.state.learning_topics)
+            for tid in targets:
+                self.state.learning_topics.pop(tid, None)
+            self.rowcount = del_count
+            self.results = []
+            return
+
+        if "DELETE FROM events WHERE id::text = ANY" in q:
+            targets = set(str(x) for x in (params[0] or []))
+            del_count = 0
+            for tid in targets:
+                if tid in self.state.events:
+                    ev = self.state.events.pop(tid)
+                    h = ev.get("dedupe_hash")
+                    if h and h in self.state.events_by_hash:
+                        del self.state.events_by_hash[h]
+                    del_count += 1
+            self.rowcount = del_count
+            self.results = []
             return
 
         # Fallback for unrecognized queries
@@ -2645,6 +3741,31 @@ class _InMemoryCursor:
             n["status"],
             n["created_at"],
             n["acted_at"],
+        )
+
+    def _action_proposal_to_tuple(self, p: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            p["id"],
+            p["action_type"],
+            p["source_trusted"],
+            p["target_scope"],
+            p["classification"],
+            p["policy_rule_reason"],
+            p["client_target"],
+            p["status"],
+            p["payload"],
+            p["created_at"],
+            p["resolved_at"],
+        )
+
+    def _audit_log_to_tuple(self, a: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            a["id"],
+            a["action_proposal_id"],
+            a["actor"],
+            a["action"],
+            a["details"],
+            a["created_at"],
         )
 
 

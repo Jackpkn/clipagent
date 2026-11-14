@@ -228,6 +228,7 @@ class System2Reflector:
         batch_limit: int = 50,
     ) -> dict[str, Any]:
         """Executes a reflection consolidation cycle across privacy tiers."""
+        """Executes a reflection consolidation cycle across privacy tiers."""
         cycle_now = now or datetime.now(timezone.utc)
         tiers: list[PrivacyTier] = ["local_only", "sanitized_cloud", "public"]
 
@@ -280,6 +281,8 @@ class System2Reflector:
             "tiers": tier_reports,
             "compiled_briefs": {k: str(v) for k, v in compiled_briefs.items()},
         }
+
+    run_consolidation_cycle = run_cycle
 
     def _extract_consolidation_patch(
         self,
