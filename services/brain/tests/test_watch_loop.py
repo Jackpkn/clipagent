@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 from unittest.mock import MagicMock
 from uuid import uuid4
+import httpx
 import pytest
 
 from pime_brain.briefs import BriefCompiler
@@ -249,6 +250,74 @@ def test_fetch_sanitized_web_results_skips_unsafe_urls():
     )
     results = fetch_sanitized_web_results(loop)
     assert len(results) == 0
+
+
+def test_fetch_sanitized_web_results_http_client_lifecycle_and_ownership(monkeypatch: pytest.MonkeyPatch):
+    """Verify that when http_client is omitted, the owned client is closed on completion (and on error);
+
+    while a caller-supplied http_client is reused without being closed.
+    """
+    html_content = "<html><head><title>Test Title</title></head><body>Sample body content</body></html>"
+
+    def handler_success(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=html_content)
+
+    mock_transport = httpx.MockTransport(handler_success)
+
+    # 1. When http_client is omitted, owned client is created and closed on completion
+    created_clients: list[httpx.Client] = []
+    real_client_cls = httpx.Client
+
+    def fake_client_factory(*args, **kwargs):
+        kwargs["transport"] = mock_transport
+        client = real_client_cls(*args, **kwargs)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr("pime_brain.web_fetch.httpx.Client", fake_client_factory)
+
+    loop = OpenLoop(
+        sanitized_query_or_url="https://example.gov.uk/policy",
+        match_criteria="policy update",
+    )
+    dns_stub = lambda host: ["93.184.216.34"]
+
+    results = fetch_sanitized_web_results(loop, resolve_dns=dns_stub)
+    assert len(results) == 1
+    assert len(created_clients) == 1
+    assert created_clients[0].is_closed is True, "Owned httpx.Client must be closed on completion"
+
+    # 2. When an error occurs during fetch, owned client is still closed in finally: block
+    def handler_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("Simulated read timeout during fetch")
+
+    error_transport = httpx.MockTransport(handler_error)
+    created_err_clients: list[httpx.Client] = []
+
+    def fake_client_err_factory(*args, **kwargs):
+        kwargs["transport"] = error_transport
+        client = real_client_cls(*args, **kwargs)
+        created_err_clients.append(client)
+        return client
+
+    monkeypatch.setattr("pime_brain.web_fetch.httpx.Client", fake_client_err_factory)
+    results_err = fetch_sanitized_web_results(loop, resolve_dns=dns_stub)
+    assert len(results_err) == 0  # error skipped safely
+    assert len(created_err_clients) == 1
+    assert created_err_clients[0].is_closed is True, "Owned httpx.Client must be closed even on errors"
+
+    # 3. When caller provides http_client, it is reused and NOT closed by fetcher
+    caller_client = real_client_cls(transport=mock_transport)
+    try:
+        results_caller = fetch_sanitized_web_results(
+            loop,
+            http_client=caller_client,
+            resolve_dns=dns_stub,
+        )
+        assert len(results_caller) == 1
+        assert caller_client.is_closed is False, "Caller-supplied http_client must NOT be closed by fetcher"
+    finally:
+        caller_client.close()
 
 
 # ============================================================================

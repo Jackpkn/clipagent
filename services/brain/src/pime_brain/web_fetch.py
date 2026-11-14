@@ -310,65 +310,79 @@ def fetch_sanitized_web_results(
 
     results: list[dict[str, str]] = []
 
-    for target_url in deduped_urls:
-        if not is_safe_public_url(target_url, resolve_dns=resolve_dns):
-            continue
+    owned_client: httpx.Client | None = None
+    client_to_use: httpx.Client | None = None
+    if fetcher is None:
+        if http_client is not None:
+            client_to_use = http_client
+        else:
+            owned_client = httpx.Client(
+                timeout=timeout_s,
+                follow_redirects=False,
+                headers={"User-Agent": "PIME-Brain-Watcher/1.0 (+https://github.com/pime)"},
+            )
+            client_to_use = owned_client
 
-        raw_content = ""
-        try:
-            if fetcher is not None:
-                raw_content = fetcher(target_url)
-            else:
-                # Use provided or temporary httpx client with manual redirect checks
-                client_to_use = http_client or httpx.Client(
-                    timeout=timeout_s,
-                    follow_redirects=False,
-                    headers={"User-Agent": "PIME-Brain-Watcher/1.0 (+https://github.com/pime)"},
-                )
-                curr_url = target_url
-                max_redirects = 3
-                for _ in range(max_redirects + 1):
-                    if not is_safe_public_url(curr_url, resolve_dns=resolve_dns):
-                        raw_content = ""
-                        break
+    try:
+        for target_url in deduped_urls:
+            if not is_safe_public_url(target_url, resolve_dns=resolve_dns):
+                continue
 
-                    with client_to_use.stream("GET", curr_url) as resp:
-                        if 300 <= resp.status_code < 400:
-                            loc = resp.headers.get("Location")
-                            if not loc:
-                                break
-                            next_url = urllib.parse.urljoin(curr_url, loc)
-                            curr_url = next_url
-                            continue
-                        elif resp.status_code == 200:
-                            body_bytes = bytearray()
-                            for chunk in resp.iter_bytes(chunk_size=8192):
-                                body_bytes.extend(chunk)
-                                if len(body_bytes) >= max_bytes:
+            raw_content = ""
+            try:
+                if fetcher is not None:
+                    raw_content = fetcher(target_url)
+                elif client_to_use is not None:
+                    curr_url = target_url
+                    max_redirects = 3
+                    for _ in range(max_redirects + 1):
+                        if not is_safe_public_url(curr_url, resolve_dns=resolve_dns):
+                            raw_content = ""
+                            break
+
+                        with client_to_use.stream("GET", curr_url) as resp:
+                            if 300 <= resp.status_code < 400:
+                                loc = resp.headers.get("Location")
+                                if not loc:
                                     break
-                            raw_content = body_bytes[:max_bytes].decode("utf-8", errors="replace")
-                            break
-                        else:
-                            # Non-200 status
-                            break
-        except Exception:
-            # Skip unreachable or failing URLs safely
-            continue
+                                next_url = urllib.parse.urljoin(curr_url, loc)
+                                curr_url = next_url
+                                continue
+                            elif resp.status_code == 200:
+                                body_bytes = bytearray()
+                                for chunk in resp.iter_bytes(chunk_size=8192):
+                                    body_bytes.extend(chunk)
+                                    if len(body_bytes) >= max_bytes:
+                                        break
+                                raw_content = body_bytes[:max_bytes].decode("utf-8", errors="replace")
+                                break
+                            else:
+                                # Non-200 status
+                                break
+            except Exception:
+                # Skip unreachable or failing URLs safely
+                continue
 
-        if not raw_content:
-            continue
+            if not raw_content:
+                continue
 
-        title, text = _sanitize_html_content(raw_content, max_chars=max_chars)
-        content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            title, text = _sanitize_html_content(raw_content, max_chars=max_chars)
+            content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-        results.append(
-            {
-                "url": target_url,
-                "title": title or target_url,
-                "text": text,
-                "content_hash": content_hash,
-                "fetched_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+            results.append(
+                {
+                    "url": target_url,
+                    "title": title or target_url,
+                    "text": text,
+                    "content_hash": content_hash,
+                    "fetched_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+    finally:
+        if owned_client is not None:
+            try:
+                owned_client.close()
+            except Exception:
+                pass
 
     return results
