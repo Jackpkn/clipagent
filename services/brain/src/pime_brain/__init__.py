@@ -28,6 +28,7 @@ from pime_brain.reflector import (
     ConsolidationPatch,
     System2Reflector,
 )
+from pime_brain.retrieval import HybridRetriever
 from pime_brain.scrubber import (
     compute_dedupe_hash,
     resolve_privacy_tier,
@@ -61,6 +62,7 @@ __all__ = [
     "BriefCompiler",
     "ConsolidationPatch",
     "System2Reflector",
+    "HybridRetriever",
     "compute_dedupe_hash",
     "resolve_privacy_tier",
     "scrub_payload",

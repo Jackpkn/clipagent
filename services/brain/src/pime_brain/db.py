@@ -3,7 +3,9 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, Generator
 from uuid import UUID, uuid4
@@ -23,6 +25,7 @@ from pime_brain.models import (
     IntentHypothesis,
     MemoryRecord,
     OpenLoop,
+    WorldClaim,
 )
 from pime_brain.scrubber import (
     compute_dedupe_hash,
@@ -445,6 +448,224 @@ class PostgresMemoryStore:
                 rows = cur.fetchall()
                 return [self._row_to_memory_record(row) for row in rows]
 
+    def search_memories_vector(
+        self,
+        query_embedding: list[float],
+        *,
+        max_privacy_tier: PrivacyTier = "local_only",
+        limit: int = 20,
+        status: str | None = "active",
+    ) -> list[tuple[MemoryRecord, float]]:
+        """Searches memories using cosine similarity over pgvector embeddings."""
+        if not query_embedding:
+            return []
+        allowed_tiers = list(allowed_tiers_for(max_privacy_tier))
+        emb_param = f"[{','.join(str(float(x)) for x in query_embedding)}]"
+        query = [
+            """
+            SELECT id, plane, privacy_tier, summary, detail, status, confidence,
+                   embedding, embedding_model, first_seen_at, last_seen_at, superseded_by,
+                   (1.0 - (embedding <=> %s::vector)) AS score
+            FROM memories
+            WHERE privacy_tier = ANY(%s)
+              AND embedding IS NOT NULL
+            """
+        ]
+        params: list[Any] = [emb_param, allowed_tiers]
+        if status is not None:
+            query.append("AND status = %s")
+            params.append(status)
+
+        query.append("ORDER BY embedding <=> %s::vector ASC LIMIT %s;")
+        params.append(emb_param)
+        params.append(limit)
+
+        sql = " ".join(query)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [(self._row_to_memory_record(row[:12]), float(row[12])) for row in rows]
+
+    def search_memories_fts(
+        self,
+        query: str,
+        *,
+        max_privacy_tier: PrivacyTier = "local_only",
+        limit: int = 20,
+        status: str | None = "active",
+    ) -> list[tuple[MemoryRecord, float]]:
+        """Searches memories using Postgres full-text search ts_rank and plainto_tsquery."""
+        if not query or not query.strip():
+            return []
+        allowed_tiers = list(allowed_tiers_for(max_privacy_tier))
+        sql_parts = [
+            """
+            SELECT id, plane, privacy_tier, summary, detail, status, confidence,
+                   embedding, embedding_model, first_seen_at, last_seen_at, superseded_by,
+                   ts_rank(tsv, plainto_tsquery('english', %s)) AS score
+            FROM memories
+            WHERE privacy_tier = ANY(%s)
+              AND tsv @@ plainto_tsquery('english', %s)
+            """
+        ]
+        params: list[Any] = [query, allowed_tiers, query]
+        if status is not None:
+            sql_parts.append("AND status = %s")
+            params.append(status)
+
+        sql_parts.append("ORDER BY score DESC LIMIT %s;")
+        params.append(limit)
+
+        sql = " ".join(sql_parts)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [(self._row_to_memory_record(row[:12]), float(row[12])) for row in rows]
+
+    # ========================================================================
+    # Task 6 Domain CRUD: World Claims
+    # ========================================================================
+
+    def insert_world_claim(
+        self,
+        claim: WorldClaim,
+        *,
+        evidence_event_id: UUID | str | None = None,
+        evidence_text: str = "",
+    ) -> WorldClaim:
+        """Inserts or updates a WorldClaim and optional claim evidence."""
+        emb_param = (
+            f"[{','.join(str(float(x)) for x in claim.embedding)}]"
+            if claim.embedding is not None
+            else None
+        )
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO world_claims (
+                        id, claim_text, verification_status, confidence, source_url,
+                        source_publication_date, observed_timestamp, embedding, embedding_model, created_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        claim_text = EXCLUDED.claim_text,
+                        verification_status = EXCLUDED.verification_status,
+                        confidence = EXCLUDED.confidence,
+                        source_url = EXCLUDED.source_url,
+                        source_publication_date = EXCLUDED.source_publication_date,
+                        observed_timestamp = EXCLUDED.observed_timestamp,
+                        embedding = EXCLUDED.embedding,
+                        embedding_model = EXCLUDED.embedding_model;
+                    """,
+                    (
+                        str(claim.id),
+                        claim.claim_text,
+                        claim.verification_status,
+                        float(claim.confidence),
+                        claim.source_url,
+                        claim.source_publication_date,
+                        claim.observed_timestamp,
+                        emb_param,
+                        claim.embedding_model,
+                    ),
+                )
+                if evidence_event_id is not None or evidence_text:
+                    cur.execute(
+                        """
+                        INSERT INTO claim_evidence (
+                            id, claim_id, event_id, evidence_text, relation, created_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, 'supports', NOW()
+                        );
+                        """,
+                        (
+                            str(uuid4()),
+                            str(claim.id),
+                            str(evidence_event_id) if evidence_event_id else None,
+                            evidence_text,
+                        ),
+                    )
+        return claim
+
+    def search_world_claims(
+        self,
+        query: str,
+        query_embedding: list[float] | None = None,
+        *,
+        limit: int = 10,
+    ) -> list[WorldClaim]:
+        """Searches world claims via vector similarity and/or full-text search."""
+        results: list[WorldClaim] = []
+        seen_ids: set[UUID] = set()
+
+        # 1. Vector branch if query_embedding is provided
+        if query_embedding is not None:
+            emb_param = f"[{','.join(str(float(x)) for x in query_embedding)}]"
+            sql = """
+            SELECT id, claim_text, verification_status, confidence, source_url,
+                   source_publication_date, observed_timestamp, embedding, embedding_model,
+                   (1.0 - (embedding <=> %s::vector)) AS score
+            FROM world_claims
+            WHERE embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector ASC
+            LIMIT %s;
+            """
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (emb_param, emb_param, limit))
+                    for row in cur.fetchall():
+                        claim = self._row_to_world_claim(row)
+                        if claim.id not in seen_ids:
+                            seen_ids.add(claim.id)
+                            results.append(claim)
+
+        # 2. FTS branch if query is non-empty and budget remains
+        if query and query.strip() and len(results) < limit:
+            remaining = limit - len(results)
+            sql = """
+            SELECT id, claim_text, verification_status, confidence, source_url,
+                   source_publication_date, observed_timestamp, embedding, embedding_model,
+                   ts_rank(tsv, plainto_tsquery('english', %s)) AS score
+            FROM world_claims
+            WHERE tsv @@ plainto_tsquery('english', %s)
+            ORDER BY score DESC
+            LIMIT %s;
+            """
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (query, query, remaining))
+                    for row in cur.fetchall():
+                        claim = self._row_to_world_claim(row)
+                        if claim.id not in seen_ids:
+                            seen_ids.add(claim.id)
+                            results.append(claim)
+
+        # 3. Fallback: if both are empty/none, return recent claims
+        if not results and query_embedding is None and not (query and query.strip()):
+            sql = """
+            SELECT id, claim_text, verification_status, confidence, source_url,
+                   source_publication_date, observed_timestamp, embedding, embedding_model
+            FROM world_claims
+            ORDER BY observed_timestamp DESC
+            LIMIT %s;
+            """
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (limit,))
+                    for row in cur.fetchall():
+                        claim = self._row_to_world_claim(row)
+                        if claim.id not in seen_ids:
+                            seen_ids.add(claim.id)
+                            results.append(claim)
+
+        return results[:limit]
+
     # ========================================================================
     # Task 5 Domain CRUD: Intent Hypotheses
     # ========================================================================
@@ -552,6 +773,7 @@ class PostgresMemoryStore:
         *,
         max_privacy_tier: PrivacyTier = "local_only",
         statuses: list[str] | None = None,
+        limit: int | None = None,
     ) -> list[IntentHypothesis]:
         """Lists IntentHypotheses filtered by privacy tier and optional statuses."""
         allowed_tiers = list(allowed_tiers_for(max_privacy_tier))
@@ -570,7 +792,11 @@ class PostgresMemoryStore:
             query.append("AND status = ANY(%s)")
             params.append(list(statuses))
 
-        query.append("ORDER BY confidence DESC, last_observed_at DESC;")
+        query.append("ORDER BY confidence DESC, last_observed_at DESC")
+        if limit is not None:
+            query.append("LIMIT %s")
+            params.append(limit)
+        query.append(";")
         sql = " ".join(query)
 
         with self.get_connection() as conn:
@@ -997,6 +1223,70 @@ class PostgresMemoryStore:
             "updated_at": updated_at,
         }
 
+    def _row_to_world_claim(self, row: tuple[Any, ...]) -> WorldClaim:
+        """Converts raw database tuple into validated WorldClaim model."""
+        (
+            r_id,
+            r_claim_text,
+            r_verification_status,
+            r_confidence,
+            r_source_url,
+            r_source_pub_date,
+            r_observed_ts,
+            r_embedding,
+            r_embedding_model,
+        ) = row[:9]
+
+        if isinstance(r_id, str):
+            r_id = UUID(r_id)
+
+        vec: list[float] | None = None
+        if isinstance(r_embedding, str):
+            cleaned = r_embedding.strip("[]")
+            if cleaned:
+                try:
+                    vec = [float(x.strip()) for x in cleaned.split(",")]
+                except ValueError:
+                    vec = None
+        elif isinstance(r_embedding, list):
+            vec = [float(x) for x in r_embedding]
+
+        return WorldClaim(
+            id=r_id,
+            claim_text=r_claim_text,
+            verification_status=r_verification_status,
+            confidence=float(r_confidence),
+            source_url=r_source_url or "",
+            source_publication_date=r_source_pub_date,
+            observed_timestamp=r_observed_ts,
+            embedding=vec,
+            embedding_model=r_embedding_model or "nomic-embed-text",
+        )
+
+
+def _calc_cosine_similarity(v1: list[float] | None, v2: list[float] | None) -> float:
+    """Calculates cosine similarity between two float vectors."""
+    if not v1 or not v2 or len(v1) != len(v2):
+        return 0.0
+    dot = sum(a * b for a, b in zip(v1, v2))
+    norm1 = math.sqrt(sum(a * a for a in v1))
+    norm2 = math.sqrt(sum(b * b for b in v2))
+    if norm1 == 0.0 or norm2 == 0.0:
+        return 0.0
+    return dot / (norm1 * norm2)
+
+
+def _calc_token_overlap_rank(query_tokens: list[str], text: str) -> float:
+    """Calculates token overlap rank of query tokens against text."""
+    if not query_tokens or not text:
+        return 0.0
+    text_lower = text.lower()
+    text_words = set(re.findall(r"\b\w+\b", text_lower))
+    matches = sum(1 for tok in query_tokens if tok in text_words or tok in text_lower)
+    if matches == 0:
+        return 0.0
+    return float(matches) / max(len(query_tokens), 1)
+
 
 # ============================================================================
 # In-Memory Database Double for Hermetic Unit Testing
@@ -1016,6 +1306,8 @@ class _InMemoryDatabaseState:
         self.intent_hypotheses: dict[str, dict[str, Any]] = {}
         self.open_loops: dict[str, dict[str, Any]] = {}
         self.learning_topics: dict[str, dict[str, Any]] = {}
+        self.world_claims: dict[str, dict[str, Any]] = {}
+        self.claim_evidence: list[dict[str, Any]] = []
         self.schema_ensured: bool = False
 
 
@@ -1291,7 +1583,95 @@ class _InMemoryCursor:
             self.rowcount = 1
             return
 
-        # 11. SELECT FROM memories
+        # 11a. SELECT FROM memories with pgvector cosine similarity
+        if "FROM memories" in q and "embedding <=>" in q:
+            emb_param = params[0]
+            allowed_tiers = params[1]
+            status_filter = None
+            if "AND status = %s" in q:
+                status_filter = params[2]
+            limit = params[-1]
+
+            q_vec = None
+            if isinstance(emb_param, str):
+                cleaned = emb_param.strip("[]")
+                if cleaned:
+                    q_vec = [float(x.strip()) for x in cleaned.split(",")]
+            elif isinstance(emb_param, list):
+                q_vec = [float(x) for x in emb_param]
+
+            scored: list[tuple[dict[str, Any], float]] = []
+            for m in self.state.memories.values():
+                if m["privacy_tier"] in allowed_tiers:
+                    if status_filter is None or m["status"] == status_filter:
+                        if m["embedding"] is not None and q_vec is not None:
+                            sim = _calc_cosine_similarity(q_vec, m["embedding"])
+                            scored.append((m, sim))
+            scored.sort(key=lambda x: x[1], reverse=True)
+            sliced = scored[:limit]
+            self.results = [
+                (
+                    m["id"],
+                    m["plane"],
+                    m["privacy_tier"],
+                    m["summary"],
+                    m["detail"],
+                    m["status"],
+                    m["confidence"],
+                    m["embedding"],
+                    m["embedding_model"],
+                    m["first_seen_at"],
+                    m["last_seen_at"],
+                    m["superseded_by"],
+                    score,
+                )
+                for m, score in sliced
+            ]
+            self.rowcount = len(self.results)
+            return
+
+        # 11b. SELECT FROM memories with ts_rank / tsv @@
+        if "FROM memories" in q and ("ts_rank" in q or "tsv @@" in q):
+            query_text = params[0]
+            allowed_tiers = params[1]
+            status_filter = None
+            if "AND status = %s" in q:
+                status_filter = params[3]
+            limit = params[-1]
+
+            q_tokens = [t.lower() for t in re.findall(r"\b\w+\b", str(query_text)) if t.strip()]
+            scored_fts: list[tuple[dict[str, Any], float]] = []
+            for m in self.state.memories.values():
+                if m["privacy_tier"] in allowed_tiers:
+                    if status_filter is None or m["status"] == status_filter:
+                        text = f"{m['summary']} {m['detail']}"
+                        rank = _calc_token_overlap_rank(q_tokens, text)
+                        if rank > 0:
+                            scored_fts.append((m, rank))
+            scored_fts.sort(key=lambda x: x[1], reverse=True)
+            sliced = scored_fts[:limit]
+            self.results = [
+                (
+                    m["id"],
+                    m["plane"],
+                    m["privacy_tier"],
+                    m["summary"],
+                    m["detail"],
+                    m["status"],
+                    m["confidence"],
+                    m["embedding"],
+                    m["embedding_model"],
+                    m["first_seen_at"],
+                    m["last_seen_at"],
+                    m["superseded_by"],
+                    score,
+                )
+                for m, score in sliced
+            ]
+            self.rowcount = len(self.results)
+            return
+
+        # 11c. SELECT FROM memories (generic)
         if "FROM memories" in q:
             allowed_tiers = params[0]
             status_filter = None
@@ -1347,6 +1727,17 @@ class _InMemoryCursor:
             })
             self.results = []
             self.rowcount = 1
+            return
+
+        # 12b. SELECT FROM memory_evidence
+        if "FROM memory_evidence" in q:
+            target_mem_id = str(params[0]) if params else None
+            matching = [
+                e for e in self.state.memory_evidence
+                if target_mem_id is None or str(e["memory_id"]) == target_mem_id
+            ]
+            self.results = [(e["event_id"],) for e in matching]
+            self.rowcount = len(self.results)
             return
 
         # 13. INSERT INTO intent_hypotheses
@@ -1429,7 +1820,12 @@ class _InMemoryCursor:
                 self.results = [self._intent_to_tuple(matches[0])] if matches else []
             elif "WHERE privacy_tier = ANY(%s)" in q:
                 allowed_tiers = params[0]
-                status_list = params[1] if len(params) > 1 else None
+                status_list = None
+                param_idx = 1
+                if "AND status = ANY(%s)" in q:
+                    status_list = params[param_idx]
+                    param_idx += 1
+                limit = params[param_idx] if param_idx < len(params) else None
                 matches = [
                     i
                     for i in self.state.intent_hypotheses.values()
@@ -1437,6 +1833,8 @@ class _InMemoryCursor:
                     and (status_list is None or i["status"] in status_list)
                 ]
                 matches.sort(key=lambda x: (x["confidence"], x["last_observed_at"]), reverse=True)
+                if limit is not None:
+                    matches = matches[:limit]
                 self.results = [self._intent_to_tuple(i) for i in matches]
             else:
                 self.results = [self._intent_to_tuple(i) for i in self.state.intent_hypotheses.values()]
@@ -1621,6 +2019,134 @@ class _InMemoryCursor:
 
             self.results = [self._topic_to_tuple(t_dict)]
             self.rowcount = 1
+            return
+
+        # 21. INSERT INTO world_claims
+        if "INSERT INTO world_claims" in q:
+            c_id, c_text, c_status, c_conf, c_url, c_pub_date, c_obs_ts, c_emb, c_model = params
+            now_val = datetime.now(timezone.utc)
+            c_id_str = str(c_id)
+            vec = None
+            if isinstance(c_emb, str):
+                cleaned = c_emb.strip("[]")
+                if cleaned:
+                    vec = [float(x.strip()) for x in cleaned.split(",")]
+            elif isinstance(c_emb, list):
+                vec = [float(x) for x in c_emb]
+            self.state.world_claims[c_id_str] = {
+                "id": UUID(c_id_str),
+                "claim_text": c_text,
+                "verification_status": c_status,
+                "confidence": float(c_conf),
+                "source_url": c_url or "",
+                "source_publication_date": c_pub_date,
+                "observed_timestamp": c_obs_ts or now_val,
+                "embedding": vec,
+                "embedding_model": c_model or "nomic-embed-text",
+                "created_at": now_val,
+            }
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 22. INSERT INTO claim_evidence
+        if "INSERT INTO claim_evidence" in q:
+            ce_id, claim_id, event_id, text = params[0], params[1], params[2], params[3]
+            self.state.claim_evidence.append({
+                "id": UUID(str(ce_id)),
+                "claim_id": UUID(str(claim_id)),
+                "event_id": UUID(str(event_id)) if event_id else None,
+                "evidence_text": text or "",
+                "relation": "supports",
+                "created_at": datetime.now(timezone.utc),
+            })
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 23. SELECT FROM world_claims
+        if "FROM world_claims" in q:
+            if "embedding <=>" in q:
+                emb_param = params[0]
+                limit = params[-1]
+                q_vec = None
+                if isinstance(emb_param, str):
+                    cleaned = emb_param.strip("[]")
+                    if cleaned:
+                        q_vec = [float(x.strip()) for x in cleaned.split(",")]
+                elif isinstance(emb_param, list):
+                    q_vec = [float(x) for x in emb_param]
+
+                scored_wc: list[tuple[dict[str, Any], float]] = []
+                for c in self.state.world_claims.values():
+                    if c["embedding"] is not None and q_vec is not None:
+                        sim = _calc_cosine_similarity(q_vec, c["embedding"])
+                        scored_wc.append((c, sim))
+                scored_wc.sort(key=lambda x: x[1], reverse=True)
+                self.results = [
+                    (
+                        c["id"],
+                        c["claim_text"],
+                        c["verification_status"],
+                        c["confidence"],
+                        c["source_url"],
+                        c["source_publication_date"],
+                        c["observed_timestamp"],
+                        c["embedding"],
+                        c["embedding_model"],
+                        score,
+                    )
+                    for c, score in scored_wc[:limit]
+                ]
+                self.rowcount = len(self.results)
+                return
+
+            if "ts_rank" in q or "tsv @@" in q:
+                query_text = params[0]
+                limit = params[-1]
+                q_tokens = [t.lower() for t in re.findall(r"\b\w+\b", str(query_text)) if t.strip()]
+                scored_wc_fts: list[tuple[dict[str, Any], float]] = []
+                for c in self.state.world_claims.values():
+                    rank = _calc_token_overlap_rank(q_tokens, c["claim_text"])
+                    if rank > 0:
+                        scored_wc_fts.append((c, rank))
+                scored_wc_fts.sort(key=lambda x: x[1], reverse=True)
+                self.results = [
+                    (
+                        c["id"],
+                        c["claim_text"],
+                        c["verification_status"],
+                        c["confidence"],
+                        c["source_url"],
+                        c["source_publication_date"],
+                        c["observed_timestamp"],
+                        c["embedding"],
+                        c["embedding_model"],
+                        score,
+                    )
+                    for c, score in scored_wc_fts[:limit]
+                ]
+                self.rowcount = len(self.results)
+                return
+
+            limit = params[0] if params else 10
+            claims = list(self.state.world_claims.values())
+            claims.sort(key=lambda x: x["observed_timestamp"], reverse=True)
+            self.results = [
+                (
+                    c["id"],
+                    c["claim_text"],
+                    c["verification_status"],
+                    c["confidence"],
+                    c["source_url"],
+                    c["source_publication_date"],
+                    c["observed_timestamp"],
+                    c["embedding"],
+                    c["embedding_model"],
+                )
+                for c in claims[:limit]
+            ]
+            self.rowcount = len(self.results)
             return
 
         # Fallback for unrecognized queries

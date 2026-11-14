@@ -9,6 +9,7 @@ from uuid import UUID
 from pime_brain.config import PrivacyTier
 from pime_brain.db import PostgresMemoryStore
 from pime_brain.graph import BiTemporalGraphStore
+from pime_brain.scrubber import scrub_secrets
 
 
 def _sanitize_slug(raw: str) -> str:
@@ -116,11 +117,17 @@ class BriefCompiler:
         self._compile_topics()
         return paths
 
-    def _compile_l0(self) -> Path:
-        """Writes briefs/L0_identity.md strictly bounded to <= 600 estimated tokens."""
-        cog_mems = self.store.list_memories(plane="cognitive", status="active", limit=10)
-        sem_mems = self.store.list_memories(plane="semantic", status="active", limit=15)
-        confirmed_intents = self.store.list_intent_hypotheses(statuses=["confirmed"])
+    def render_l0(self, max_privacy_tier: PrivacyTier = "local_only") -> str:
+        """Renders L0 identity Markdown strictly bounded to <= 600 estimated tokens, respecting max_privacy_tier."""
+        cog_mems = self.store.list_memories(
+            plane="cognitive", status="active", max_privacy_tier=max_privacy_tier, limit=10
+        )
+        sem_mems = self.store.list_memories(
+            plane="semantic", status="active", max_privacy_tier=max_privacy_tier, limit=15
+        )
+        confirmed_intents = self.store.list_intent_hypotheses(
+            statuses=["confirmed"], max_privacy_tier=max_privacy_tier
+        )
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -160,6 +167,8 @@ class BriefCompiler:
             lines.append("- Privacy-first local tooling.")
 
         full_text = "\n".join(lines).strip() + "\n"
+        if max_privacy_tier != "local_only":
+            full_text = scrub_secrets(full_text)
 
         # Strictly enforce <= 600 estimated tokens (len(full_text) // 4 <= 600)
         max_chars = 600 * 4
@@ -180,12 +189,17 @@ class BriefCompiler:
             if len(full_text) > max_chars:
                 full_text = full_text[:max_chars].rstrip() + "\n"
 
+        return full_text
+
+    def _compile_l0(self) -> Path:
+        """Writes briefs/L0_identity.md strictly bounded to <= 600 estimated tokens."""
+        full_text = self.render_l0(max_privacy_tier="local_only")
         out_path = self.briefs_dir / "L0_identity.md"
         out_path.write_text(full_text, encoding="utf-8")
         return out_path
 
-    def _compile_l1(self) -> Path:
-        """Writes briefs/L1_active_state.md cleanly separating Confirmed Facts, Active Hypotheses, Open Watch Loops, and Learning Topics."""
+    def render_l1(self, max_privacy_tier: PrivacyTier = "local_only") -> str:
+        """Renders briefs/L1_active_state.md cleanly respecting max_privacy_tier."""
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         lines: list[str] = [
             "# L1 Active State",
@@ -194,7 +208,9 @@ class BriefCompiler:
             "## Confirmed Facts / Preferences",
         ]
 
-        active_mems = self.store.list_memories(status="active", limit=20)
+        active_mems = self.store.list_memories(
+            status="active", max_privacy_tier=max_privacy_tier, limit=20
+        )
         if active_mems:
             for m in active_mems:
                 detail_suffix = f": {m.detail}" if m.detail else ""
@@ -207,7 +223,9 @@ class BriefCompiler:
             "## Active Hypotheses",
         ])
 
-        intents = self.store.list_intent_hypotheses(statuses=["confirmed", "active", "emerging"])
+        intents = self.store.list_intent_hypotheses(
+            statuses=["confirmed", "active", "emerging"], max_privacy_tier=max_privacy_tier
+        )
         if intents:
             for intent in intents:
                 sup_cnt = len(intent.supporting_evidence)
@@ -260,6 +278,13 @@ class BriefCompiler:
             lines.append("- No active learning topics tracked.")
 
         full_text = "\n".join(lines).strip() + "\n"
+        if max_privacy_tier != "local_only":
+            full_text = scrub_secrets(full_text)
+        return full_text
+
+    def _compile_l1(self) -> Path:
+        """Writes briefs/L1_active_state.md cleanly separating Confirmed Facts, Active Hypotheses, Open Watch Loops, and Learning Topics."""
+        full_text = self.render_l1(max_privacy_tier="local_only")
         out_path = self.briefs_dir / "L1_active_state.md"
         out_path.write_text(full_text, encoding="utf-8")
         return out_path
