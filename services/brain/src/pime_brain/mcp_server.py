@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from typing import Any, Literal
 from uuid import UUID
 
@@ -80,13 +81,17 @@ class BrainMcpService:
         self,
         intent_id: str,
         action: str,
+        note: str = "",
         edited_title: str | None = None,
+        snooze_days: int = 30,
     ) -> dict[str, Any]:
         """Provides lifecycle feedback on an intent hypothesis (confirm, snooze, abandon, edit, reject)."""
         updated = self.reflector.apply_intent_feedback(
             intent_id=intent_id,
             action=action,
+            note=note,
             edited_title=edited_title,
+            snooze_days=snooze_days,
         )
         return updated.model_dump()
 
@@ -116,10 +121,11 @@ class BrainMcpService:
 
     def memory_forget(self, scope_type: str, scope_value: str) -> dict[str, Any]:
         """Permanently forgets memories with cascading relational erasure."""
-        st: Literal["memory_id", "domain", "date_range"] = (
-            scope_type if scope_type in ("memory_id", "domain", "date_range") else "domain"
-        )
-        counts = self.forgetter.forget(st, scope_value)
+        if scope_type not in ("memory_id", "domain", "date_range"):
+            raise ValueError(
+                f"Invalid scope_type '{scope_type}'. Must be one of: memory_id, domain, date_range"
+            )
+        counts = self.forgetter.forget(scope_type, scope_value)  # type: ignore[arg-type]
         return {
             "status": "forgotten",
             "scope_type": scope_type,
@@ -131,15 +137,20 @@ class BrainMcpService:
 def create_mcp_server(
     service: BrainMcpService | None = None,
     config: BrainConfig | None = None,
+    *,
+    gateway: ModelGateway | None = None,
+    store: PostgresMemoryStore | None = None,
+    graph: BiTemporalGraphStore | None = None,
 ) -> Any:
     """Creates and configures the MCP server with 6 tools."""
     cfg = config or load_config()
 
     if service is None:
-        st = PostgresMemoryStore(config=cfg)
-        gr = BiTemporalGraphStore(config=cfg)
+        st = store or PostgresMemoryStore(config=cfg)
+        gr = graph or BiTemporalGraphStore(config=cfg)
         bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
-        gw = ModelGateway(config=cfg, test_mode=True)
+        test_mode = os.environ.get("PIME_TEST_MODE", "").lower() in ("1", "true", "yes")
+        gw = gateway or ModelGateway(config=cfg, test_mode=test_mode)
         refl = System2Reflector(
             config=cfg,
             store=st,
@@ -169,6 +180,7 @@ def create_mcp_server(
         )
     else:
         srv = service
+        gw = getattr(service.retriever, "gateway", None)
 
     try:
         from mcp.server.mcpserver import MCPServer
@@ -176,6 +188,10 @@ def create_mcp_server(
     except ImportError:  # pragma: no cover
         from mcp.server.fastmcp import FastMCP
         server = FastMCP("pime-brain")
+
+    # Store references for inspection/testing
+    server._pime_service = srv
+    server._pime_gateway = gw
 
     @server.tool()
     async def memory_retrieve(
@@ -204,10 +220,18 @@ def create_mcp_server(
     async def intent_feedback(
         intent_id: str,
         action: str,
+        note: str = "",
         edited_title: str | None = None,
+        snooze_days: int = 30,
     ) -> dict[str, Any]:
         """Provide user feedback (confirm, snooze, abandon, edit, reject) on an intent hypothesis."""
-        return srv.intent_feedback(intent_id=intent_id, action=action, edited_title=edited_title)
+        return srv.intent_feedback(
+            intent_id=intent_id,
+            action=action,
+            note=note,
+            edited_title=edited_title,
+            snooze_days=snooze_days,
+        )
 
     @server.tool()
     async def open_loop_create(
@@ -236,9 +260,11 @@ def run_stdio(
     server: Any | None = None,
     service: BrainMcpService | None = None,
     config: BrainConfig | None = None,
+    *,
+    gateway: ModelGateway | None = None,
 ) -> None:
     """Runs MCP server over stdio transport."""
-    srv = server or create_mcp_server(service=service, config=config)
+    srv = server or create_mcp_server(service=service, config=config, gateway=gateway)
     if hasattr(srv, "run_stdio_async"):
         asyncio.run(srv.run_stdio_async())
     elif hasattr(srv, "run"):  # pragma: no cover

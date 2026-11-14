@@ -1,6 +1,7 @@
 """Command-line interface for PIME Brain runtime."""
 
 import argparse
+import os
 import sys
 from typing import Any, Sequence
 
@@ -51,6 +52,7 @@ def main(
     argv: Sequence[str] | None = None,
     connection_factory: Any = None,
     graph_client: Any = None,
+    gateway: Any = None,
 ) -> int:
     """CLI main entry point."""
     parser = build_parser()
@@ -61,6 +63,8 @@ def main(
         return 0
 
     cfg = load_config()
+    test_mode = os.environ.get("PIME_TEST_MODE", "").lower() in ("1", "true", "yes")
+    gw = gateway or ModelGateway(config=cfg, test_mode=test_mode)
 
     if args.subcommand == "serve":
         import uvicorn
@@ -74,6 +78,7 @@ def main(
             config=cfg,
             store=st,
             graph=gr,
+            gateway=gw,
             start_scheduler=not args.no_scheduler,
         )
         print(f"Starting PIME Brain server on http://{host}:{port}")
@@ -85,14 +90,13 @@ def main(
             st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
             gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
             bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
-            gw = ModelGateway(config=cfg, test_mode=True)
             refl = System2Reflector(config=cfg, store=st, graph=gr, gateway=gw, brief_compiler=bc)
             retr = HybridRetriever(config=cfg, store=st, graph=gr, gateway=gw, brief_compiler=bc)
             forg = CascadingForgetter(config=cfg, store=st, graph=gr, brief_compiler=bc)
             srv = BrainMcpService(config=cfg, store=st, retriever=retr, reflector=refl, forgetter=forg)
-            run_stdio(service=srv, config=cfg)
+            run_stdio(service=srv, config=cfg, gateway=gw)
         else:
-            run_stdio(config=cfg)
+            run_stdio(config=cfg, gateway=gw)
         return 0
 
     elif args.subcommand == "consolidate":
@@ -100,7 +104,6 @@ def main(
         st.ensure_schema()
         gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
         bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
-        gw = ModelGateway(config=cfg, test_mode=True)
         refl = System2Reflector(
             config=cfg,
             store=st,
@@ -118,7 +121,6 @@ def main(
         st.ensure_schema()
         gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
         bc = BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
-        gw = ModelGateway(config=cfg, test_mode=True)
         retr = HybridRetriever(
             config=cfg,
             store=st,

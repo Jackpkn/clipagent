@@ -75,6 +75,7 @@ class NotificationAckRequest(BaseModel):
 
 class IntentFeedbackRequest(BaseModel):
     action: str
+    note: str | None = None
     edited_title: str | None = None
     snooze_days: int = 30
 
@@ -105,6 +106,7 @@ def create_app(
     config: BrainConfig | None = None,
     store: PostgresMemoryStore | None = None,
     graph: BiTemporalGraphStore | None = None,
+    gateway: ModelGateway | None = None,
     brief_compiler: BriefCompiler | None = None,
     reflector: System2Reflector | None = None,
     retriever: HybridRetriever | None = None,
@@ -127,7 +129,8 @@ def create_app(
     st = store or PostgresMemoryStore(config=cfg)
     gr = graph or BiTemporalGraphStore(config=cfg)
     bc = brief_compiler or BriefCompiler(pime_dir=cfg.pime_dir, store=st, graph=gr)
-    gw = ModelGateway(config=cfg, test_mode=True)
+    test_mode = os.environ.get("PIME_TEST_MODE", "").lower() in ("1", "true", "yes")
+    gw = gateway or ModelGateway(config=cfg, test_mode=test_mode)
     refl = reflector or System2Reflector(
         config=cfg,
         store=st,
@@ -190,6 +193,14 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.state.gateway = gw
+    app.state.store = st
+    app.state.graph = gr
+    app.state.reflector = refl
+    app.state.retriever = retr
+    app.state.watcher = wat
+    app.state.policy = pol
+    app.state.forgetter = forg
 
     def verify_bearer_auth(request: Request) -> None:
         """Enforces valid Bearer token authentication on protected endpoints."""
@@ -311,6 +322,7 @@ def create_app(
         return refl.apply_intent_feedback(
             intent_id=intent_id,
             action=req.action,
+            note=req.note or "",
             edited_title=req.edited_title,
             snooze_days=req.snooze_days,
         )

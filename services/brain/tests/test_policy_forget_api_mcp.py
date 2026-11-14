@@ -476,6 +476,7 @@ def api_client(test_setup: dict[str, Any]):
         config=test_setup["config"],
         store=test_setup["store"],
         graph=test_setup["graph"],
+        gateway=test_setup["gateway"],
         brief_compiler=test_setup["compiler"],
         reflector=test_setup["reflector"],
         retriever=test_setup["retriever"],
@@ -600,6 +601,55 @@ def test_fastapi_http_endpoints_round_trip(api_client: tuple[TestClient, str, di
     assert resp.status_code == 200
     assert "draft_path" in resp.json()
 
+    # 7b. Intent hypotheses feedback (edit with edited_title + snooze with snooze_days + confirm)
+    test_intent = IntentHypothesis(
+        title="Original Intent",
+        latent_goal="Initial goal text",
+        privacy_tier="local_only",
+        status="emerging",
+        confidence=0.5,
+    )
+    store.upsert_intent_hypothesis(test_intent)
+
+    # Edit action with edited_title and note
+    resp = client.post(
+        f"/v1/intents/{test_intent.id}/feedback",
+        json={"action": "edit", "edited_title": "Updated Intent Title", "note": "Updated goal text"},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["title"] == "Updated Intent Title"
+    stored_intent = store.get_intent_hypothesis(test_intent.id)
+    assert stored_intent is not None
+    assert stored_intent.title == "Updated Intent Title"
+    assert stored_intent.latent_goal == "Updated goal text"
+
+    # Snooze action with snooze_days
+    resp = client.post(
+        f"/v1/intents/{test_intent.id}/feedback",
+        json={"action": "snooze", "snooze_days": 14},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "dormant"
+    stored_intent = store.get_intent_hypothesis(test_intent.id)
+    assert stored_intent is not None
+    assert stored_intent.status == "dormant"
+    assert stored_intent.reassessment_date is not None
+
+    # Confirm action
+    resp = client.post(
+        f"/v1/intents/{test_intent.id}/feedback",
+        json={"action": "confirm"},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "confirmed"
+    stored_intent = store.get_intent_hypothesis(test_intent.id)
+    assert stored_intent is not None
+    assert stored_intent.status == "confirmed"
+    assert stored_intent.confidence >= 0.9
+
     # 8. Notifications list and ack
     notif = store.insert_notification(
         NotificationOut(
@@ -688,9 +738,26 @@ async def test_mcp_service_and_tools_invocation(test_setup: dict[str, Any]):
     intents_res = service.intent_inspect()
     assert isinstance(intents_res, list)
 
+    # Intent feedback via Python service (edit with edited_title)
+    mcp_intent = store.upsert_intent_hypothesis(
+        IntentHypothesis(title="Rust Async", latent_goal="Learn async Rust", status="emerging")
+    )
+    fb_res = service.intent_feedback(str(mcp_intent.id), action="edit", edited_title="Rust Concurrency")
+    assert fb_res["title"] == "Rust Concurrency"
+    persisted_mcp_intent = store.get_intent_hypothesis(mcp_intent.id)
+    assert persisted_mcp_intent is not None
+    assert persisted_mcp_intent.title == "Rust Concurrency"
+
     # Forget domain
     forget_res = service.memory_forget("domain", "rust-lang.org")
     assert forget_res["status"] == "forgotten"
+
+    # Fail-closed invalid scope_type in memory_forget
+    with pytest.raises(ValueError, match="Invalid scope_type"):
+        service.memory_forget("user", "bob")
+
+    with pytest.raises(ValueError, match="Invalid scope_type"):
+        service.memory_forget("notes", "my notes")
 
     # 2. MCPServer wiring & tool execution via mcp server API
     server = create_mcp_server(service=service, config=test_setup["config"])
@@ -710,6 +777,28 @@ async def test_mcp_service_and_tools_invocation(test_setup: dict[str, Any]):
     res = await server.call_tool("memory_retrieve", {"query": "python"})
     assert not res.is_error
     assert len(res.content) > 0
+
+    # Invoke intent_feedback through MCPServer.call_tool with edited_title
+    res_fb = await server.call_tool(
+        "intent_feedback",
+        {
+            "intent_id": str(mcp_intent.id),
+            "action": "edit",
+            "edited_title": "Rust Concurrency Mastered",
+        },
+    )
+    assert not res_fb.is_error
+    persisted_tool_intent = store.get_intent_hypothesis(mcp_intent.id)
+    assert persisted_tool_intent is not None
+    assert persisted_tool_intent.title == "Rust Concurrency Mastered"
+
+    # Invoke memory_forget with invalid scope_type through MCPServer.call_tool
+    with pytest.raises(Exception) as exc_info:
+        await server.call_tool(
+            "memory_forget",
+            {"scope_type": "invalid_scope", "scope_value": "foo"},
+        )
+    assert isinstance(exc_info.value.__cause__, ValueError) or "Invalid scope_type" in str(exc_info.value)
 
 
 # ============================================================================
@@ -731,12 +820,32 @@ def test_cli_subcommands(test_setup: dict[str, Any], monkeypatch: pytest.MonkeyP
     # Test consolidate
     factory = test_setup["store"]._connection_factory
     g_client = test_setup["graph"].graph
-    exit_code = main(["consolidate"], connection_factory=factory, graph_client=g_client)
+    gw = test_setup["gateway"]
+    exit_code = main(["consolidate"], connection_factory=factory, graph_client=g_client, gateway=gw)
     assert exit_code == 0
 
     # Test watch-once
-    exit_code = main(["watch-once"], connection_factory=factory, graph_client=g_client)
+    exit_code = main(["watch-once"], connection_factory=factory, graph_client=g_client, gateway=gw)
     assert exit_code == 0
+
+
+def test_production_factory_defaults_test_mode_is_false(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verifies create_app and create_mcp_server default to test_mode=False in production."""
+    from pime_brain.api import create_app
+    from pime_brain.mcp_server import create_mcp_server
+
+    monkeypatch.delenv("PIME_TEST_MODE", raising=False)
+    cfg = load_config(tmp_path)
+    store = PostgresMemoryStore(config=cfg, connection_factory=create_in_memory_connection_factory())
+    graph = BiTemporalGraphStore(graph=create_in_memory_graph("defaults_test"))
+
+    # create_app without injected gateway defaults test_mode to False
+    app = create_app(config=cfg, store=store, graph=graph)
+    assert app.state.gateway.test_mode is False
+
+    # create_mcp_server without injected gateway/service defaults test_mode to False
+    server = create_mcp_server(config=cfg, store=store, graph=graph)
+    assert server._pime_gateway.test_mode is False
 
 
 # ============================================================================

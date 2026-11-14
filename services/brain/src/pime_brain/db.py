@@ -995,6 +995,7 @@ class PostgresMemoryStore:
         *,
         status: str | None = None,
         next_check_at: datetime | None = None,
+        quiet_cooldown_until: datetime | None = None,
     ) -> int:
         """Cancels or snoozes all open loops linked to an intent hypothesis."""
         set_clauses: list[str] = ["updated_at = NOW()"]
@@ -1008,6 +1009,10 @@ class PostgresMemoryStore:
             set_clauses.append("next_check_at = %s")
             params.append(next_check_at)
 
+        if quiet_cooldown_until is not None:
+            set_clauses.append("quiet_cooldown_until = %s")
+            params.append(quiet_cooldown_until)
+
         params.append(str(intent_id))
         sql = f"""
         UPDATE open_loops
@@ -1019,6 +1024,8 @@ class PostgresMemoryStore:
             with conn.cursor() as cur:
                 cur.execute(sql, tuple(params))
                 return cur.rowcount
+
+    update_intent_hypothesis = upsert_intent_hypothesis
 
     # ========================================================================
     # Task 7 Domain CRUD: Notifications
@@ -2919,12 +2926,16 @@ class _InMemoryCursor:
             updated_count = 0
             for loop in self.state.open_loops.values():
                 if loop["intent_id"] and str(loop["intent_id"]) == target_intent_id:
+                    param_idx = 0
                     if "status = %s" in q:
-                        # status is first param
-                        loop["status"] = params[0]
+                        loop["status"] = params[param_idx]
+                        param_idx += 1
                     if "next_check_at = %s" in q:
-                        next_chk_idx = 1 if "status = %s" in q else 0
-                        loop["next_check_at"] = params[next_chk_idx]
+                        loop["next_check_at"] = params[param_idx]
+                        param_idx += 1
+                    if "quiet_cooldown_until = %s" in q:
+                        loop["quiet_cooldown_until"] = params[param_idx]
+                        param_idx += 1
                     loop["updated_at"] = datetime.now(timezone.utc)
                     updated_count += 1
             self.results = []

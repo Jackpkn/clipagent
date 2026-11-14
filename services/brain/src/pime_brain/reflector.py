@@ -584,15 +584,19 @@ class System2Reflector:
         action: str,
         note: str = "",
         now: datetime | None = None,
+        *,
+        edited_title: str | None = None,
+        snooze_days: int = 30,
     ) -> IntentHypothesis:
-        """Applies explicit user feedback from HUD / CLI to an IntentHypothesis.
+        """Applies explicit user feedback from HUD / CLI / MCP to an IntentHypothesis.
 
         Supported actions:
         - confirm: status -> 'confirmed', confidence -> max(conf, 0.9)
         - reject: status -> 'rejected', cancels linked open_loops
-        - snooze: status -> 'dormant', reassessment_date -> now + 30d, snoozes linked open_loops
+        - snooze: status -> 'dormant', reassessment_date -> now + snooze_days, snoozes linked open_loops
         - complete: status -> 'completed', completes linked open_loops
         - abandon: status -> 'abandoned'
+        - edit: updates title (if provided), latent_goal/user_feedback_note (if note provided)
         """
         intent = self.store.get_intent_hypothesis(intent_id)
         if intent is None:
@@ -609,16 +613,23 @@ class System2Reflector:
             self.store.cancel_or_snooze_loops_for_intent(intent.id, status="cancelled")
         elif normalized_action == "snooze":
             intent.status = "dormant"
-            intent.reassessment_date = feedback_now + timedelta(days=30)
+            snooze_delta = timedelta(days=snooze_days)
+            intent.reassessment_date = feedback_now + snooze_delta
             self.store.cancel_or_snooze_loops_for_intent(
                 intent.id,
-                next_check_at=feedback_now + timedelta(days=30),
+                next_check_at=feedback_now + snooze_delta,
+                quiet_cooldown_until=feedback_now + snooze_delta,
             )
         elif normalized_action == "complete":
             intent.status = "completed"
             self.store.cancel_or_snooze_loops_for_intent(intent.id, status="completed")
         elif normalized_action == "abandon":
             intent.status = "abandoned"
+        elif normalized_action == "edit":
+            if edited_title and edited_title.strip():
+                intent.title = edited_title.strip()
+            if note and note.strip():
+                intent.latent_goal = note.strip()
         else:
             raise ValueError(f"Unknown action: {action!r}")
 
