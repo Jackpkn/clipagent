@@ -24,6 +24,7 @@ from pime_brain.models import (
     EventRecord,
     IntentHypothesis,
     MemoryRecord,
+    NotificationOut,
     OpenLoop,
     WorldClaim,
 )
@@ -607,9 +608,13 @@ class PostgresMemoryStore:
         query_embedding: list[float] | None = None,
         *,
         limit: int = 10,
+        top_k: int | None = None,
         as_of: datetime | None = None,
+        max_privacy_tier: str | None = None,
     ) -> list[WorldClaim]:
         """Searches world claims via vector similarity and/or full-text search."""
+        if top_k is not None:
+            limit = top_k
         results: list[WorldClaim] = []
         seen_ids: set[UUID] = set()
 
@@ -910,6 +915,78 @@ class PostgresMemoryStore:
                 rows = cur.fetchall()
                 return [self._row_to_open_loop(row) for row in rows]
 
+    def insert_open_loop(self, open_loop: OpenLoop) -> OpenLoop:
+        """Alias for upsert_open_loop."""
+        return self.upsert_open_loop(open_loop)
+
+    def get_open_loop(self, open_loop_id: UUID | str) -> OpenLoop | None:
+        """Retrieves a single OpenLoop by ID."""
+        sql = """
+        SELECT id, intent_id, watch_type, sanitized_query_or_url, match_criteria,
+               cadence_hours, last_checked_at, next_check_at, last_content_hash,
+               quiet_cooldown_until, status
+        FROM open_loops
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (str(open_loop_id),))
+                row = cur.fetchone()
+                return self._row_to_open_loop(row) if row else None
+
+    def list_due_open_loops(self, now: datetime | None = None) -> list[OpenLoop]:
+        """Lists active open loops whose next_check_at <= now."""
+        cutoff = now or datetime.now(timezone.utc)
+        sql = """
+        SELECT id, intent_id, watch_type, sanitized_query_or_url, match_criteria,
+               cadence_hours, last_checked_at, next_check_at, last_content_hash,
+               quiet_cooldown_until, status
+        FROM open_loops
+        WHERE status = 'active' AND next_check_at <= %s
+        ORDER BY next_check_at ASC;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (cutoff,))
+                rows = cur.fetchall()
+                return [self._row_to_open_loop(row) for row in rows]
+
+    def update_open_loop_watch_state(
+        self,
+        open_loop_id: UUID | str,
+        *,
+        last_checked_at: datetime,
+        next_check_at: datetime,
+        last_content_hash: str | None = None,
+        quiet_cooldown_until: datetime | None = None,
+        status: str | None = None,
+    ) -> None:
+        """Updates check timestamps, content hash, and status of an OpenLoop."""
+        set_clauses = [
+            "last_checked_at = %s",
+            "next_check_at = %s",
+            "updated_at = NOW()",
+        ]
+        params: list[Any] = [last_checked_at, next_check_at]
+        if last_content_hash is not None:
+            set_clauses.append("last_content_hash = %s")
+            params.append(last_content_hash)
+        if quiet_cooldown_until is not None:
+            set_clauses.append("quiet_cooldown_until = %s")
+            params.append(quiet_cooldown_until)
+        if status is not None:
+            set_clauses.append("status = %s")
+            params.append(status)
+        params.append(str(open_loop_id))
+        sql = f"""
+        UPDATE open_loops
+        SET {', '.join(set_clauses)}
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+
     def cancel_or_snooze_loops_for_intent(
         self,
         intent_id: UUID | str,
@@ -940,6 +1017,125 @@ class PostgresMemoryStore:
             with conn.cursor() as cur:
                 cur.execute(sql, tuple(params))
                 return cur.rowcount
+
+    # ========================================================================
+    # Task 7 Domain CRUD: Notifications
+    # ========================================================================
+
+    def insert_notification(self, notification: NotificationOut) -> NotificationOut:
+        """Inserts or updates a Notification record."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                evidence_json = (
+                    Jsonb(notification.evidence_urls)
+                    if Jsonb is not None
+                    else json.dumps(notification.evidence_urls)
+                )
+                cur.execute(
+                    """
+                    INSERT INTO notifications (
+                        id, open_loop_id, intent_id, title, summary,
+                        evidence_urls, status, created_at, acted_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO UPDATE SET
+                        open_loop_id = EXCLUDED.open_loop_id,
+                        intent_id = EXCLUDED.intent_id,
+                        title = EXCLUDED.title,
+                        summary = EXCLUDED.summary,
+                        evidence_urls = EXCLUDED.evidence_urls,
+                        status = EXCLUDED.status,
+                        acted_at = EXCLUDED.acted_at;
+                    """,
+                    (
+                        str(notification.id),
+                        str(notification.open_loop_id) if notification.open_loop_id else None,
+                        str(notification.intent_id) if notification.intent_id else None,
+                        notification.title,
+                        notification.summary,
+                        evidence_json,
+                        notification.status,
+                        notification.created_at,
+                        notification.acted_at,
+                    ),
+                )
+        return notification
+
+    def get_notification(self, notification_id: UUID | str) -> NotificationOut | None:
+        """Retrieves a single Notification by ID."""
+        sql = """
+        SELECT id, open_loop_id, intent_id, title, summary,
+               evidence_urls, status, created_at, acted_at
+        FROM notifications
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (str(notification_id),))
+                row = cur.fetchone()
+                return self._row_to_notification(row) if row else None
+
+    def list_recent_notifications(
+        self,
+        since: datetime | None = None,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[NotificationOut]:
+        """Lists recent notifications ordered by created_at DESC."""
+        query = [
+            """
+            SELECT id, open_loop_id, intent_id, title, summary,
+                   evidence_urls, status, created_at, acted_at
+            FROM notifications
+            """
+        ]
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("created_at >= %s")
+            params.append(since)
+        if status is not None:
+            clauses.append("status = %s")
+            params.append(status)
+        if clauses:
+            query.append("WHERE " + " AND ".join(clauses))
+        query.append("ORDER BY created_at DESC LIMIT %s;")
+        params.append(limit)
+        sql = " ".join(query)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+                return [self._row_to_notification(row) for row in rows]
+
+    def count_unprompted_notifications_since(self, since: datetime) -> int:
+        """Counts unprompted watch notifications created since the given timestamp."""
+        sql = """
+        SELECT COUNT(*)
+        FROM notifications
+        WHERE created_at >= %s AND open_loop_id IS NOT NULL;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (since,))
+                row = cur.fetchone()
+                return int(row[0]) if row and row[0] is not None else 0
+
+    def mark_notification_read(
+        self,
+        notification_id: UUID | str,
+        status: str = "confirmed",
+    ) -> None:
+        """Updates status and acted_at timestamp on a notification."""
+        sql = """
+        UPDATE notifications
+        SET status = %s, acted_at = NOW()
+        WHERE id = %s;
+        """
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (status, str(notification_id)))
 
     # ========================================================================
     # Task 5 Domain CRUD: Learning Topics
@@ -1297,6 +1493,42 @@ class PostgresMemoryStore:
             embedding_model=r_embedding_model or "nomic-embed-text",
         )
 
+    def _row_to_notification(self, row: tuple[Any, ...]) -> NotificationOut:
+        """Converts raw DB row into NotificationOut domain model."""
+        (
+            notif_id,
+            open_loop_id,
+            intent_id,
+            title,
+            summary,
+            evidence_urls_raw,
+            status,
+            created_at,
+            acted_at,
+        ) = row
+
+        if isinstance(evidence_urls_raw, str):
+            try:
+                evidence_urls = json.loads(evidence_urls_raw)
+            except Exception:
+                evidence_urls = []
+        elif isinstance(evidence_urls_raw, list):
+            evidence_urls = evidence_urls_raw
+        else:
+            evidence_urls = []
+
+        return NotificationOut(
+            id=UUID(str(notif_id)),
+            open_loop_id=UUID(str(open_loop_id)) if open_loop_id else None,
+            intent_id=UUID(str(intent_id)) if intent_id else None,
+            title=str(title),
+            summary=str(summary),
+            evidence_urls=evidence_urls,
+            status=status,
+            created_at=created_at,
+            acted_at=acted_at,
+        )
+
 
 def _calc_cosine_similarity(v1: list[float] | None, v2: list[float] | None) -> float:
     """Calculates cosine similarity between two float vectors."""
@@ -1331,6 +1563,15 @@ def _dt_le(a: datetime | None, b: datetime | None) -> bool:
     return a_norm <= b_norm
 
 
+def _dt_ge(a: datetime | None, b: datetime | None) -> bool:
+    """Safe comparison ensuring naive and aware datetimes are compared in UTC (>=)."""
+    if a is None or b is None:
+        return True
+    a_norm = a if a.tzinfo is not None else a.replace(tzinfo=timezone.utc)
+    b_norm = b if b.tzinfo is not None else b.replace(tzinfo=timezone.utc)
+    return a_norm >= b_norm
+
+
 # ============================================================================
 # In-Memory Database Double for Hermetic Unit Testing
 # ============================================================================
@@ -1351,6 +1592,8 @@ class _InMemoryDatabaseState:
         self.learning_topics: dict[str, dict[str, Any]] = {}
         self.world_claims: dict[str, dict[str, Any]] = {}
         self.claim_evidence: list[dict[str, Any]] = []
+        self.notifications: dict[str, dict[str, Any]] = {}
+        self.action_proposals: dict[str, dict[str, Any]] = {}
         self.schema_ensured: bool = False
 
 
@@ -1937,12 +2180,23 @@ class _InMemoryCursor:
 
         # 16. SELECT FROM open_loops
         if "FROM open_loops" in q:
-            status_filter = params[0] if "WHERE status = %s" in q else None
-            matching = [
-                l
-                for l in self.state.open_loops.values()
-                if status_filter is None or l["status"] == status_filter
-            ]
+            if "WHERE id = %s" in q:
+                target_id = str(params[0])
+                matching = [self.state.open_loops[target_id]] if target_id in self.state.open_loops else []
+            elif "WHERE status = 'active' AND next_check_at <= %s" in q:
+                cutoff = params[0]
+                matching = [
+                    l
+                    for l in self.state.open_loops.values()
+                    if l["status"] == "active" and _dt_le(l["next_check_at"], cutoff)
+                ]
+            else:
+                status_filter = params[0] if "WHERE status = %s" in q else None
+                matching = [
+                    l
+                    for l in self.state.open_loops.values()
+                    if status_filter is None or l["status"] == status_filter
+                ]
             matching.sort(key=lambda x: x["next_check_at"])
             self.results = [
                 (
@@ -1963,7 +2217,31 @@ class _InMemoryCursor:
             self.rowcount = len(self.results)
             return
 
-        # 17. UPDATE open_loops ... WHERE intent_id = %s
+        # 17. UPDATE open_loops ... WHERE id = %s
+        if "UPDATE open_loops" in q and "WHERE id = %s" in q:
+            target_id = str(params[-1])
+            if target_id in self.state.open_loops:
+                loop = self.state.open_loops[target_id]
+                loop["last_checked_at"] = params[0]
+                loop["next_check_at"] = params[1]
+                idx = 2
+                if "last_content_hash = %s" in q:
+                    loop["last_content_hash"] = params[idx]
+                    idx += 1
+                if "quiet_cooldown_until = %s" in q:
+                    loop["quiet_cooldown_until"] = params[idx]
+                    idx += 1
+                if "status = %s" in q:
+                    loop["status"] = params[idx]
+                    idx += 1
+                loop["updated_at"] = datetime.now(timezone.utc)
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+            self.results = []
+            return
+
+        # 17b. UPDATE open_loops ... WHERE intent_id = %s
         if "UPDATE open_loops" in q and "WHERE intent_id = %s" in q:
             target_intent_id = str(params[-1])
             updated_count = 0
@@ -2218,6 +2496,111 @@ class _InMemoryCursor:
             self.rowcount = len(self.results)
             return
 
+        # 23. INSERT INTO notifications
+        if "INSERT INTO notifications" in q:
+            (
+                n_id,
+                n_open_loop_id,
+                n_intent_id,
+                n_title,
+                n_summary,
+                n_evidence,
+                n_status,
+                n_created_at,
+                n_acted_at,
+            ) = params
+            n_id_str = str(n_id)
+            if isinstance(n_evidence, str):
+                try:
+                    ev_list = json.loads(n_evidence)
+                except Exception:
+                    ev_list = []
+            elif isinstance(n_evidence, list):
+                ev_list = n_evidence
+            elif hasattr(n_evidence, "adapted"):
+                ev_list = n_evidence.adapted
+            else:
+                ev_list = []
+
+            now_val = datetime.now(timezone.utc)
+            self.state.notifications[n_id_str] = {
+                "id": UUID(n_id_str),
+                "open_loop_id": UUID(str(n_open_loop_id)) if n_open_loop_id else None,
+                "intent_id": UUID(str(n_intent_id)) if n_intent_id else None,
+                "title": n_title,
+                "summary": n_summary,
+                "evidence_urls": ev_list,
+                "status": n_status,
+                "created_at": n_created_at or now_val,
+                "acted_at": n_acted_at,
+            }
+            self.results = []
+            self.rowcount = 1
+            return
+
+        # 24. SELECT COUNT(*) FROM notifications
+        if "COUNT(*)" in q and "FROM notifications" in q:
+            if "WHERE created_at >= %s AND open_loop_id IS NOT NULL" in q:
+                since = params[0]
+                count = sum(
+                    1
+                    for n in self.state.notifications.values()
+                    if n["open_loop_id"] is not None and _dt_ge(n["created_at"], since)
+                )
+            elif "WHERE created_at >= %s" in q:
+                since = params[0]
+                count = sum(
+                    1
+                    for n in self.state.notifications.values()
+                    if _dt_ge(n["created_at"], since)
+                )
+            else:
+                count = len(self.state.notifications)
+            self.results = [(count,)]
+            self.rowcount = 1
+            return
+
+        # 25. SELECT FROM notifications
+        if "FROM notifications" in q:
+            if "WHERE id = %s" in q:
+                target_id = str(params[0])
+                matching = [self.state.notifications[target_id]] if target_id in self.state.notifications else []
+            else:
+                matching = list(self.state.notifications.values())
+                if "created_at >= %s" in q:
+                    since = params[0]
+                    matching = [n for n in matching if _dt_ge(n["created_at"], since)]
+                if "status = %s" in q:
+                    status_idx = 1 if "created_at >= %s" in q else 0
+                    stat = params[status_idx]
+                    matching = [n for n in matching if n["status"] == stat]
+                limit = params[-1] if (params and isinstance(params[-1], int)) else 50
+                matching.sort(key=lambda x: x["created_at"], reverse=True)
+                matching = matching[:limit]
+
+            self.results = [self._notification_to_tuple(n) for n in matching]
+            self.rowcount = len(self.results)
+            return
+
+        # 26. UPDATE notifications
+        if "UPDATE notifications" in q and "WHERE id = %s" in q:
+            stat = params[0]
+            target_id = str(params[1])
+            if target_id in self.state.notifications:
+                self.state.notifications[target_id]["status"] = stat
+                self.state.notifications[target_id]["acted_at"] = datetime.now(timezone.utc)
+                self.rowcount = 1
+            else:
+                self.rowcount = 0
+            self.results = []
+            return
+
+        # 27. SELECT COUNT(*) FROM action_proposals
+        if "COUNT(*)" in q and "FROM action_proposals" in q:
+            self.results = [(len(self.state.action_proposals),)]
+            self.rowcount = 1
+            return
+
         # Fallback for unrecognized queries
         self.results = []
         self.rowcount = 0
@@ -2249,6 +2632,19 @@ class _InMemoryCursor:
             t["last_practiced_at"],
             t["created_at"],
             t["updated_at"],
+        )
+
+    def _notification_to_tuple(self, n: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            n["id"],
+            n["open_loop_id"],
+            n["intent_id"],
+            n["title"],
+            n["summary"],
+            n["evidence_urls"],
+            n["status"],
+            n["created_at"],
+            n["acted_at"],
         )
 
 

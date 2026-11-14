@@ -31,6 +31,11 @@ class BrainConfig:
     quietness_window_days: int = 7
 
     @property
+    def pime_home(self) -> Path:
+        """Returns root ~/.pime directory path."""
+        return self.pime_dir
+
+    @property
     def postgres_dsn(self) -> str:
         """Returns standard PostgreSQL connection URI."""
         return (

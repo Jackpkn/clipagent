@@ -35,6 +35,11 @@ from pime_brain.scrubber import (
     scrub_payload,
     scrub_secrets,
 )
+from pime_brain.watcher import OpenLoopWatcher
+from pime_brain.web_fetch import (
+    fetch_sanitized_web_results,
+    is_safe_public_url,
+)
 
 __version__ = "0.1.0"
 
@@ -67,4 +72,7 @@ __all__ = [
     "resolve_privacy_tier",
     "scrub_payload",
     "scrub_secrets",
+    "OpenLoopWatcher",
+    "fetch_sanitized_web_results",
+    "is_safe_public_url",
 ]
