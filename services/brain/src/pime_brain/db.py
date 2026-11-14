@@ -1732,15 +1732,15 @@ class PostgresMemoryStore:
 
                 # --- Execute Deletions ---
                 del_counts: dict[str, int] = {
-                    "events": len(deleted_event_ids),
-                    "memories": len(target_memory_ids),
+                    "events": 0,
+                    "memories": 0,
                     "memory_evidence": 0,
-                    "world_claims": len(target_claim_ids),
+                    "world_claims": 0,
                     "claim_evidence": 0,
-                    "intent_hypotheses": len(target_intent_ids),
-                    "open_loops": len(target_loop_ids),
-                    "notifications": len(target_notif_ids),
-                    "learning_topics": len(target_topic_slugs),
+                    "intent_hypotheses": 0,
+                    "open_loops": 0,
+                    "notifications": 0,
+                    "learning_topics": 0,
                 }
 
                 # Delete notifications
@@ -1749,6 +1749,7 @@ class PostgresMemoryStore:
                         "DELETE FROM notifications WHERE id::text = ANY(%s);",
                         (target_notif_ids,),
                     )
+                    del_counts["notifications"] = cur.rowcount
 
                 # Delete open loops
                 if target_loop_ids:
@@ -1756,6 +1757,7 @@ class PostgresMemoryStore:
                         "DELETE FROM open_loops WHERE id::text = ANY(%s);",
                         (target_loop_ids,),
                     )
+                    del_counts["open_loops"] = cur.rowcount
 
                 # Delete intent hypotheses
                 if target_intent_ids:
@@ -1763,6 +1765,7 @@ class PostgresMemoryStore:
                         "DELETE FROM intent_hypotheses WHERE id::text = ANY(%s);",
                         (target_intent_ids,),
                     )
+                    del_counts["intent_hypotheses"] = cur.rowcount
 
                 # Delete claim evidence and world claims
                 if target_claim_ids or deleted_event_ids:
@@ -1780,6 +1783,7 @@ class PostgresMemoryStore:
                         "DELETE FROM world_claims WHERE id::text = ANY(%s);",
                         (target_claim_ids,),
                     )
+                    del_counts["world_claims"] = cur.rowcount
 
                 # Delete memory evidence and memories
                 if target_memory_ids or deleted_event_ids:
@@ -1797,6 +1801,7 @@ class PostgresMemoryStore:
                         "DELETE FROM memories WHERE id::text = ANY(%s);",
                         (target_memory_ids,),
                     )
+                    del_counts["memories"] = cur.rowcount
 
                 # Delete learning topics
                 if target_topic_slugs:
@@ -1804,6 +1809,7 @@ class PostgresMemoryStore:
                         "DELETE FROM learning_topics WHERE topic_slug = ANY(%s);",
                         (target_topic_slugs,),
                     )
+                    del_counts["learning_topics"] = cur.rowcount
 
                 # Delete events
                 if deleted_event_ids:
@@ -1811,6 +1817,7 @@ class PostgresMemoryStore:
                         "DELETE FROM events WHERE id::text = ANY(%s);",
                         (deleted_event_ids,),
                     )
+                    del_counts["events"] = cur.rowcount
 
                 return (deleted_event_ids, del_counts)
 

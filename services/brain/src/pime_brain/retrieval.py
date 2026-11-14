@@ -203,8 +203,13 @@ class HybridRetriever:
             it_tokens = set(re.findall(r"\b[\w\-]+\b", it_text))
             overlap = len(meaningful_tokens & it_tokens)
             entity_boost = sum(1 for e in it.related_entities if e.lower() in seed_slugs)
-            score = (1.0 + overlap + 2.0 * entity_boost) * float(it.confidence)
-            matched_intents.append((it, score))
+            if meaningful_tokens:
+                if overlap > 0 or entity_boost > 0:
+                    score = (overlap + 2.0 * entity_boost) * float(it.confidence)
+                    matched_intents.append((it, score))
+            else:
+                score = float(it.confidence)
+                matched_intents.append((it, score))
 
         matched_intents.sort(key=lambda x: (x[1], x[0].last_observed_at), reverse=True)
         active_hypotheses = [

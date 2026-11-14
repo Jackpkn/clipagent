@@ -774,6 +774,28 @@ def test_apply_intent_feedback_lifecycle_actions(
     m2 = [l for l in loops2 if l.id == loop2.id][0]
     assert m2.status == "completed"
 
+    # 5. Action: abandon cancels linked open loops
+    intent3 = mem_store.upsert_intent_hypothesis(
+        IntentHypothesis(
+            title="Abandoned Research",
+            latent_goal="Some old idea",
+            status="active",
+        )
+    )
+    loop3 = mem_store.upsert_open_loop(
+        OpenLoop(
+            intent_id=intent3.id,
+            watch_type="web_search",
+            sanitized_query_or_url="Old idea updates",
+            status="active",
+        )
+    )
+    abandoned = reflector.apply_intent_feedback(intent3.id, action="abandon")
+    assert abandoned.status == "abandoned"
+    loops3 = mem_store.list_open_loops()
+    m3 = [l for l in loops3 if l.id == loop3.id][0]
+    assert m3.status == "cancelled"
+
 
 def test_apply_intent_feedback_unknown_action_or_id_raises(
     tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore, test_gateway: ModelGateway

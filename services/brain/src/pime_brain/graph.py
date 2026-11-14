@@ -680,19 +680,33 @@ class BiTemporalGraphStore:
             name_lower = name.lower()
             alias_lowers = [a.lower() for a in aliases]
 
+            name_words = set(re.findall(r"\b[\w\-]+\b", name_lower))
+            alias_words: set[str] = set()
+            for a in alias_lowers:
+                alias_words.update(re.findall(r"\b[\w\-]+\b", a))
+            slug_parts = set(re.split(r"[\-_\s]+", slug_lower))
+
             for tok in cleaned_tokens:
-                if (
-                    tok == slug_lower
-                    or tok in slug_lower
-                    or tok == name_lower
-                    or tok in name_lower.split()
-                    or tok in name_lower
-                    or any(tok == a or tok in a.split() or tok in a for a in alias_lowers)
-                ):
+                # 1. Exact match against slug or any alias
+                if tok == slug_lower or tok in alias_lowers:
                     if slug not in seen:
                         seen.add(slug)
                         matched.append(slug)
                     break
+
+                # 2. Bounded match for tokens >= 3 chars (prevents short stopword false positives)
+                if len(tok) >= 3:
+                    if (
+                        tok == name_lower
+                        or tok in name_words
+                        or tok in alias_words
+                        or tok in slug_parts
+                        or (len(tok) >= 4 and (tok in slug_lower or any(tok in a for a in alias_lowers)))
+                    ):
+                        if slug not in seen:
+                            seen.add(slug)
+                            matched.append(slug)
+                        break
 
         return matched
 

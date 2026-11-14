@@ -158,6 +158,8 @@ def test_policy_engine_allow_ask_deny_rules(mem_store: PostgresMemoryStore):
     assert engine.classify("file_write", source_trusted=True, target_scope="~/.ssh/id_rsa") == "DENY"
     assert engine.classify("file_write", source_trusted=True, target_scope=".env") == "DENY"
     assert engine.classify("file_read", source_trusted=True, target_scope="brain.token") == "DENY"
+    assert engine.classify("rm -rf /", source_trusted=True, target_scope="") == "DENY"
+    assert engine.classify("cat /etc/shadow", source_trusted=True, target_scope="") == "DENY"
 
     # Untrusted source (e.g. web scraped injection attempt) -> ALWAYS DENY for side effects
     assert engine.classify("send_email", source_trusted=False) == "DENY"
@@ -452,6 +454,11 @@ def test_cascading_forget_memory_id_scope(test_setup: dict[str, Any]):
     assert counts["memories"] == 1
     assert store.count_memories() == 0
 
+    # Deleting a non-existent memory UUID reports memories: 0 cleanly
+    non_existent_id = str(uuid4())
+    counts_non_existent = forgetter.forget("memory_id", non_existent_id)
+    assert counts_non_existent["memories"] == 0
+
 
 # ============================================================================
 # 4. FastAPI Server HTTP Round-Trip Tests (TestClient)
@@ -689,6 +696,61 @@ def test_fastapi_http_endpoints_round_trip(api_client: tuple[TestClient, str, di
     assert del_data["status"] == "forgotten"
     assert del_data["scope_value"] == "temp-domain.com"
     assert del_data["deleted_counts"]["events"] >= 1
+
+
+def test_fastapi_http_error_status_code_mappings(api_client: tuple[TestClient, str, dict[str, Any]]):
+    """Verifies HTTP status codes: 400, 404, and 422 on invalid/missing inputs across API endpoints."""
+    client, token, _ = api_client
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. POST /v1/events error mapping (400 for non-dict/list, 422 for ValidationError/TypeError)
+    resp_invalid_body = client.post("/v1/events", content=b"123", headers={**headers, "Content-Type": "application/json"})
+    assert resp_invalid_body.status_code == 400
+
+    resp_bad_item = client.post("/v1/events", json={"invalid_field": 123}, headers=headers)
+    assert resp_bad_item.status_code == 422
+
+    resp_bad_batch = client.post("/v1/events", json=[123, "not-a-dict"], headers=headers)
+    assert resp_bad_batch.status_code == 422
+
+    # 2. POST /v1/intents/{intent_id}/feedback (404 for not found, 400 for invalid action)
+    non_existent_intent_id = str(uuid4())
+    resp_intent_404 = client.post(
+        f"/v1/intents/{non_existent_intent_id}/feedback",
+        json={"action": "confirm"},
+        headers=headers,
+    )
+    assert resp_intent_404.status_code == 404
+
+    # 3. POST /v1/open_loops/{loop_id}/draft (404 for not found)
+    non_existent_loop_id = str(uuid4())
+    resp_draft_404 = client.post(
+        f"/v1/open_loops/{non_existent_loop_id}/draft",
+        headers=headers,
+    )
+    assert resp_draft_404.status_code == 404
+
+    # 4. DELETE /v1/memory/{scope_type} (400 for invalid scope or empty value)
+    resp_forget_bad_scope = client.delete(
+        "/v1/memory/invalid_scope?value=test",
+        headers=headers,
+    )
+    assert resp_forget_bad_scope.status_code == 400
+
+    resp_forget_empty_val = client.delete(
+        "/v1/memory/domain?value=%20%20",
+        headers=headers,
+    )
+    assert resp_forget_empty_val.status_code == 400
+
+    # 5. POST /v1/actions/{action_id}/resolve (404 for not found)
+    non_existent_action_id = str(uuid4())
+    resp_action_404 = client.post(
+        f"/v1/actions/{non_existent_action_id}/resolve",
+        json={"decision": "approve"},
+        headers=headers,
+    )
+    assert resp_action_404.status_code == 404
 
 
 # ============================================================================

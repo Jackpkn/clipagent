@@ -251,7 +251,7 @@ def test_privacy_tier_isolation_on_briefs_facts_hypotheses_and_skills(
     assert "250k USD" in disk_l0 or "Confidential" in disk_l0 or "Secret Startup" in disk_l0 or "Private" in disk_l0
 
     # 4. Retrieve with sanitized_cloud
-    req = RetrieveRequest(query="salary and python coding style", max_privacy_tier="sanitized_cloud")
+    req = RetrieveRequest(query="salary and python coding style or rust networking", max_privacy_tier="sanitized_cloud")
     resp = retriever.retrieve(req)
 
     # Zero local_only leakage into briefs
@@ -276,7 +276,7 @@ def test_privacy_tier_isolation_on_briefs_facts_hypotheses_and_skills(
     assert "python-style" in skill_slugs
 
     # Now verify local_only caller receives local_only context
-    local_req = RetrieveRequest(query="salary and python coding style", max_privacy_tier="local_only")
+    local_req = RetrieveRequest(query="salary and python coding style or rust networking", max_privacy_tier="local_only")
     local_resp = retriever.retrieve(local_req)
     local_skill_slugs = [s["slug"] for s in local_resp.procedural_skills]
     assert "private-finance" in local_skill_slugs
@@ -654,6 +654,42 @@ def test_short_token_stopwords_do_not_falsely_match_skills_or_hypotheses(
     )
     resp_valid = retriever.retrieve(req_valid)
     assert "python-testing" in [s["slug"] for s in resp_valid.procedural_skills]
+
+
+def test_orthogonal_queries_filter_hypotheses_and_match_relevant(
+    retriever: HybridRetriever,
+    mem_store: PostgresMemoryStore,
+):
+    """Verifies queries with no token/entity overlap return zero hypotheses, while matching queries return them."""
+    intent_tokyo = IntentHypothesis(
+        id=uuid4(),
+        title="Move to Tokyo Japan",
+        latent_goal="Find software engineer role in Shibuya Tokyo",
+        related_entities=["tokyo", "japan"],
+        privacy_tier="local_only",
+        status="active",
+        confidence=0.85,
+    )
+    mem_store.upsert_intent_hypothesis(intent_tokyo)
+
+    # 1. Orthogonal query: completely unrelated tokens
+    resp_ortho = retriever.retrieve(
+        RetrieveRequest(query="baking chocolate chip sourdough bread", max_privacy_tier="local_only")
+    )
+    assert len(resp_ortho.active_hypotheses) == 0
+
+    # 2. Matching query: title/goal overlap
+    resp_match = retriever.retrieve(
+        RetrieveRequest(query="software engineering roles in Tokyo", max_privacy_tier="local_only")
+    )
+    assert len(resp_match.active_hypotheses) == 1
+    assert resp_match.active_hypotheses[0]["title"] == "Move to Tokyo Japan"
+
+    # 3. Empty/stopword query: fallback returns active hypothesis
+    resp_empty = retriever.retrieve(
+        RetrieveRequest(query="and the of", max_privacy_tier="local_only")
+    )
+    assert len(resp_empty.active_hypotheses) == 1
 
 
 @pytest.mark.skipif(

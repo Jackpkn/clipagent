@@ -625,6 +625,7 @@ class System2Reflector:
             self.store.cancel_or_snooze_loops_for_intent(intent.id, status="completed")
         elif normalized_action == "abandon":
             intent.status = "abandoned"
+            self.store.cancel_or_snooze_loops_for_intent(intent.id, status="cancelled")
         elif normalized_action == "edit":
             if edited_title and edited_title.strip():
                 intent.title = edited_title.strip()

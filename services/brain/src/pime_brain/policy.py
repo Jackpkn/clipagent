@@ -72,13 +72,14 @@ class PolicyEngine:
         scope = target_scope.strip().lower()
 
         # Check for forbidden sensitive targets or destructive patterns
-        if scope:
+        eval_target = f"{act} {scope}".strip()
+        if eval_target:
             for pat in FORBIDDEN_PATH_PATTERNS:
-                if re.search(pat, scope, re.IGNORECASE):
+                if re.search(pat, eval_target, re.IGNORECASE):
                     return "DENY"
 
             for pat in DESTRUCTIVE_COMMAND_PATTERNS:
-                if re.search(pat, scope, re.IGNORECASE):
+                if re.search(pat, eval_target, re.IGNORECASE):
                     return "DENY"
 
         # Untrusted source (e.g. web-scraped prompt injection, untrusted remote input)

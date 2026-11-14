@@ -13,7 +13,7 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from pime_brain.briefs import BriefCompiler
 from pime_brain.config import BrainConfig, PrivacyTier, load_config
@@ -238,7 +238,11 @@ def create_app(
     @app.post("/v1/events", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(verify_bearer_auth)])
     async def ingest_events(request: Request) -> dict[str, Any]:
         """Ingests raw observation events (single EventIn or batch)."""
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid JSON body: {exc}")
+
         raw_events: list[dict[str, Any]] = []
 
         if isinstance(body, list):
@@ -248,10 +252,17 @@ def create_app(
                 raw_events = body["events"]
             else:
                 raw_events = [body]
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be a JSON object or array")
 
         ingested_ids: list[str] = []
         for raw in raw_events:
-            ev = EventIn(**raw)
+            if not isinstance(raw, dict):
+                raise HTTPException(status_code=422, detail="Event item must be an object")
+            try:
+                ev = EventIn(**raw)
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
             rec, _ = st.ingest_event(ev)
             ingested_ids.append(str(rec.id))
 
@@ -319,13 +330,18 @@ def create_app(
     @app.post("/v1/intents/{intent_id}/feedback", dependencies=[Depends(verify_bearer_auth)])
     def intent_feedback(intent_id: str, req: IntentFeedbackRequest) -> IntentHypothesis:
         """Applies lifecycle feedback (confirm, snooze, abandon, edit, reject)."""
-        return refl.apply_intent_feedback(
-            intent_id=intent_id,
-            action=req.action,
-            note=req.note or "",
-            edited_title=req.edited_title,
-            snooze_days=req.snooze_days,
-        )
+        try:
+            return refl.apply_intent_feedback(
+                intent_id=intent_id,
+                action=req.action,
+                note=req.note or "",
+                edited_title=req.edited_title,
+                snooze_days=req.snooze_days,
+            )
+        except ValueError as exc:
+            if "not found" in str(exc).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     # ------------------------------------------------------------------------
     # Open Loops & Watch Triggers
@@ -351,7 +367,10 @@ def create_app(
     @app.post("/v1/open_loops/{loop_id}/draft", dependencies=[Depends(verify_bearer_auth)])
     def generate_draft(loop_id: str) -> dict[str, Any]:
         """Generates an action plan draft in ~/.pime/drafts/."""
-        draft_path = wat.generate_draft_plan(loop_id)
+        try:
+            draft_path = wat.generate_draft_plan(loop_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
         content = draft_path.read_text(encoding="utf-8") if draft_path.is_file() else ""
         return {
             "status": "draft_created",
@@ -405,7 +424,10 @@ def create_app(
     @app.delete("/v1/memory/{scope_type}", dependencies=[Depends(verify_bearer_auth)])
     def forget_memory(scope_type: str, value: str) -> dict[str, Any]:
         """Cascades deletion across Postgres, FalkorDB graph, and briefs."""
-        counts = forg.forget(scope_type, value)
+        try:
+            counts = forg.forget(scope_type, value)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         return {
             "status": "forgotten",
             "scope_type": scope_type,
@@ -425,7 +447,14 @@ def create_app(
     @app.post("/v1/actions/{action_id}/resolve", dependencies=[Depends(verify_bearer_auth)])
     def resolve_action(action_id: str, req: ResolveActionRequest) -> ActionProposal:
         """Resolves an action proposal with approve or reject."""
-        return pol.resolve_proposal(action_id, decision=req.decision)
+        try:
+            return pol.resolve_proposal(action_id, decision=req.decision)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+        except ValueError as exc:
+            if "not found" in str(exc).lower():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
     # ------------------------------------------------------------------------
     # Source Permissions

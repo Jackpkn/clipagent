@@ -356,6 +356,28 @@ def test_match_seed_slugs_and_privacy_tiers(mem_store: BiTemporalGraphStore):
     assert res4 == ["salary_intel"]
 
 
+def test_match_seed_slugs_avoids_short_stopword_substring_false_positives(mem_store: BiTemporalGraphStore):
+    """Verifies short stopwords ('in', 'at', 'to', 'on') do not match entities containing them as substrings."""
+    mem_store.upsert_node("Service", "admin_service", "System Administration", privacy_tier="public")
+    mem_store.upsert_node("Service", "integration_suite", "Continuous Integration", privacy_tier="public")
+    mem_store.upsert_node("Framework", "tokio_runtime", "Tokio Async Engine", privacy_tier="public")
+    mem_store.upsert_node("Database", "postgresql", "PostgreSQL Database", aliases=["postgres_db"], privacy_tier="public")
+
+    # Short tokens 'in', 'at', 'to', 'on' must NOT match 'admin_service', 'integration_suite', 'tokio_runtime'
+    assert mem_store.match_seed_slugs(["in"], max_privacy_tier="public") == []
+    assert mem_store.match_seed_slugs(["at"], max_privacy_tier="public") == []
+    assert mem_store.match_seed_slugs(["to"], max_privacy_tier="public") == []
+    assert mem_store.match_seed_slugs(["on"], max_privacy_tier="public") == []
+
+    # Legitimate sub-token / prefix match (>= 4 chars) matches postgresql
+    res_pg = mem_store.match_seed_slugs(["postgres"], max_privacy_tier="public")
+    assert res_pg == ["postgresql"]
+
+    # Slug parts matching (>= 3 chars) matches 'admin' or 'integration'
+    assert mem_store.match_seed_slugs(["admin"], max_privacy_tier="public") == ["admin_service"]
+    assert mem_store.match_seed_slugs(["integration"], max_privacy_tier="public") == ["integration_suite"]
+
+
 # ============================================================================
 # Personalized PageRank & Multi-Hop Expansion
 # ============================================================================
