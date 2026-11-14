@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
-import secrets
+import tempfile
 import threading
 import time
 from typing import Any
@@ -103,7 +103,14 @@ class CollectorDaemon:
 
         self.probe_fn = probe_fn or default_frontmost_app_probe
         self.post_fn = post_fn
-        self.http_client = http_client
+
+        if http_client is not None:
+            self.http_client: httpx.Client | None = http_client
+            self._owns_client = False
+        else:
+            self.http_client = None
+            self._owns_client = True
+
         self.max_pending = max_pending
 
         self.state_dir = Path(
@@ -112,8 +119,7 @@ class CollectorDaemon:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.spool_file = self.state_dir / "pending_events.json"
 
-        self._lock = threading.Lock()
-        self._spool: list[dict[str, Any]] = self._load_spool()
+        self._spool_lock = threading.Lock()
 
         # Initialize sub-collectors
         self.file_state_file = self.state_dir / "file_hash_cache.json"
@@ -141,7 +147,22 @@ class CollectorDaemon:
             emit_fn=self.enqueue,
         )
 
-    def _load_spool(self) -> list[dict[str, Any]]:
+    def _get_client(self) -> httpx.Client:
+        if self.http_client is None:
+            self.http_client = httpx.Client(timeout=10.0)
+            self._owns_client = True
+        return self.http_client
+
+    def close(self) -> None:
+        """Closes owned HTTP client cleanly. Does not close caller-injected client."""
+        if self._owns_client and self.http_client is not None:
+            try:
+                self.http_client.close()
+            except Exception as exc:
+                logger.debug("Error closing owned httpx.Client: %s", exc)
+            self.http_client = None
+
+    def _load_pending(self) -> list[dict[str, Any]]:
         if self.spool_file.is_file():
             try:
                 with open(self.spool_file, "r", encoding="utf-8") as f:
@@ -152,15 +173,25 @@ class CollectorDaemon:
                 logger.warning("Could not read spool file %s: %s", self.spool_file, exc)
         return []
 
-    def _save_spool(self) -> None:
+    def _save_pending(self, spool: list[dict[str, Any]]) -> None:
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            tmp_file = self.spool_file.with_suffix(
-                f".tmp.{os.getpid()}.{secrets.token_hex(4)}"
-            )
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(self._spool, f, indent=2)
-            os.replace(tmp_file, self.spool_file)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.state_dir),
+                prefix="pending_",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                json.dump(spool, tf, indent=2)
+                tmp_path = tf.name
+
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self.spool_file)
         except Exception as exc:
             logger.warning("Could not atomically save spool to %s: %s", self.spool_file, exc)
 
@@ -181,25 +212,28 @@ class CollectorDaemon:
             "privacy_tier": event.privacy_tier,
         }
 
-        with self._lock:
-            self._spool.append(event_dict)
-            if len(self._spool) > self.max_pending:
-                # Evict oldest unacked events to respect bounded capacity
-                evict_count = len(self._spool) - self.max_pending
-                self._spool = self._spool[evict_count:]
+        with self._spool_lock:
+            spool = self._load_pending()
+            spool.append(event_dict)
+            if len(spool) > self.max_pending:
+                evict_count = len(spool) - self.max_pending
+                spool = spool[evict_count:]
                 logger.warning("Spool exceeded capacity; dropped %d oldest events", evict_count)
-            self._save_spool()
+            self._save_pending(spool)
 
     def flush_pending(self) -> int:
         """Flushes spooled events to Brain POST /v1/events with Bearer authorization.
 
         Preserves unacked events when backend is offline or returns error.
+        Releases _spool_lock across network call and reloads pending spool on success.
         """
-        with self._lock:
-            if not self._spool:
+        with self._spool_lock:
+            spool = self._load_pending()
+            if not spool:
                 return 0
 
-            events_to_send = list(self._spool)
+            events_to_send = list(spool)
+            batch_len = len(events_to_send)
 
         try:
             token = resolve_collector_auth_token(self.config)
@@ -226,25 +260,28 @@ class CollectorDaemon:
                 resp = self.post_fn(brain_url, headers, json_body)
                 status = getattr(resp, "status_code", 200)
                 success = (200 <= status < 300) or getattr(resp, "is_success", False)
-            elif self.http_client is not None:
-                resp = self.http_client.post(brain_url, headers=headers, json=json_body, timeout=10.0)
-                success = resp.is_success
             else:
-                with httpx.Client(timeout=10.0) as client:
-                    resp = client.post(brain_url, headers=headers, json=json_body)
-                    success = resp.is_success
+                client = self._get_client()
+                resp = client.post(brain_url, headers=headers, json=json_body, timeout=10.0)
+                success = resp.is_success
         except Exception as exc:
             logger.warning("Failed to POST events to Brain (%s): %s", brain_url, exc)
             success = False
 
         if success:
-            with self._lock:
-                sent_count = len(events_to_send)
-                self._spool = self._spool[sent_count:]
-                self._save_spool()
-                return sent_count
+            with self._spool_lock:
+                current_spool = self._load_pending()
+                matched_len = 0
+                limit = min(len(events_to_send), len(current_spool))
+                for candidate in range(limit, 0, -1):
+                    if events_to_send[-candidate:] == current_spool[:candidate]:
+                        matched_len = candidate
+                        break
+                new_spool = current_spool[matched_len:]
+                self._save_pending(new_spool)
+                return batch_len
         else:
-            logger.info("Retaining %d unacked events in spool for retry", len(events_to_send))
+            logger.info("Retaining %d unacked events in spool for retry", batch_len)
             return 0
 
     def run_once(self) -> dict[str, int]:
@@ -316,8 +353,12 @@ class CollectorDaemon:
                 self.run_once()
                 stop_event.wait(timeout=interval_seconds)
         finally:
-            if self.app_monitor:
-                self.app_monitor.flush()
-            self.flush_pending()
-            if watch_thread and watch_thread.is_alive():
-                watch_thread.join(timeout=2.0)
+            stop_event.set()
+            try:
+                if self.app_monitor:
+                    self.app_monitor.flush()
+                self.flush_pending()
+            finally:
+                self.close()
+                if watch_thread and watch_thread.is_alive():
+                    watch_thread.join(timeout=2.0)

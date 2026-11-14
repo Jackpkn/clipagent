@@ -741,3 +741,300 @@ def test_cli_collect_subcommand_parser_and_execution(tmp_path: Path, monkeypatch
         exit_code = main(["collect", "--once"])
         assert exit_code == 0
         assert mock_run_once.call_count == 1
+
+
+# ============================================================================
+# Review Regression Tests (Critical #1, Important #2, #3, #4, #5)
+# ============================================================================
+
+
+def test_scrubber_env_secret_variations():
+    """Verify Critical #1: redacts unquoted .env values with spaces, URL query params, and inline shell assignments."""
+    from pime_brain.scrubber import scrub_secrets
+
+    # 1. Unquoted value with spaces
+    assert scrub_secrets("MY_SECRET=hello world") == "MY_SECRET=[REDACTED]"
+
+    # 2. Leading indent preserved cleanly
+    assert scrub_secrets("  OPENAI_API_KEY=abc") == "  OPENAI_API_KEY=[REDACTED]"
+
+    # 3. Semicolon-chained assignment
+    assert scrub_secrets("export OPENAI_API_KEY=abc; ls") == "export OPENAI_API_KEY=[REDACTED]; ls"
+
+    # 4. Quoted value with spaces and shell operator
+    assert scrub_secrets('TOKEN="val with spaces" && echo ok') == 'TOKEN=[REDACTED] && echo ok'
+
+    # 5. URL with ampersands in query parameters (does not break on & within URL)
+    assert scrub_secrets("DATABASE_URL=postgres://host/db?a=1&secret=2") == "DATABASE_URL=[REDACTED]"
+
+    # 6. Non-API-key multi-word secret
+    assert scrub_secrets("export DB_PASS=my secret pass") == "export DB_PASS=[REDACTED]"
+
+    # 7. Background & operator
+    assert scrub_secrets("export MY_SECRET=abc & echo ok") == "export MY_SECRET=[REDACTED] & echo ok"
+    assert scrub_secrets("MY_TOKEN=abc123 & echo ok") == "MY_TOKEN=[REDACTED] & echo ok"
+
+
+def test_zsh_history_even_vs_odd_backslash_continuation(tmp_path: Path):
+    """Verify Important #3: odd trailing backslashes continue line, even backslashes terminate command."""
+    history_file = tmp_path / ".zsh_history"
+    state_file = tmp_path / "zsh_state.json"
+    emitted: list[EventIn] = []
+
+    # 1. Odd backslash (1) -> line continuation
+    # 2. Even backslash (2) -> literal escaped backslash, command terminates
+    content = (
+        ": 1731500000:0;echo foo\\\n"
+        "bar\n"
+        ": 1731500001:0;echo foo\\\\\n"
+        ": 1731500002:0;ls\n"
+    )
+    history_file.write_text(content, encoding="utf-8")
+
+    tailer = ZshHistoryTailer(
+        history_path=history_file,
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+
+    count = tailer.poll_new_commands()
+    assert count == 3
+    assert len(emitted) == 3
+
+    # Command 1 merged multiline: echo foo\ \n bar
+    assert "echo foo\\" in emitted[0].content_text
+    assert "bar" in emitted[0].content_text
+
+    # Command 2 terminated on line 3: echo foo\\
+    assert emitted[1].content_text == "echo foo\\\\"
+
+    # Command 3 parsed as independent command: ls
+    assert emitted[2].content_text == "ls"
+
+
+def test_zsh_history_incomplete_multiline_at_eof_waits(tmp_path: Path):
+    """Verify Important #3: incomplete multiline continuation at EOF does not advance offset until finished."""
+    history_file = tmp_path / ".zsh_history"
+    state_file = tmp_path / "zsh_state.json"
+    emitted: list[EventIn] = []
+
+    # Write completed cmd1 and incomplete multiline continuation cmd2
+    history_file.write_text(
+        ": 1731500010:0;cmd_complete\n"
+        ": 1731500020:0;cmd_multiline_part1\\\n",
+        encoding="utf-8",
+    )
+
+    tailer = ZshHistoryTailer(
+        history_path=history_file,
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+
+    # Only cmd_complete should be emitted
+    count1 = tailer.poll_new_commands()
+    assert count1 == 1
+    assert len(emitted) == 1
+    assert emitted[0].content_text == "cmd_complete"
+
+    # Append the continuation line
+    with open(history_file, "a", encoding="utf-8") as f:
+        f.write("cmd_multiline_part2\n")
+
+    count2 = tailer.poll_new_commands()
+    assert count2 == 1
+    assert len(emitted) == 2
+    assert "cmd_multiline_part1\\" in emitted[1].content_text
+    assert "cmd_multiline_part2" in emitted[1].content_text
+
+
+def test_collector_daemon_concurrent_enqueue_during_flush(tmp_path: Path):
+    """Verify Important #2: events enqueued concurrently during slow flush are preserved."""
+    state_dir = tmp_path / "state"
+    cfg = BrainConfig(pime_dir=tmp_path / "pime", auth_token="test_token")
+
+    flush_started = threading.Event()
+    allow_flush_to_finish = threading.Event()
+
+    def slow_post_fn(url: str, headers: dict[str, str], json_body: dict[str, Any]):
+        flush_started.set()
+        allow_flush_to_finish.wait(timeout=2.0)
+        return MagicMock(status_code=202, is_success=True)
+
+    daemon = CollectorDaemon(
+        config=cfg,
+        state_dir=state_dir,
+        post_fn=slow_post_fn,
+    )
+
+    # 1. Enqueue initial batch of 2 events
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="initial_1"))
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="initial_2"))
+
+    # 2. Launch flush_pending on background thread
+    flush_thread = threading.Thread(target=daemon.flush_pending)
+    flush_thread.start()
+
+    # Wait until flush has started (lock released during POST)
+    assert flush_started.wait(timeout=1.0)
+
+    # 3. Enqueue 2 new events while flush is in flight!
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="concurrent_3"))
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="concurrent_4"))
+
+    # 4. Allow flush to complete
+    allow_flush_to_finish.set()
+    flush_thread.join(timeout=2.0)
+
+    # 5. Spool should now contain EXACTLY the 2 concurrently enqueued events!
+    spool_file = state_dir / "pending_events.json"
+    with open(spool_file, "r", encoding="utf-8") as f:
+        remaining = json.load(f)
+
+    assert len(remaining) == 2
+    assert remaining[0]["content_text"] == "concurrent_3"
+    assert remaining[1]["content_text"] == "concurrent_4"
+
+
+def test_collector_daemon_client_lifecycle_and_close(tmp_path: Path):
+    """Verify Important #4: daemon closes owned client on .close() but does not close caller-injected client."""
+    cfg = BrainConfig(pime_dir=tmp_path / "pime", auth_token="test_token")
+
+    # 1. Daemon-owned client
+    daemon_owned = CollectorDaemon(config=cfg, state_dir=tmp_path / "s1")
+    client = daemon_owned._get_client()
+    assert client is not None
+    assert not client.is_closed
+    daemon_owned.close()
+    assert client.is_closed
+    assert daemon_owned.http_client is None
+
+    # 2. Injected client
+    mock_injected = MagicMock(spec=httpx.Client)
+    daemon_injected = CollectorDaemon(config=cfg, state_dir=tmp_path / "s2", http_client=mock_injected)
+    daemon_injected.close()
+    # Injected client must NOT be closed!
+    assert mock_injected.close.call_count == 0
+
+
+def test_collector_daemon_spool_file_permissions(tmp_path: Path):
+    """Verify Important #2 & #4: state files have 0o600 permissions."""
+    cfg = BrainConfig(pime_dir=tmp_path / "pime", auth_token="test_token")
+    state_dir = tmp_path / "s3"
+    daemon = CollectorDaemon(config=cfg, state_dir=state_dir)
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="perm_test"))
+
+    spool_file = state_dir / "pending_events.json"
+    assert spool_file.is_file()
+    mode = spool_file.stat().st_mode & 0o777
+    assert mode == 0o600
+
+
+def test_cli_collect_signal_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify Important #5: CLI handles signals and KeyboardInterrupt cleanly."""
+    from pime_brain.cli import main
+
+    monkeypatch.setenv("PIME_DIR", str(tmp_path / "pime"))
+
+    with patch("pime_brain.collectors.daemon.CollectorDaemon.run_forever", side_effect=KeyboardInterrupt):
+        exit_code = main(["collect", "--interval", "1.0"])
+        assert exit_code == 0
+
+
+def test_zsh_history_extended_header_interrupts_pending_multiline(tmp_path: Path):
+    """Verify Important #3: extended history header on a line emits prior pending multiline cleanly."""
+    history_file = tmp_path / ".zsh_history"
+    state_file = tmp_path / "zsh_state.json"
+    emitted: list[EventIn] = []
+
+    content = (
+        ": 1731500000:0;echo a \\\n"
+        ": 1731500010:0;git status\n"
+    )
+    history_file.write_text(content, encoding="utf-8")
+
+    tailer = ZshHistoryTailer(
+        history_path=history_file,
+        state_file=state_file,
+        emit_fn=emitted.append,
+    )
+
+    count = tailer.poll_new_commands()
+    assert count == 2
+    assert len(emitted) == 2
+
+    # Command 1 was finalized when line 2 was encountered
+    assert emitted[0].content_text == "echo a \\"
+    assert emitted[0].timestamp.year >= 2024
+
+    # Command 2 was parsed independently
+    assert emitted[1].content_text == "git status"
+    assert emitted[1].timestamp > emitted[0].timestamp
+
+
+def test_collector_daemon_eviction_race_during_flush(tmp_path: Path):
+    """Verify Critical #2: suffix matching prevents slicing off unacked items when enqueue evicts during flush."""
+    state_dir = tmp_path / "state"
+    cfg = BrainConfig(pime_dir=tmp_path / "pime", auth_token="test_token")
+
+    flush_started = threading.Event()
+    allow_flush_to_finish = threading.Event()
+
+    def slow_post_fn(url: str, headers: dict[str, str], json_body: dict[str, Any]):
+        flush_started.set()
+        allow_flush_to_finish.wait(timeout=2.0)
+        return MagicMock(status_code=202, is_success=True)
+
+    daemon = CollectorDaemon(
+        config=cfg,
+        state_dir=state_dir,
+        post_fn=slow_post_fn,
+        max_pending=4,  # Small bound to force eviction
+    )
+
+    # 1. Enqueue initial batch of 3 events: e1, e2, e3
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="e1"))
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="e2"))
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="e3"))
+
+    # 2. Launch flush on thread
+    flush_thread = threading.Thread(target=daemon.flush_pending)
+    flush_thread.start()
+
+    assert flush_started.wait(timeout=1.0)
+
+    # 3. During flush, enqueue 3 new events: e4, e5, e6
+    # Total enqueued becomes 6 > 4, so e1 and e2 are evicted!
+    # Spool on disk before flush completion becomes: [e3, e4, e5, e6]
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="e4"))
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="e5"))
+    daemon.enqueue(EventIn(source="terminal", event_type="terminal_command", content_text="e6"))
+
+    # 4. Finish flush
+    allow_flush_to_finish.set()
+    flush_thread.join(timeout=2.0)
+
+    # 5. Suffix matching must match e3 and preserve e4, e5, e6!
+    spool_file = state_dir / "pending_events.json"
+    with open(spool_file, "r", encoding="utf-8") as f:
+        remaining = json.load(f)
+
+    assert len(remaining) == 3
+    assert [item["content_text"] for item in remaining] == ["e4", "e5", "e6"]
+
+
+def test_collector_daemon_run_forever_sets_stop_event_on_exception(tmp_path: Path):
+    """Verify Important #4: run_forever sets stop_event in finally block on exception."""
+    cfg = BrainConfig(pime_dir=tmp_path / "pime", auth_token="test_token")
+    daemon = CollectorDaemon(config=cfg, state_dir=tmp_path / "s4")
+
+    stop_event = threading.Event()
+
+    with patch.object(daemon, "run_once", side_effect=RuntimeError("Forced failure")):
+        with pytest.raises(RuntimeError, match="Forced failure"):
+            daemon.run_forever(stop_event=stop_event)
+
+    # stop_event MUST be set so any background watch thread is not hung!
+    assert stop_event.is_set()
+
+

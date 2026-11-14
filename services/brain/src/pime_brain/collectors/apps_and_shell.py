@@ -48,6 +48,8 @@ EXTENDED_HISTORY_RE = re.compile(r"^:\s*(\d+):(\d+);(.*)$", re.DOTALL)
 def default_frontmost_app_probe() -> tuple[str, str] | None:
     """Queries frontmost application on macOS via lsappinfo without Accessibility permissions.
 
+    This probe is macOS-specific (relies on LaunchServices / lsappinfo). Returns None cleanly
+    on non-macOS platforms, in headless/sandbox environments, or on command failure.
     Never scrapes window titles. Uses safe subprocess execution with short timeouts.
     Returns (app_name, bundle_id) or None if no app is active or command fails.
     """
@@ -284,12 +286,13 @@ class ZshHistoryTailer:
             )
             with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump({"offset": offset, "inode": inode, "size": size}, f, indent=2)
+            try:
+                os.chmod(tmp_file, 0o600)
+            except OSError:
+                pass
             os.replace(tmp_file, self.state_file)
         except Exception as exc:
             logger.warning("Could not atomically save zsh state to %s: %s", self.state_file, exc)
-
-    def poll_new_commands() -> int:
-        ...
 
     def poll_new_commands(self) -> int:
         """Reads newly appended commands incrementally by byte offset.
@@ -343,52 +346,30 @@ class ZshHistoryTailer:
             pending_start_offset = saved_offset
             emitted_count = 0
 
-            for raw_line in raw_lines:
-                line_byte_len = len(raw_line) + 1  # includes \n
-                line_str = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+            def _emit_current_command() -> None:
+                nonlocal pending_start_offset, current_cmd_bytes_len, current_cmd_parts
+                nonlocal current_cmd_epoch, current_cmd_elapsed, emitted_count
 
                 if not current_cmd_parts:
-                    # Check for extended history format: : <epoch>:<elapsed>;<cmd>
-                    m = EXTENDED_HISTORY_RE.match(line_str)
-                    if m:
-                        try:
-                            current_cmd_epoch = int(m.group(1))
-                            current_cmd_elapsed = int(m.group(2))
-                        except ValueError:
-                            current_cmd_epoch = None
-                            current_cmd_elapsed = None
-                        cmd_part = m.group(3)
-                    else:
-                        current_cmd_epoch = None
-                        current_cmd_elapsed = None
-                        cmd_part = line_str
-                else:
-                    cmd_part = line_str
+                    return
 
-                current_cmd_bytes_len += line_byte_len
-
-                if cmd_part.endswith("\\"):
-                    current_cmd_parts.append(cmd_part)
-                    continue
-                else:
-                    current_cmd_parts.append(cmd_part)
-
-                # Command is complete
                 full_cmd = "\n".join(current_cmd_parts)
+                cmd_epoch = current_cmd_epoch
                 current_cmd_parts = []
+                current_cmd_epoch = None
+                current_cmd_elapsed = None
 
                 if not full_cmd.strip():
-                    # Skip empty/whitespace commands
                     pending_start_offset += current_cmd_bytes_len
                     current_cmd_bytes_len = 0
                     self._save_state(pending_start_offset, st.st_ino, st.st_size)
-                    continue
+                    return
 
                 scrubbed_cmd = scrub_secrets(full_cmd)
 
-                if current_cmd_epoch is not None:
+                if cmd_epoch is not None:
                     try:
-                        timestamp = datetime.fromtimestamp(current_cmd_epoch, tz=timezone.utc)
+                        timestamp = datetime.fromtimestamp(cmd_epoch, tz=timezone.utc)
                     except (OSError, ValueError, OverflowError):
                         timestamp = datetime.now(timezone.utc)
                 else:
@@ -408,12 +389,48 @@ class ZshHistoryTailer:
                     privacy_tier="local_only",
                 )
 
-                # Emit event (if this raises, pending_start_offset has not advanced past this command)
                 self.emit_fn(event)
                 emitted_count += 1
 
                 pending_start_offset += current_cmd_bytes_len
                 current_cmd_bytes_len = 0
                 self._save_state(pending_start_offset, st.st_ino, st.st_size)
+
+            for raw_line in raw_lines:
+                line_byte_len = len(raw_line) + 1  # includes \n
+                line_str = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+
+                m = EXTENDED_HISTORY_RE.match(line_str)
+                if m:
+                    # If a pending command was already accumulating, finalize and emit it first
+                    if current_cmd_parts:
+                        _emit_current_command()
+
+                    try:
+                        current_cmd_epoch = int(m.group(1))
+                        current_cmd_elapsed = int(m.group(2))
+                    except ValueError:
+                        current_cmd_epoch = None
+                        current_cmd_elapsed = None
+                    cmd_part = m.group(3)
+                else:
+                    cmd_part = line_str
+
+                current_cmd_bytes_len += line_byte_len
+
+                # Check trailing backslash parity: only an odd number of trailing
+                # backslashes indicates line continuation. Even backslashes (e.g. echo foo\\)
+                # represent an escaped literal backslash and terminate the command line.
+                trailing_slashes = len(cmd_part) - len(cmd_part.rstrip("\\"))
+                is_continuation = (trailing_slashes % 2 == 1)
+
+                if is_continuation:
+                    current_cmd_parts.append(cmd_part)
+                    continue
+                else:
+                    current_cmd_parts.append(cmd_part)
+
+                # Command is complete
+                _emit_current_command()
 
             return emitted_count

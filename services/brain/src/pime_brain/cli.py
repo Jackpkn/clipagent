@@ -3,7 +3,9 @@
 import argparse
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
 from typing import Any, Sequence
 
 from pime_brain.briefs import BriefCompiler
@@ -186,12 +188,39 @@ def main(
             history_path=args.history_path,
         )
         if args.once:
-            stats = daemon.run_once()
-            print(f"Collection complete: {stats}")
-            return 0
+            try:
+                stats = daemon.run_once()
+                print(f"Collection complete: {stats}")
+                return 0
+            finally:
+                daemon.close()
         else:
+            stop_event = threading.Event()
+
+            def _handle_signal(signum: int, frame: Any) -> None:
+                stop_event.set()
+
+            prev_sigint = None
+            prev_sigterm = None
+            try:
+                prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+            except (ValueError, AttributeError):
+                pass
+
             print(f"Starting collector daemon (polling every {args.interval}s)...")
-            daemon.run_forever(interval_seconds=args.interval)
+            try:
+                daemon.run_forever(stop_event=stop_event, interval_seconds=args.interval)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                try:
+                    if prev_sigint is not None:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                    if prev_sigterm is not None:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                except (ValueError, AttributeError):
+                    pass
             return 0
 
     return 0
