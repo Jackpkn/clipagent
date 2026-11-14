@@ -163,16 +163,22 @@ class BriefCompiler:
 
         # Strictly enforce <= 600 estimated tokens (len(full_text) // 4 <= 600)
         max_chars = 600 * 4
+        notice = "\n<!-- truncated <= 600 tokens -->"
+        notice_len = len(notice)
+
         if len(full_text) > max_chars:
             trimmed_lines = []
             cur_len = 0
+            budget = max_chars - notice_len
             for line in full_text.splitlines():
-                if cur_len + len(line) + 1 > max_chars - 50:
+                if cur_len + len(line) + 1 > budget:
                     break
                 trimmed_lines.append(line)
                 cur_len += len(line) + 1
-            trimmed_lines.append("\n<!-- truncated to stay within <= 600 token bound -->")
-            full_text = "\n".join(trimmed_lines) + "\n"
+            full_text = "\n".join(trimmed_lines) + notice + "\n"
+            # Hard-clamp as absolute invariant guarantee
+            if len(full_text) > max_chars:
+                full_text = full_text[:max_chars].rstrip() + "\n"
 
         out_path = self.briefs_dir / "L0_identity.md"
         out_path.write_text(full_text, encoding="utf-8")

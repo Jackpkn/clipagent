@@ -118,8 +118,31 @@ class ConsolidationPatch(BaseModel):
 
 
 # ============================================================================
-# Heuristic Gate Helpers
+# Heuristic Gate & Validation Helpers
 # ============================================================================
+
+
+def _is_valid_uuid(val: Any) -> bool:
+    """Validates whether a value can be parsed as a UUID."""
+    try:
+        UUID(str(val))
+        return True
+    except (ValueError, AttributeError):
+        return False
+
+
+def _clamp_privacy_tier(proposed_tier: PrivacyTier, batch_tier: PrivacyTier) -> PrivacyTier:
+    """Clamps proposed privacy tier to be at least as restrictive as the batch tier.
+
+    Privacy lattice rank: local_only (2) > sanitized_cloud (1) > public (0).
+    A local_only batch forces local_only. A sanitized_cloud batch clamps public -> sanitized_cloud.
+    """
+    rank: dict[str, int] = {"public": 0, "sanitized_cloud": 1, "local_only": 2}
+    batch_r = rank.get(batch_tier, 2)
+    prop_r = rank.get(proposed_tier, 0)
+    effective_r = max(batch_r, prop_r)
+    inv_rank: dict[int, PrivacyTier] = {0: "public", 1: "sanitized_cloud", 2: "local_only"}
+    return inv_rank[effective_r]
 
 
 def _cluster_sessions(events: list[EventRecord]) -> int:
@@ -297,7 +320,10 @@ class System2Reflector:
         """Validates and persists proposals from ConsolidationPatch."""
         events_by_id = {str(e.id): e for e in events}
 
-        # 1. Persist Memories & Evidence
+        # 0. Precompute all embeddings for memories BEFORE performing ANY DB or graph mutations.
+        # If Ollama is offline for local_only, OllamaOfflineForLocalTierError will raise here,
+        # cleanly aborting the tier before any store or graph mutation occurs!
+        precomputed_embeddings: list[list[float] | None] = []
         for mem_prop in patch.memories:
             emb: list[float] | None = None
             try:
@@ -308,10 +334,16 @@ class System2Reflector:
                 emb = None
             except Exception:
                 emb = None
+            precomputed_embeddings.append(emb)
+
+        # 1. Persist Memories & Evidence
+        for idx, mem_prop in enumerate(patch.memories):
+            emb = precomputed_embeddings[idx]
+            clamped_mem_tier = _clamp_privacy_tier(mem_prop.privacy_tier, tier)
 
             mem_record = MemoryRecord(
                 plane=mem_prop.plane,
-                privacy_tier=mem_prop.privacy_tier,
+                privacy_tier=clamped_mem_tier,
                 summary=mem_prop.summary,
                 detail=mem_prop.detail,
                 confidence=mem_prop.confidence,
@@ -319,6 +351,13 @@ class System2Reflector:
                 first_seen_at=now,
                 last_seen_at=now,
             )
+
+            # Deterministically filter valid event IDs present in batch
+            valid_supporting_eids = [
+                str(eid)
+                for eid in mem_prop.supporting_event_ids
+                if str(eid) in events_by_id and _is_valid_uuid(eid)
+            ]
 
             # Check superseding
             if mem_prop.supersedes_summary:
@@ -335,39 +374,42 @@ class System2Reflector:
                     self.store.supersede_memory(
                         matching_old[0].id,
                         mem_record,
-                        evidence_event_ids=mem_prop.supporting_event_ids,
+                        evidence_event_ids=valid_supporting_eids,
                     )
                     continue
 
             self.store.insert_memory(
                 mem_record,
-                evidence_event_ids=mem_prop.supporting_event_ids,
+                evidence_event_ids=valid_supporting_eids,
             )
 
         # 2. Persist Graph Nodes & Edges
         for node_prop in patch.graph_nodes:
+            clamped_node_tier = _clamp_privacy_tier(node_prop.privacy_tier, tier)
             self.graph.upsert_node(
                 label=node_prop.label,
                 slug=node_prop.slug,
                 name=node_prop.name,
                 aliases=node_prop.aliases,
-                privacy_tier=node_prop.privacy_tier,
+                privacy_tier=clamped_node_tier,
             )
 
         for edge_prop in patch.graph_edges:
+            clamped_edge_tier = _clamp_privacy_tier(edge_prop.privacy_tier, tier)
             # Ensure endpoints exist
             if not self.graph.get_node(edge_prop.src_slug):
                 self.graph.upsert_node(
-                    "Entity", edge_prop.src_slug, edge_prop.src_slug, privacy_tier=edge_prop.privacy_tier
+                    "Entity", edge_prop.src_slug, edge_prop.src_slug, privacy_tier=clamped_edge_tier
                 )
             if not self.graph.get_node(edge_prop.dst_slug):
                 self.graph.upsert_node(
-                    "Entity", edge_prop.dst_slug, edge_prop.dst_slug, privacy_tier=edge_prop.privacy_tier
+                    "Entity", edge_prop.dst_slug, edge_prop.dst_slug, privacy_tier=clamped_edge_tier
                 )
 
-            src_ev_id = edge_prop.source_event_id or (
-                str(events[0].id) if events else "system2_reflector"
-            )
+            src_ev_id = edge_prop.source_event_id
+            if not src_ev_id or str(src_ev_id) not in events_by_id or not _is_valid_uuid(src_ev_id):
+                src_ev_id = str(events[0].id) if events else "system2_reflector"
+
             self.graph.assert_edge(
                 src_slug=edge_prop.src_slug,
                 rel_type=edge_prop.rel_type,
@@ -375,19 +417,25 @@ class System2Reflector:
                 valid_at=now,
                 source_event_id=src_ev_id,
                 confidence=edge_prop.confidence,
-                privacy_tier=edge_prop.privacy_tier,
+                privacy_tier=clamped_edge_tier,
                 exclusive_rel=edge_prop.exclusive_rel,
             )
 
         # 3. Intent Hypotheses & Heuristic Gating (Review Focus #2)
         for intent_prop in patch.intent_hypotheses:
+            clamped_intent_tier = _clamp_privacy_tier(intent_prop.privacy_tier, tier)
             existing = self.store.find_intent_by_title(intent_prop.title)
 
             if existing is not None:
                 # --- UPDATE EXISTING INTENT ---
                 # A. Contradictions: append without deleting supporting history & decay confidence
-                if intent_prop.contradictory_event_ids:
-                    for cid in intent_prop.contradictory_event_ids:
+                valid_contra_eids = [
+                    str(cid)
+                    for cid in intent_prop.contradictory_event_ids
+                    if str(cid) in events_by_id and _is_valid_uuid(cid)
+                ]
+                if valid_contra_eids:
+                    for cid in valid_contra_eids:
                         ev = events_by_id.get(cid)
                         existing.contradictory_evidence.append({
                             "event_id": str(cid),
@@ -407,11 +455,16 @@ class System2Reflector:
                         existing.status = "dormant"
 
                 # B. Supporting evidence: append without duplicate event_ids
-                if intent_prop.supporting_event_ids:
+                valid_sup_eids = [
+                    str(sid)
+                    for sid in intent_prop.supporting_event_ids
+                    if str(sid) in events_by_id and _is_valid_uuid(sid)
+                ]
+                if valid_sup_eids:
                     existing_sup_ids = {
                         str(e.get("event_id")) for e in existing.supporting_evidence
                     }
-                    for sid in intent_prop.supporting_event_ids:
+                    for sid in valid_sup_eids:
                         if sid not in existing_sup_ids:
                             ev = events_by_id.get(sid)
                             existing.supporting_evidence.append({
@@ -430,7 +483,7 @@ class System2Reflector:
                 supporting_evs = [
                     events_by_id[eid]
                     for eid in intent_prop.supporting_event_ids
-                    if eid in events_by_id
+                    if eid in events_by_id and _is_valid_uuid(eid)
                 ]
                 if not supporting_evs and events:
                     supporting_evs = list(events)
@@ -460,7 +513,7 @@ class System2Reflector:
                 new_intent = IntentHypothesis(
                     title=intent_prop.title,
                     latent_goal=intent_prop.latent_goal,
-                    privacy_tier=intent_prop.privacy_tier,
+                    privacy_tier=clamped_intent_tier,
                     status=new_status,
                     confidence=conf,
                     supporting_evidence=sup_evidence,
@@ -477,13 +530,16 @@ class System2Reflector:
             linked_intent: IntentHypothesis | None = None
             if loop_prop.intent_title:
                 linked_intent = self.store.find_intent_by_title(loop_prop.intent_title)
-                if linked_intent is not None:
-                    # Require confidence >= 0.55 and active/emerging/confirmed status
-                    if (
-                        linked_intent.status not in ("active", "confirmed", "emerging")
-                        or linked_intent.confidence < 0.55
-                    ):
-                        continue
+                # If intent_title was specified but intent does not exist (e.g. dropped by heuristic gate),
+                # do NOT create an orphaned open loop!
+                if linked_intent is None:
+                    continue
+                # Require confidence >= 0.55 and active/emerging/confirmed status
+                if (
+                    linked_intent.status not in ("active", "confirmed", "emerging")
+                    or linked_intent.confidence < 0.55
+                ):
+                    continue
 
             sanitized_target = scrub_secrets(loop_prop.sanitized_query_or_url)
             open_loop = OpenLoop(
@@ -510,10 +566,11 @@ class System2Reflector:
         # 6. Procedural Skills
         if self.brief_compiler is not None:
             for skill_prop in patch.procedural_skills:
+                clamped_skill_tier = _clamp_privacy_tier(skill_prop.privacy_tier, tier)
                 self.brief_compiler.write_procedural_skill(
                     name=skill_prop.name,
                     slug=skill_prop.slug,
-                    privacy_tier=skill_prop.privacy_tier,
+                    privacy_tier=clamped_skill_tier,
                     triggers=skill_prop.triggers,
                     guidance=skill_prop.guidance,
                 )

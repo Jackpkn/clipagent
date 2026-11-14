@@ -30,6 +30,8 @@ from pime_brain.models import (
 from pime_brain.briefs import BriefCompiler
 from pime_brain.reflector import (
     ConsolidationPatch,
+    GraphEdgeProposal,
+    GraphNodeProposal,
     IntentProposal,
     LearningTopicProposal,
     MemoryProposal,
@@ -981,3 +983,325 @@ def test_live_postgres_and_falkordb_reflection_cycle(tmp_path: Path):
     matching = [i for i in intents if i.title == f"Live Intent {prefix}"]
     assert len(matching) == 1
     assert matching[0].status == "emerging"
+
+
+# ============================================================================
+# Regression Tests for Review Round 1 Findings (Findings 1 - 5)
+# ============================================================================
+
+
+def test_embed_precomputation_aborts_local_tier_before_any_db_mutations(
+    tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore, test_gateway: ModelGateway
+):
+    """Regression Test 1 (Finding 1 [Critical]):
+
+    Precomputing embeddings ensures that if Ollama raises OllamaOfflineForLocalTierError
+    on proposal #2, 0 memories are written to the database and all events stay unconsolidated.
+    """
+    compiler = BriefCompiler(pime_dir=tmp_path / ".pime", store=mem_store, graph=mem_graph)
+    reflector = System2Reflector(
+        config=load_config(tmp_path),
+        store=mem_store,
+        graph=mem_graph,
+        gateway=test_gateway,
+        brief_compiler=compiler,
+    )
+
+    ev1, _ = mem_store.ingest_event(
+        EventIn(
+            source="laptop_file",
+            event_type="file_save",
+            title="file1.txt",
+            content_text="Local text 1",
+            privacy_tier="local_only",
+        )
+    )
+    ev2, _ = mem_store.ingest_event(
+        EventIn(
+            source="laptop_file",
+            event_type="file_save",
+            title="file2.txt",
+            content_text="Local text 2",
+            privacy_tier="local_only",
+        )
+    )
+
+    mock_patch = ConsolidationPatch(
+        memories=[
+            MemoryProposal(
+                summary="Memory 1 summary",
+                plane="semantic",
+                privacy_tier="local_only",
+                supporting_event_ids=[str(ev1.id)],
+            ),
+            MemoryProposal(
+                summary="Memory 2 summary",
+                plane="semantic",
+                privacy_tier="local_only",
+                supporting_event_ids=[str(ev2.id)],
+            ),
+        ]
+    )
+    test_gateway.complete_json = MagicMock(return_value=mock_patch)
+
+    call_count = 0
+
+    def mock_embed(text: str):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise OllamaOfflineForLocalTierError("Ollama offline on call 2")
+        return [0.1] * 768
+
+    test_gateway.embed = MagicMock(side_effect=mock_embed)
+
+    report = reflector.run_cycle()
+
+    # Assert: 0 memories were written to store!
+    mems = mem_store.list_memories(max_privacy_tier="local_only")
+    assert len(mems) == 0, f"Expected 0 memories written, got {len(mems)}"
+
+    # Assert: All events remain unconsolidated!
+    unconsolidated = mem_store.list_unconsolidated_events("local_only")
+    assert len(unconsolidated) == 2, "Events must remain unconsolidated"
+    assert report["tiers"]["local_only"]["status"] == "deferred_ollama_offline"
+
+
+def test_hallucinated_and_non_uuid_supporting_eids_filtered(
+    tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore, test_gateway: ModelGateway
+):
+    """Regression Test 2 (Finding 2 [Important]):
+
+    Hallucinated or non-UUID supporting event IDs are deterministically filtered
+    so that only genuine batch event IDs are linked into memory_evidence.
+    """
+    compiler = BriefCompiler(pime_dir=tmp_path / ".pime", store=mem_store, graph=mem_graph)
+    reflector = System2Reflector(
+        config=load_config(tmp_path),
+        store=mem_store,
+        graph=mem_graph,
+        gateway=test_gateway,
+        brief_compiler=compiler,
+    )
+
+    real_ev, _ = mem_store.ingest_event(
+        EventIn(
+            source="laptop_file",
+            event_type="file_save",
+            title="real_notes.txt",
+            content_text="Real notes content",
+            privacy_tier="local_only",
+        )
+    )
+
+    hallucinated_uuid = str(uuid4())
+    mock_patch = ConsolidationPatch(
+        memories=[
+            MemoryProposal(
+                summary="Filtered provenance memory",
+                plane="semantic",
+                privacy_tier="local_only",
+                supporting_event_ids=["not-a-uuid-at-all", hallucinated_uuid, str(real_ev.id)],
+            )
+        ]
+    )
+    test_gateway.complete_json = MagicMock(return_value=mock_patch)
+
+    report = reflector.run_cycle()
+    assert report["tiers"]["local_only"]["status"] == "completed"
+
+    mems = mem_store.list_memories(max_privacy_tier="local_only")
+    assert len(mems) == 1
+
+    # Verify memory_evidence table in mem_store contains only the real event
+    with mem_store.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT event_id FROM memory_evidence WHERE memory_id = %s;", (str(mems[0].id),))
+            ev_rows = cur.fetchall()
+            ev_ids = [str(r[0]) for r in ev_rows]
+            assert str(real_ev.id) in ev_ids
+            assert hallucinated_uuid not in ev_ids
+            assert "not-a-uuid-at-all" not in ev_ids
+
+
+def test_local_only_batch_clamps_llm_proposed_public_tier(
+    tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore, test_gateway: ModelGateway
+):
+    """Regression Test 3 (Finding 3 [Important]):
+
+    A local_only batch strictly clamps LLM-proposed 'public' privacy tiers on
+    memories, intent hypotheses, graph nodes, and edges to 'local_only'.
+    """
+    compiler = BriefCompiler(pime_dir=tmp_path / ".pime", store=mem_store, graph=mem_graph)
+    reflector = System2Reflector(
+        config=load_config(tmp_path),
+        store=mem_store,
+        graph=mem_graph,
+        gateway=test_gateway,
+        brief_compiler=compiler,
+    )
+
+    base_t = datetime.now(timezone.utc)
+    evs = []
+    for i in range(3):
+        ev, _ = mem_store.ingest_event(
+            EventIn(
+                source="browser_search",
+                event_type="query",
+                timestamp=base_t + timedelta(hours=i),
+                title=f"Search session {i}",
+                content_text="Query text",
+                raw_payload={"session_id": f"sess-{i}"},
+                privacy_tier="local_only",
+            )
+        )
+        evs.append(ev)
+
+    mock_patch = ConsolidationPatch(
+        memories=[
+            MemoryProposal(
+                summary="Attempted public memory",
+                plane="semantic",
+                privacy_tier="public",  # LLM tries to downgrade privacy
+                supporting_event_ids=[str(evs[0].id)],
+            )
+        ],
+        intent_hypotheses=[
+            IntentProposal(
+                title="Attempted Public Intent",
+                latent_goal="Intent goal",
+                privacy_tier="public",  # LLM tries to downgrade privacy
+                status="emerging",
+                confidence=0.7,
+                supporting_event_ids=[str(e.id) for e in evs],
+            )
+        ],
+        graph_nodes=[
+            GraphNodeProposal(
+                slug="public-node",
+                name="Public Node",
+                privacy_tier="public",  # LLM tries to downgrade privacy
+            )
+        ],
+        graph_edges=[
+            GraphEdgeProposal(
+                src_slug="public-node",
+                rel_type="RELATED_TO",
+                dst_slug="public-node",
+                privacy_tier="public",  # LLM tries to downgrade privacy
+            )
+        ],
+    )
+    test_gateway.complete_json = MagicMock(return_value=mock_patch)
+
+    reflector.run_cycle()
+
+    # 1. Memory must be clamped to local_only
+    mems = mem_store.list_memories(max_privacy_tier="local_only")
+    target_mem = [m for m in mems if m.summary == "Attempted public memory"][0]
+    assert target_mem.privacy_tier == "local_only"
+
+    # 2. Intent must be clamped to local_only
+    intent = mem_store.find_intent_by_title("Attempted Public Intent")
+    assert intent is not None
+    assert intent.privacy_tier == "local_only"
+
+    # 3. Graph node must be clamped to local_only
+    node = mem_graph.get_node("public-node")
+    assert node is not None
+    assert node["privacy_tier"] == "local_only"
+
+    # 4. Graph edge must be clamped to local_only
+    edges = mem_graph.get_edges("public-node", "RELATED_TO", include_invalid=True)
+    assert len(edges) == 1
+    assert edges[0]["privacy_tier"] == "local_only"
+
+
+def test_open_loop_dropped_when_linked_intent_dropped_by_heuristic_gate(
+    tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore, test_gateway: ModelGateway
+):
+    """Regression Test 4 (Finding 4 [Important]):
+
+    If an open loop references an intent_title for an intent dropped by the heuristic gate,
+    it must NOT be created as an orphaned open loop.
+    """
+    compiler = BriefCompiler(pime_dir=tmp_path / ".pime", store=mem_store, graph=mem_graph)
+    reflector = System2Reflector(
+        config=load_config(tmp_path),
+        store=mem_store,
+        graph=mem_graph,
+        gateway=test_gateway,
+        brief_compiler=compiler,
+    )
+
+    # 1 single stray search event (fails >= 3 session gate)
+    ev, _ = mem_store.ingest_event(
+        EventIn(
+            source="browser_search",
+            event_type="query",
+            title="Move to Canada express entry requirements",
+            content_text="Canada immigration search",
+            raw_payload={"session_id": "single-sess"},
+            privacy_tier="local_only",
+        )
+    )
+
+    mock_patch = ConsolidationPatch(
+        intent_hypotheses=[
+            IntentProposal(
+                title="Move to Canada",
+                latent_goal="Immigrate to Canada via Express Entry",
+                privacy_tier="local_only",
+                status="active",
+                confidence=0.8,
+                supporting_event_ids=[str(ev.id)],
+            )
+        ],
+        open_loops=[
+            OpenLoopProposal(
+                intent_title="Move to Canada",
+                sanitized_query_or_url="https://canada.ca/express-entry-draws",
+                watch_type="page_diff",
+            )
+        ],
+    )
+    test_gateway.complete_json = MagicMock(return_value=mock_patch)
+
+    reflector.run_cycle()
+
+    # Assert: 0 intents and 0 open loops created!
+    intents = mem_store.list_intent_hypotheses()
+    assert len(intents) == 0, "Intent should be dropped by heuristic gate"
+
+    loops = mem_store.list_open_loops()
+    assert len(loops) == 0, "Open loop for dropped intent must NOT be created"
+
+
+def test_l0_boundary_length_strict_token_bound(
+    tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore
+):
+    """Regression Test 5 (Finding 5 [Important]):
+
+    Boundary test for L0 compilation ensuring that even near the ~2345 char threshold,
+    len(l0) <= 2400 chars and len(l0) // 4 <= 600 estimated tokens unconditionally.
+    """
+    compiler = BriefCompiler(pime_dir=tmp_path / ".pime", store=mem_store, graph=mem_graph)
+
+    # Insert multiple large memories pushing content right to ~2345 chars
+    for i in range(15):
+        chunk = f"Key confirmed preference #{i}: " + ("x" * 150)
+        mem_store.insert_memory(
+            MemoryRecord(
+                plane="cognitive",
+                privacy_tier="local_only",
+                summary=chunk,
+            )
+        )
+
+    paths = compiler.compile_all()
+    l0_path = paths["l0"]
+    l0_text = l0_path.read_text(encoding="utf-8")
+
+    assert len(l0_text) <= 2400, f"Expected len <= 2400, got {len(l0_text)}"
+    est_tokens = len(l0_text) // 4
+    assert est_tokens <= 600, f"Expected est_tokens <= 600, got {est_tokens}"
