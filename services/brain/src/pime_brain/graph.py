@@ -132,35 +132,61 @@ class _InMemoryGraph:
             m = re.search(r"-\[e:([A-Za-z0-9_]+)\]->", trimmed_q)
             rel_type = m.group(1) if m else ""
             src_slug = p["src_slug"]
-            valid_at = p["valid_at"]
+            valid_at = float(p["valid_at"])
             by_event_id = p["source_event_id"]
             invalidated = []
             for e in self.edges.values():
                 if (
                     e["src_slug"] == src_slug
                     and e["rel_type"] == rel_type
-                    and e["invalid_at"] is None
+                    and (e["invalid_at"] is None or e["invalid_at"] > valid_at)
+                    and e["valid_at"] <= valid_at
                 ):
                     e["invalid_at"] = valid_at
                     e["invalidated_by_event_id"] = by_event_id
                     invalidated.append([e["edge_id"]])
             return GraphQueryResult(result_set=invalidated)
 
+        # 5b. Check earliest future edge for exclusive out-of-order assertion
+        if "ORDER BY e.valid_at ASC" in norm_q and "LIMIT 1" in norm_q:
+            m = re.search(r"-\[e:([A-Za-z0-9_]+)\]->", trimmed_q)
+            rel_type = m.group(1) if m else ""
+            src_slug = p["src_slug"]
+            valid_at = float(p["valid_at"])
+            future_edges = [
+                e
+                for e in self.edges.values()
+                if e["src_slug"] == src_slug
+                and e["rel_type"] == rel_type
+                and e["valid_at"] > valid_at
+            ]
+            if future_edges:
+                future_edges.sort(key=lambda x: x["valid_at"])
+                earliest = future_edges[0]
+                return GraphQueryResult(
+                    result_set=[[earliest["valid_at"], earliest["source_event_id"]]]
+                )
+            return GraphQueryResult(result_set=[])
+
         # 6. Create edge: MATCH (src ...), (dst ...) CREATE (src)-[e:...]->(dst)
         if "CREATE (src)-[e:" in trimmed_q:
             m = re.search(r"CREATE\s*\(src\)-\[e:([A-Za-z0-9_]+)", trimmed_q)
             rel_type = m.group(1) if m else ""
             edge_id = p["edge_id"]
+            invalid_at_val = (
+                float(p["invalid_at"]) if p.get("invalid_at") is not None else None
+            )
+            invalidated_by_val = p.get("invalidated_by_event_id")
             self.edges[edge_id] = {
                 "edge_id": edge_id,
                 "src_slug": p["src_slug"],
                 "rel_type": rel_type,
                 "dst_slug": p["dst_slug"],
                 "valid_at": float(p["valid_at"]),
-                "invalid_at": None,
+                "invalid_at": invalid_at_val,
                 "created_at": float(p.get("created_at", 0.0)),
                 "source_event_id": p.get("source_event_id", ""),
-                "invalidated_by_event_id": None,
+                "invalidated_by_event_id": invalidated_by_val,
                 "confidence": float(p.get("confidence", 1.0)),
                 "privacy_tier": p.get("privacy_tier", "local_only"),
             }
@@ -449,11 +475,15 @@ class BiTemporalGraphStore:
         now_ts = datetime.now(timezone.utc).timestamp()
         actual_edge_id = edge_id or str(uuid.uuid4())
 
-        # When exclusive_rel is True, invalidate currently active edges of same rel_type from src_slug
+        initial_invalid_at = None
+        initial_invalidated_by = None
+
+        # When exclusive_rel is True, handle bi-temporal invalidation and out-of-order bounds
         if exclusive_rel:
+            # 1. Invalidate active/overlapping edges valid at or before this valid_at
             inval_q = f"""
             MATCH (src {{slug: $src_slug}})-[e:{rel_type}]->()
-            WHERE e.invalid_at IS NULL
+            WHERE (e.invalid_at IS NULL OR e.invalid_at > $valid_at) AND e.valid_at <= $valid_at
             SET e.invalid_at = $valid_at, e.invalidated_by_event_id = $source_event_id
             RETURN e.edge_id
             """
@@ -466,16 +496,38 @@ class BiTemporalGraphStore:
                 },
             )
 
+            # 2. Check if a future edge exists (out-of-order historical assertion)
+            future_q = f"""
+            MATCH (src {{slug: $src_slug}})-[e:{rel_type}]->()
+            WHERE e.valid_at > $valid_at
+            RETURN e.valid_at, e.source_event_id
+            ORDER BY e.valid_at ASC
+            LIMIT 1
+            """
+            future_res = self.graph.query(
+                future_q,
+                {
+                    "src_slug": src_slug,
+                    "valid_at": valid_at_ts,
+                },
+            )
+            if future_res.result_set:
+                earliest_future = future_res.result_set[0]
+                initial_invalid_at = float(earliest_future[0])
+                initial_invalidated_by = (
+                    str(earliest_future[1]) if earliest_future[1] is not None else None
+                )
+
         # Create new edge
         create_q = f"""
         MATCH (src {{slug: $src_slug}}), (dst {{slug: $dst_slug}})
         CREATE (src)-[e:{rel_type} {{
             edge_id: $edge_id,
             valid_at: $valid_at,
-            invalid_at: null,
+            invalid_at: $invalid_at,
             created_at: $created_at,
             source_event_id: $source_event_id,
-            invalidated_by_event_id: null,
+            invalidated_by_event_id: $invalidated_by_event_id,
             confidence: $confidence,
             privacy_tier: $privacy_tier
         }}]->(dst)
@@ -486,8 +538,10 @@ class BiTemporalGraphStore:
             "dst_slug": dst_slug,
             "edge_id": actual_edge_id,
             "valid_at": valid_at_ts,
+            "invalid_at": initial_invalid_at,
             "created_at": now_ts,
             "source_event_id": source_event_id,
+            "invalidated_by_event_id": initial_invalidated_by,
             "confidence": float(confidence),
             "privacy_tier": privacy_tier,
         }

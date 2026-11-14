@@ -195,6 +195,77 @@ def test_bitemporal_exclusive_edge_invalidation(mem_store: BiTemporalGraphStore)
     assert len(edges_before) == 0
 
 
+def test_bitemporal_out_of_order_exclusive_edge_assertion(mem_store: BiTemporalGraphStore):
+    """Verify asserting older historical edge after newer edge sets invalid_at to future edge's valid_at."""
+    mem_store.upsert_node("Person", "user", "User", privacy_tier="local_only")
+    mem_store.upsert_node("City", "bangalore", "Bangalore", privacy_tier="local_only")
+    mem_store.upsert_node("City", "berlin", "Berlin", privacy_tier="local_only")
+
+    t1 = datetime(2025, 1, 1, 10, 0, tzinfo=timezone.utc)
+    t2 = datetime(2025, 6, 1, 10, 0, tzinfo=timezone.utc)
+
+    # Step 1: Assert newer event T2 (Berlin) FIRST
+    edge_id_2 = mem_store.assert_edge(
+        "user",
+        "LIVES_IN",
+        "berlin",
+        valid_at=t2,
+        source_event_id="evt-2",
+        confidence=0.95,
+        privacy_tier="local_only",
+        exclusive_rel=True,
+    )
+
+    # Step 2: Out-of-order arrival of older historical event T1 (Bangalore, T1 < T2)
+    edge_id_1 = mem_store.assert_edge(
+        "user",
+        "LIVES_IN",
+        "bangalore",
+        valid_at=t1,
+        source_event_id="evt-1",
+        confidence=0.9,
+        privacy_tier="local_only",
+        exclusive_rel=True,
+    )
+
+    # Step 3: Verify Berlin's invalid_at remains None (never invalidated by older arrival)
+    berlin_edges = mem_store.get_edges("user", "LIVES_IN", dst_slug="berlin", include_invalid=True)
+    assert len(berlin_edges) == 1
+    assert berlin_edges[0]["invalid_at"] is None
+    assert berlin_edges[0]["invalidated_by_event_id"] is None
+
+    # Step 4: Verify Bangalore's invalid_at was bounded by T2 (Berlin's valid_at)
+    bangalore_edges = mem_store.get_edges("user", "LIVES_IN", dst_slug="bangalore", include_invalid=True)
+    assert len(bangalore_edges) == 1
+    assert bangalore_edges[0]["valid_at"] == t1.timestamp()
+    assert bangalore_edges[0]["invalid_at"] == t2.timestamp()
+    assert bangalore_edges[0]["invalidated_by_event_id"] == "evt-2"
+    assert bangalore_edges[0]["valid_at"] <= bangalore_edges[0]["invalid_at"]
+
+    # Step 5: Query semantics
+    # as_of=None returns ONLY Berlin
+    edges_now = mem_store.get_edges("user", "LIVES_IN", as_of=None)
+    assert len(edges_now) == 1
+    assert edges_now[0]["dst_slug"] == "berlin"
+
+    # as_of between T1 and T2 (e.g. 2025-03-01) returns ONLY Bangalore
+    between = datetime(2025, 3, 1, 0, 0, tzinfo=timezone.utc)
+    edges_between = mem_store.get_edges("user", "LIVES_IN", as_of=between)
+    assert len(edges_between) == 1
+    assert edges_between[0]["dst_slug"] == "bangalore"
+
+    # as_of after T2 returns ONLY Berlin
+    after_t2 = datetime(2025, 7, 1, 0, 0, tzinfo=timezone.utc)
+    edges_after = mem_store.get_edges("user", "LIVES_IN", as_of=after_t2)
+    assert len(edges_after) == 1
+    assert edges_after[0]["dst_slug"] == "berlin"
+
+    # as_of before T1 returns nothing
+    before_t1 = datetime(2024, 12, 1, 0, 0, tzinfo=timezone.utc)
+    edges_before = mem_store.get_edges("user", "LIVES_IN", as_of=before_t1)
+    assert len(edges_before) == 0
+
+
 def test_manual_edge_invalidation(mem_store: BiTemporalGraphStore):
     """Verify invalidate_edge marks edge inactive from given timestamp."""
     mem_store.upsert_node("Person", "user", "User")
@@ -530,6 +601,19 @@ def test_live_falkordb_integration():
             confidence=0.95, privacy_tier="public", exclusive_rel=True,
         )
 
+        # 3b. Assert older historical edge out-of-order (Munich at t0 < t1)
+        t0 = datetime(2024, 6, 1, tzinfo=timezone.utc)
+        store.upsert_node("City", "munich", "Munich Live", privacy_tier="public")
+        store.assert_edge(
+            "user", "LIVES_IN", "munich",
+            valid_at=t0, source_event_id="live-0",
+            confidence=0.85, privacy_tier="public", exclusive_rel=True,
+        )
+        munich_edges = store.get_edges("user", "LIVES_IN", dst_slug="munich", include_invalid=True)
+        assert len(munich_edges) == 1
+        assert munich_edges[0]["invalid_at"] == t1.timestamp()
+        assert munich_edges[0]["invalidated_by_event_id"] == "live-1"
+
         # 4. Check as_of semantics
         earlier = datetime(2025, 3, 1, tzinfo=timezone.utc)
         edges_earlier = store.get_edges("user", "LIVES_IN", as_of=earlier)
@@ -546,9 +630,10 @@ def test_live_falkordb_integration():
         discovered_slugs = [r["slug"] for r in results]
         assert "berlin" in discovered_slugs
         assert "bangalore" not in discovered_slugs  # bangalore is currently invalid
+        assert "munich" not in discovered_slugs     # munich is currently invalid
 
         # 6. Prune
-        pruned = store.prune_by_event_ids(["live-1", "live-2"])
+        pruned = store.prune_by_event_ids(["live-0", "live-1", "live-2"])
         assert pruned >= 1
 
     finally:
