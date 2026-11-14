@@ -31,6 +31,8 @@ class MockBrainServer(http.server.ThreadingHTTPServer):
         self.auth_token: str | None = "test-secret-token"
         self.simulate_slow: bool = False
         self.force_auth_error: bool = False
+        self.fail_draft: bool = False
+        self.fail_ack: bool = False
         self.events_received: list[dict[str, Any]] = []
 
     def handle_error(self, request, client_address) -> None:
@@ -170,12 +172,15 @@ class MockBrainHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path.startswith("/v1/notifications/") and parsed.path.endswith("/ack"):
+            if self.server.fail_ack:
+                self._send_json(500, {"detail": "Ack failed"})
+                return
             parts = parsed.path.strip("/").split("/")
             notif_id = parts[2]
             self._send_json(200, {
                 "status": "acknowledged",
                 "notification_id": notif_id,
-                "ack_status": body.get("status", "acted"),
+                "ack_status": body.get("status", "confirmed"),
             })
             return
 
@@ -190,6 +195,9 @@ class MockBrainHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path.startswith("/v1/open_loops/") and parsed.path.endswith("/draft"):
+            if self.server.fail_draft:
+                self._send_json(500, {"detail": "Draft generation failed"})
+                return
             parts = parsed.path.strip("/").split("/")
             loop_id = parts[2]
             draft_file = Path(tempfile.gettempdir()) / f"pime_draft_{loop_id}.md"
@@ -235,7 +243,6 @@ class MemoryClientTests(unittest.TestCase):
 
     def test_unreachable_port_fails_silently_and_fast(self) -> None:
         """Unreachable port fails in <0.25s returning None / [] without raising."""
-        # Find unused port
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             unused_port = s.getsockname()[1]
@@ -251,7 +258,6 @@ class MemoryClientTests(unittest.TestCase):
         ctx = client.retrieve_context("what should i focus on for germany visa prep?")
         notifs = client.poll_notifications()
         resp = client.respond_watch_alert("notif-1", "intent-1", "loop-1", "confirm_goal")
-        # record_event_async should also not raise or block
         client.record_event_async("tori", "prompt", "Test title", "content")
         elapsed = time.monotonic() - t0
 
@@ -267,7 +273,7 @@ class MemoryClientTests(unittest.TestCase):
             base_url=self.base_url,
             pime_dir=self.pime_dir,
             connect_timeout=0.15,
-            read_timeout=0.1,  # Short read timeout to trigger timeout
+            read_timeout=0.1,
         )
 
         t0 = time.monotonic()
@@ -278,7 +284,7 @@ class MemoryClientTests(unittest.TestCase):
         self.assertLess(elapsed, 0.35, f"Timeout handling took too long: {elapsed:.3f}s")
 
     # ------------------------------------------------------------------------
-    # Review Focus #3: Auth Token Resolution & 401/403 Handling
+    # Review Focus #3: Auth Token Resolution, Invalidation & 401/403 Handling
     # ------------------------------------------------------------------------
 
     def test_read_pime_auth_token_precedence_and_fallback(self) -> None:
@@ -299,9 +305,50 @@ class MemoryClientTests(unittest.TestCase):
         auth_token.write_text("primary-auth-token\n", encoding="utf-8")
         self.assertEqual(read_pime_auth_token(test_dir), "primary-auth-token")
 
+    def test_token_resolution_env_vars_and_corrupt_files(self) -> None:
+        """PIME_AUTH_TOKEN/PIME_DIR env vars and corrupt non-UTF8 files handle gracefully."""
+        test_dir = self.pime_dir / "env_token_test"
+        test_dir.mkdir()
+
+        # Non-UTF8 corrupt bytes in auth_token falls back to brain.token
+        (test_dir / "auth_token").write_bytes(b"\xff\xfe\x00\x00corrupt")
+        (test_dir / "brain.token").write_text("fallback-brain-token\n", encoding="utf-8")
+        self.assertEqual(read_pime_auth_token(test_dir), "fallback-brain-token")
+
+        # When brain.token also absent, returns None
+        (test_dir / "brain.token").unlink()
+        self.assertIsNone(read_pime_auth_token(test_dir))
+
+        # PIME_DIR resolution
+        orig_pime_dir = os.environ.get("PIME_DIR")
+        orig_pime_auth_token = os.environ.get("PIME_AUTH_TOKEN")
+        try:
+            pime_env_dir = self.pime_dir / "from_pime_dir"
+            pime_env_dir.mkdir()
+            (pime_env_dir / "auth_token").write_text("token-from-pime-dir\n", encoding="utf-8")
+            os.environ["PIME_DIR"] = str(pime_env_dir)
+            if "PIME_AUTH_TOKEN" in os.environ:
+                del os.environ["PIME_AUTH_TOKEN"]
+            self.assertEqual(read_pime_auth_token(None), "token-from-pime-dir")
+
+            # PIME_AUTH_TOKEN resolution when no files exist
+            empty_dir = self.pime_dir / "empty_env_dir"
+            empty_dir.mkdir()
+            os.environ["PIME_DIR"] = str(empty_dir)
+            os.environ["PIME_AUTH_TOKEN"] = "env-secret-token"
+            self.assertEqual(read_pime_auth_token(None), "env-secret-token")
+        finally:
+            if orig_pime_dir is not None:
+                os.environ["PIME_DIR"] = orig_pime_dir
+            else:
+                os.environ.pop("PIME_DIR", None)
+            if orig_pime_auth_token is not None:
+                os.environ["PIME_AUTH_TOKEN"] = orig_pime_auth_token
+            else:
+                os.environ.pop("PIME_AUTH_TOKEN", None)
+
     def test_missing_or_invalid_auth_token_swallows_cleanly(self) -> None:
         """Missing token or 401/403 server response swallows auth errors cleanly."""
-        # 1. Missing token locally
         empty_dir = self.pime_dir / "empty_dir"
         empty_dir.mkdir()
         client_no_token = MemoryClient(
@@ -314,7 +361,6 @@ class MemoryClientTests(unittest.TestCase):
             client_no_token.respond_watch_alert("notif-1", "intent-1", "loop-1", "confirm_goal")
         )
 
-        # 2. Server explicitly returning 401
         self.server.force_auth_error = True
         client_auth_err = MemoryClient(
             base_url=self.base_url,
@@ -325,6 +371,25 @@ class MemoryClientTests(unittest.TestCase):
         self.assertIsNone(
             client_auth_err.respond_watch_alert("notif-1", "intent-1", "loop-1", "confirm_goal")
         )
+
+    def test_401_invalidates_cached_token_and_recovers_on_file_update(self) -> None:
+        """401 response invalidates cached token and picks up refreshed token from file."""
+        client = MemoryClient(base_url=self.base_url, pime_dir=self.pime_dir)
+
+        # Initial call succeeds
+        notifs = client.poll_notifications()
+        self.assertEqual(len(notifs), 1)
+
+        # Server changes token -> client gets 401 and invalidates cached token
+        self.server.auth_token = "refreshed-secret-token"
+        self.assertIsNone(client.retrieve_context("query"))
+        self.assertIsNone(client._auth_token)
+
+        # Token updated on disk -> client reloads new token and succeeds
+        (self.pime_dir / "auth_token").write_text("refreshed-secret-token\n", encoding="utf-8")
+        notifs_recovered = client.poll_notifications()
+        self.assertEqual(len(notifs_recovered), 1)
+        self.assertEqual(client._auth_token, "refreshed-secret-token")
 
     # ------------------------------------------------------------------------
     # Security: Loopback URL Enforcement
@@ -391,6 +456,9 @@ class MemoryClientTests(unittest.TestCase):
             "remind me about the discussion with alice on system architecture",
             "what is our roadmap for the next sprint?",
             "how should i prepare for the staff engineer interview?",
+            "Convert my notes into an action plan",
+            "Change my career goals",
+            "Transform our strategy into OKRs",
         ]
         for prompt in planning_prompts:
             with self.subTest(prompt=prompt):
@@ -421,13 +489,13 @@ class MemoryClientTests(unittest.TestCase):
         empty_ctx = client.retrieve_context("empty query")
         self.assertIsNone(empty_ctx)
 
-        # Token budget constraint (10 tokens ≈ 40 chars)
+        # Token budget constraint (15 tokens ≈ 60 chars)
         tight_ctx = client.retrieve_context("germany query", token_budget=15)
         self.assertIsNotNone(tight_ctx)
         self.assertLessEqual(len(tight_ctx), 15 * 4 + 10)
 
     # ------------------------------------------------------------------------
-    # Telemetry: `record_event_async`
+    # Telemetry: `record_event_async` & Secret Scrubbing
     # ------------------------------------------------------------------------
 
     def test_record_event_async_posts_valid_payload_and_scrubs_secrets(self) -> None:
@@ -443,7 +511,6 @@ class MemoryClientTests(unittest.TestCase):
             domain_or_app="tori",
         )
 
-        # Wait briefly for daemon thread to complete HTTP request
         for _ in range(20):
             if len(self.server.events_received) > 0:
                 break
@@ -459,6 +526,47 @@ class MemoryClientTests(unittest.TestCase):
         self.assertNotIn("sk-9999999999999999", event["title"])
         self.assertIn("[REDACTED]", event["content_text"])
 
+    def test_record_event_async_scrubs_db_uris_and_nested_payload(self) -> None:
+        """record_event_async scrubs DB connection strings and recursively scrubs nested payload."""
+        client = MemoryClient(base_url=self.base_url, pime_dir=self.pime_dir)
+
+        raw_payload = {
+            "database_url": "postgres://user:superpass123@localhost:5432/mydb",
+            "nested_list": [
+                {"token": "sk-1234567890abcdef1234567890"},
+                ["password=nestedpass123", "postgresql://admin:sec@10.0.0.1:5432/db"],
+                ("ghp_123456789012345678901234567890123456",),
+            ],
+        }
+
+        client.record_event_async(
+            source="tori",
+            event_type="shell_run",
+            title="Export DATABASE_URL=postgres://user:superpass123@localhost:5432/mydb",
+            content_text="Connect to redis://default:redissecret@127.0.0.1:6379/0",
+            raw_payload=raw_payload,
+        )
+
+        for _ in range(20):
+            if len(self.server.events_received) > 0:
+                break
+            time.sleep(0.05)
+
+        self.assertEqual(len(self.server.events_received), 1)
+        event = self.server.events_received[-1]
+
+        # Check title & content
+        self.assertNotIn("superpass123", event["title"])
+        self.assertNotIn("redissecret", event["content_text"])
+
+        # Check deeply nested payload
+        payload = event["raw_payload"]
+        self.assertNotIn("superpass123", payload["database_url"])
+        self.assertNotIn("sk-1234567890abcdef", payload["nested_list"][0]["token"])
+        self.assertNotIn("nestedpass123", payload["nested_list"][1][0])
+        self.assertNotIn("sec@10.0.0.1", payload["nested_list"][1][1])
+        self.assertNotIn("ghp_1234567890", payload["nested_list"][2][0])
+
     # ------------------------------------------------------------------------
     # Proactive Notifications & Watch Alert Feedback Actions
     # ------------------------------------------------------------------------
@@ -472,7 +580,7 @@ class MemoryClientTests(unittest.TestCase):
         self.assertEqual(notifs[0]["title"], "German Visa Deadline Approaching")
 
     def test_respond_watch_alert_confirm_goal(self) -> None:
-        """confirm_goal calls intent feedback confirm + notification ack acted."""
+        """confirm_goal calls intent feedback confirm + notification ack confirmed."""
         client = MemoryClient(base_url=self.base_url, pime_dir=self.pime_dir)
         res = client.respond_watch_alert(
             notification_id="notif-100",
@@ -482,8 +590,8 @@ class MemoryClientTests(unittest.TestCase):
         )
         self.assertIsNotNone(res)
         self.assertEqual(res.get("action"), "confirm_goal")
+        self.assertEqual(res.get("status"), "confirmed")
 
-        # Verify requests sent to mock server
         feedback_reqs = [r for r in self.server.requests_log if "/feedback" in r["path"]]
         ack_reqs = [r for r in self.server.requests_log if "/ack" in r["path"]]
 
@@ -493,7 +601,7 @@ class MemoryClientTests(unittest.TestCase):
 
         self.assertEqual(len(ack_reqs), 1)
         self.assertEqual(ack_reqs[0]["path"], "/v1/notifications/notif-100/ack")
-        self.assertEqual(ack_reqs[0]["body"], {"status": "acted"})
+        self.assertEqual(ack_reqs[0]["body"], {"status": "confirmed"})
 
     def test_respond_watch_alert_not_relevant(self) -> None:
         """not_relevant calls intent feedback abandon + notification ack dismissed."""
@@ -506,6 +614,7 @@ class MemoryClientTests(unittest.TestCase):
         )
         self.assertIsNotNone(res)
         self.assertEqual(res.get("action"), "not_relevant")
+        self.assertEqual(res.get("status"), "dismissed")
 
         feedback_reqs = [r for r in self.server.requests_log if "/feedback" in r["path"]]
         ack_reqs = [r for r in self.server.requests_log if "/ack" in r["path"]]
@@ -519,7 +628,7 @@ class MemoryClientTests(unittest.TestCase):
         self.assertEqual(ack_reqs[0]["body"], {"status": "dismissed"})
 
     def test_respond_watch_alert_snooze_30d(self) -> None:
-        """snooze_30d calls intent feedback snooze with 30 days + notification ack dismissed."""
+        """snooze_30d calls intent feedback snooze with 30 days + notification ack snoozed."""
         client = MemoryClient(base_url=self.base_url, pime_dir=self.pime_dir)
         res = client.respond_watch_alert(
             notification_id="notif-102",
@@ -529,6 +638,7 @@ class MemoryClientTests(unittest.TestCase):
         )
         self.assertIsNotNone(res)
         self.assertEqual(res.get("action"), "snooze_30d")
+        self.assertEqual(res.get("status"), "snoozed")
 
         feedback_reqs = [r for r in self.server.requests_log if "/feedback" in r["path"]]
         ack_reqs = [r for r in self.server.requests_log if "/ack" in r["path"]]
@@ -539,10 +649,10 @@ class MemoryClientTests(unittest.TestCase):
 
         self.assertEqual(len(ack_reqs), 1)
         self.assertEqual(ack_reqs[0]["path"], "/v1/notifications/notif-102/ack")
-        self.assertEqual(ack_reqs[0]["body"], {"status": "dismissed"})
+        self.assertEqual(ack_reqs[0]["body"], {"status": "snoozed"})
 
     def test_respond_watch_alert_draft_plan_and_none_ids(self) -> None:
-        """draft_plan acks notification acted + calls open_loops draft, returning summary & path."""
+        """draft_plan calls draft BEFORE ack (confirmed), returning summary & path."""
         client = MemoryClient(base_url=self.base_url, pime_dir=self.pime_dir)
         res = client.respond_watch_alert(
             notification_id="notif-103",
@@ -561,9 +671,14 @@ class MemoryClientTests(unittest.TestCase):
         draft_reqs = [r for r in self.server.requests_log if "/draft" in r["path"]]
 
         self.assertEqual(len(ack_reqs), 1)
-        self.assertEqual(ack_reqs[0]["body"], {"status": "acted"})
+        self.assertEqual(ack_reqs[0]["body"], {"status": "confirmed"})
         self.assertEqual(len(draft_reqs), 1)
         self.assertEqual(draft_reqs[0]["path"], "/v1/open_loops/loop-404/draft")
+
+        # Verify draft was called BEFORE ack
+        draft_idx = next(i for i, r in enumerate(self.server.requests_log) if "/draft" in r["path"])
+        ack_idx = next(i for i, r in enumerate(self.server.requests_log) if "/ack" in r["path"])
+        self.assertLess(draft_idx, ack_idx, "draft must be called BEFORE ack")
 
         # Test graceful failure when open_loop_id is None
         res_none_loop = client.respond_watch_alert(
@@ -582,6 +697,37 @@ class MemoryClientTests(unittest.TestCase):
             action="confirm_goal",
         )
         self.assertIsNotNone(res_none_intent)
+
+    def test_respond_watch_alert_draft_plan_partial_failures(self) -> None:
+        """draft_plan does not ack on draft failure, and returns None on ack failure."""
+        client = MemoryClient(base_url=self.base_url, pime_dir=self.pime_dir)
+
+        # 1. /draft fails with 500 -> /ack must NOT be called, returns None
+        self.server.fail_draft = True
+        self.server.requests_log.clear()
+
+        res_draft_fail = client.respond_watch_alert(
+            notification_id="notif-fail-1",
+            intent_id=None,
+            open_loop_id="loop-fail-1",
+            action="draft_plan",
+        )
+        self.assertIsNone(res_draft_fail)
+        ack_reqs = [r for r in self.server.requests_log if "/ack" in r["path"]]
+        self.assertEqual(len(ack_reqs), 0, "Ack must NOT be sent if draft generation fails")
+
+        # 2. /draft succeeds but /ack fails with 500 -> returns None
+        self.server.fail_draft = False
+        self.server.fail_ack = True
+        self.server.requests_log.clear()
+
+        res_ack_fail = client.respond_watch_alert(
+            notification_id="notif-fail-2",
+            intent_id=None,
+            open_loop_id="loop-fail-2",
+            action="draft_plan",
+        )
+        self.assertIsNone(res_ack_fail)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,14 @@
 """Python standard library memory client bridge for PIME Brain service.
 
 Zero third-party dependencies: strictly uses http.client, urllib.parse, json,
-threading, time, and socket for high-performance, non-blocking desktop HUD integration.
+threading, time, socket, and ipaddress for high-performance, non-blocking desktop HUD integration.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -25,8 +26,11 @@ logger = logging.getLogger("clipagent.memory_client")
 _UTILITY_PATTERNS = [
     # Math expressions: e.g. "12 * 34", "100 / 4 + 2"
     re.compile(r"^[\d\s\+\-\*\/\^\%\(\)\.\=]+$"),
-    # Currency / unit conversions: e.g. "convert 50 usd to eur", "convert bytes to gb"
-    re.compile(r"^(?:convert|change|transform)\b", re.IGNORECASE),
+    # Numeric / currency / unit conversions: require quantity + target preposition
+    re.compile(
+        r"^(?:convert|change|transform)\s+(?:-?\d+(?:\.\d+)?|0x[0-9a-f]+|\$\d+|€\d+|£\d+|¥\d+)\b.*\b(?:to|in|into)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"^\d+\s*[\w\$€£¥]+\s+(?:to|in|into)\s+[\w\$€£¥]+", re.IGNORECASE),
     # Formatting and linting: e.g. "format this json", "format json", "prettify ..."
     re.compile(r"^(?:format|prettify|lint|minify|beautify|indent)\b", re.IGNORECASE),
@@ -47,7 +51,7 @@ _MEMORY_INDICATOR_PATTERNS = [
     re.compile(r"\b(?:i|me|my|mine|we|our|ours|myself)\b", re.IGNORECASE),
     # Planning & goal tracking
     re.compile(
-        r"\b(?:plan|planning|goal|goals|target|targets|roadmap|milestone|deadline|timeline|agenda|priorities|priority|focus|prep|prepare|preparation|interview|interviews|career|visa|resume|cv|hiring|job|migration|strategy)\b",
+        r"\b(?:plan|plans|planning|goal|goals|target|targets|roadmap|milestone|deadline|timeline|agenda|priorities|priority|focus|prep|prepare|preparation|interview|interviews|career|visa|resume|cv|hiring|job|migration|strategy|okrs?)\b",
         re.IGNORECASE,
     ),
     # Memory recall & reflection
@@ -65,9 +69,15 @@ _MEMORY_INDICATOR_PATTERNS = [
 # Secret scrubbing patterns for defense-in-depth telemetry protection
 _SECRET_PATTERNS = [
     re.compile(r"sk-[a-zA-Z0-9_-]{20,}"),
-    re.compile(r"gh[pours]-[a-zA-Z0-9]{36,}"),
+    re.compile(r"gh[pours][_-][a-zA-Z0-9]{20,}"),
+    re.compile(r"github_pat_[a-zA-Z0-9_]{20,}"),
+    # Generic KV secret assignments including database_url and db_url
     re.compile(
-        r"(?i)(api[_-]?key|secret|password|token|bearer|authorization)\s*[:=]\s*['\"]?([a-zA-Z0-9_\-\.]{8,})['\"]?"
+        r"(?i)(api[_-]?key|secret|password|token|bearer|authorization|database_url|db_url|connection_string)\s*[:=]\s*['\"]?([^\s'\",]+)['\"]?"
+    ),
+    # Database URIs (postgres, postgresql, mysql, mongodb(+srv), redis, etc.)
+    re.compile(
+        r"(?i)\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp|mssql|mariadb)://[^\s'\",]+"
     ),
     re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----"),
 ]
@@ -91,29 +101,33 @@ def _scrub_secrets(text: str) -> str:
     return scrubbed
 
 
+def _scrub_value(val: Any) -> Any:
+    """Recursively scrubs strings within values, preserving lists, tuples, and dicts."""
+    if isinstance(val, str):
+        return _scrub_secrets(val)
+    elif isinstance(val, dict):
+        return {k: _scrub_value(v) for k, v in val.items()}
+    elif isinstance(val, list):
+        return [_scrub_value(item) for item in val]
+    elif isinstance(val, tuple):
+        return tuple(_scrub_value(item) for item in val)
+    return val
+
+
 def _scrub_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Recursively scrubs strings within telemetry dictionaries."""
-    cleaned: dict[str, Any] = {}
-    for k, v in payload.items():
-        if isinstance(v, str):
-            cleaned[k] = _scrub_secrets(v)
-        elif isinstance(v, dict):
-            cleaned[k] = _scrub_payload(v)
-        else:
-            cleaned[k] = v
-    return cleaned
+    """Recursively scrubs secrets across nested telemetry dictionaries."""
+    return _scrub_value(payload)
 
 
 def _is_loopback(hostname: str) -> bool:
     """Verifies that hostname resolves strictly to a local loopback interface."""
     host = hostname.strip().lower().strip("[]")
-    if host in ("localhost", "127.0.0.1", "::1"):
+    if host == "localhost":
         return True
-    if host.startswith("127."):
-        parts = host.split(".")
-        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-            return True
-    return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def read_pime_auth_token(pime_dir: Path | str | None = None) -> str | None:
@@ -137,7 +151,7 @@ def read_pime_auth_token(pime_dir: Path | str | None = None) -> str | None:
                 token = candidate.read_text(encoding="utf-8").strip()
                 if token:
                     return token
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
 
     env_token = os.environ.get("PIME_AUTH_TOKEN", "").strip()
@@ -251,6 +265,7 @@ class MemoryClient:
 
             if response.status in (401, 403):
                 logger.debug("MemoryClient auth error (%d) for %s", response.status, path)
+                self._auth_token = None
                 return None
 
             raw_body = response.read()
@@ -433,14 +448,14 @@ class MemoryClient:
             ack = self._request(
                 "POST",
                 f"/v1/notifications/{notif_id_esc}/ack",
-                payload={"status": "acted"},
+                payload={"status": "confirmed"},
             )
             if ack is None:
                 return None
             return {
                 "action": "confirm_goal",
                 "notification_id": notification_id,
-                "status": "acted",
+                "status": "confirmed",
                 "ack": ack,
             }
 
@@ -477,14 +492,14 @@ class MemoryClient:
             ack = self._request(
                 "POST",
                 f"/v1/notifications/{notif_id_esc}/ack",
-                payload={"status": "dismissed"},
+                payload={"status": "snoozed"},
             )
             if ack is None:
                 return None
             return {
                 "action": "snooze_30d",
                 "notification_id": notification_id,
-                "status": "dismissed",
+                "status": "snoozed",
                 "ack": ack,
             }
 
@@ -493,12 +508,6 @@ class MemoryClient:
                 logger.debug("Cannot draft plan without open_loop_id")
                 return None
 
-            ack = self._request(
-                "POST",
-                f"/v1/notifications/{notif_id_esc}/ack",
-                payload={"status": "acted"},
-            )
-
             loop_esc = urllib.parse.quote(str(open_loop_id), safe="")
             draft_resp = self._request(
                 "POST",
@@ -506,6 +515,14 @@ class MemoryClient:
                 read_timeout=max(self._read_timeout, 5.0),
             )
             if not isinstance(draft_resp, dict):
+                return None
+
+            ack = self._request(
+                "POST",
+                f"/v1/notifications/{notif_id_esc}/ack",
+                payload={"status": "confirmed"},
+            )
+            if ack is None:
                 return None
 
             draft_path = draft_resp.get("draft_path", "")
