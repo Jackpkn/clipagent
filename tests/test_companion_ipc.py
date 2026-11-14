@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import json
 from pathlib import Path
 import socket
 import time
+from typing import Any
 import unittest
 import uuid
 
@@ -11,12 +14,13 @@ from clipagent.companion_ipc import (
     ConversationMemory,
     PendingCommandSession,
     build_copy_nudge_event,
+    execute_agentic_route,
     format_done_event,
     resume_pending_command,
     run_inline_prompt,
 )
 from clipagent.gatekeeper import Gatekeeper
-from clipagent.models import ClipboardSnapshot, IntentType, RouteDecision
+from clipagent.models import ClipboardSnapshot, EnrichedEvent, IntentType, RouteDecision
 from clipagent.router import IntentRouter, RuleBasedRouterBackend, VertexRouterBackend
 
 
@@ -26,6 +30,59 @@ class _StaticProbe:
 
     def read(self) -> ClipboardSnapshot:
         return self._snap
+
+
+class _FakeMemoryClient:
+    def __init__(
+        self,
+        *,
+        context_return: str | None = "Confirmed Facts:\n- German visa appointment booked for July 15",
+        raise_on_retrieve: Exception | None = None,
+        raise_on_record: Exception | None = None,
+    ) -> None:
+        self.context_return = context_return
+        self.raise_on_retrieve = raise_on_retrieve
+        self.raise_on_record = raise_on_record
+        self.retrieve_calls: list[dict[str, Any]] = []
+        self.record_calls: list[dict[str, Any]] = []
+
+    def retrieve_context(
+        self,
+        query: str,
+        *,
+        max_privacy_tier: str = "local_only",
+        token_budget: int = 1200,
+    ) -> str | None:
+        self.retrieve_calls.append({
+            "query": query,
+            "max_privacy_tier": max_privacy_tier,
+            "token_budget": token_budget,
+        })
+        if self.raise_on_retrieve is not None:
+            raise self.raise_on_retrieve
+        return self.context_return
+
+    def record_event_async(
+        self,
+        source: str,
+        event_type: str,
+        title: str,
+        content_text: str,
+        domain_or_app: str = "tori",
+        raw_payload: dict[str, Any] | None = None,
+        privacy_tier: str = "local_only",
+    ) -> None:
+        if self.raise_on_record is not None:
+            raise self.raise_on_record
+        self.record_calls.append({
+            "source": source,
+            "event_type": event_type,
+            "title": title,
+            "content_text": content_text,
+            "domain_or_app": domain_or_app,
+            "raw_payload": dict(raw_payload or {}),
+            "privacy_tier": privacy_tier,
+        })
 
 
 def _open_ipc_client(server: CompanionIPCServer, sock_path: Path) -> socket.socket:
@@ -583,6 +640,344 @@ class CompanionIPCTests(unittest.TestCase):
         self.assertIn("Reading copied file…", thinking_steps)
         self.assertIn("[Copied Finder File(s) Context]:", captured_prompts[-1])
         self.assertIn("Milestone 1: Streaming Markdown Reader.", captured_prompts[-1])
+
+    def test_selective_memory_injection_injects_context_and_preserves_conversation_history(self) -> None:
+        captured_prompts: list[str] = []
+
+        def _fake_vertex(prompt: str, _model: str) -> str:
+            captured_prompts.append(prompt)
+            return json.dumps({
+                "intent": "answer",
+                "confidence": 0.95,
+                "reasoning": "Answered with visa prep guidance and personal memory.",
+                "title": "Visa Preparation",
+                "body": "Focus on gathering your employment contract and booking biometric appointment.",
+            })
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=_fake_vertex))
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+        mem_client = _FakeMemoryClient(
+            context_return="Confirmed Facts:\n- German visa appointment booked for July 15"
+        )
+        conv_history = "Turn 1 User: what documents do i need?\nTurn 1 Tori: You need passport and photos."
+
+        res = run_inline_prompt(
+            "what should i focus on for germany visa prep?",
+            probe=_StaticProbe(ClipboardSnapshot(change_count=201, text="", frontmost_app="Safari")),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client,
+            conversation_history=conv_history,
+        )
+
+        self.assertEqual(res["decision"]["intent"], "answer")
+        self.assertEqual(len(mem_client.retrieve_calls), 1)
+        self.assertEqual(mem_client.retrieve_calls[0]["query"], "what should i focus on for germany visa prep?")
+        self.assertEqual(len(captured_prompts), 1)
+        prompt_text = captured_prompts[0]
+        self.assertIn("User instruction: what should i focus on for germany visa prep?", prompt_text)
+        self.assertIn(
+            "[Personal Memory Context — use ONLY if relevant, ignore if unrelated]:\n"
+            "Confirmed Facts:\n- German visa appointment booked for July 15",
+            prompt_text,
+        )
+        self.assertIn("Turn 1 User: what documents do i need?", prompt_text)
+
+    def test_utility_one_shot_prompts_never_call_retrieve_context(self) -> None:
+        captured_prompts: list[str] = []
+
+        def _fake_vertex(prompt: str, _model: str) -> str:
+            captured_prompts.append(prompt)
+            return json.dumps({
+                "intent": "answer",
+                "confidence": 0.96,
+                "reasoning": "Executed quick utility response.",
+                "title": "Utility Result",
+                "body": "Formatted/converted output.",
+            })
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=_fake_vertex))
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+
+        utility_prompts = [
+            "convert 50 usd to eur",
+            "format this json",
+            "git status",
+            "12 * 34",
+            "ls -la",
+        ]
+
+        for idx, prompt_str in enumerate(utility_prompts, start=301):
+            mem_client = _FakeMemoryClient()
+            captured_prompts.clear()
+            run_inline_prompt(
+                prompt_str,
+                probe=_StaticProbe(ClipboardSnapshot(change_count=idx, text="", frontmost_app="Terminal")),
+                gatekeeper=Gatekeeper(),
+                router=router,
+                executor=executor,
+                memory_client=mem_client,
+            )
+            self.assertEqual(
+                len(mem_client.retrieve_calls),
+                0,
+                f"Prompt {prompt_str!r} should have skipped retrieve_context!",
+            )
+            if captured_prompts:
+                self.assertNotIn(
+                    "[Personal Memory Context",
+                    captured_prompts[0],
+                    f"Prompt {prompt_str!r} should not contain personal memory context!",
+                )
+
+    def test_privacy_gate_never_emits_telemetry_for_concealed_or_blocked_apps(self) -> None:
+        router = IntentRouter(backend=RuleBasedRouterBackend())
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+
+        # 1. Concealed type (1Password pasteboard)
+        mem_client_concealed = _FakeMemoryClient()
+        pw_snap = ClipboardSnapshot(
+            change_count=401,
+            text="super-secret-vault-master-key",
+            types=("public.utf8-plain-text", "org.nspasteboard.ConcealedType"),
+            frontmost_app="1Password",
+        )
+        run_inline_prompt(
+            "Remind me to update keys tomorrow",
+            probe=_StaticProbe(pw_snap),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client_concealed,
+        )
+        self.assertEqual(len(mem_client_concealed.record_calls), 0)
+
+        # 2. Blocked app (Bitwarden)
+        mem_client_blocked = _FakeMemoryClient()
+        bw_snap = ClipboardSnapshot(
+            change_count=402,
+            text="vault-item-secret",
+            frontmost_app="Bitwarden",
+        )
+        run_inline_prompt(
+            "Remind me to check vault",
+            probe=_StaticProbe(bw_snap),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client_blocked,
+        )
+        self.assertEqual(len(mem_client_blocked.record_calls), 0)
+
+        # 3. Custom muted app
+        mem_client_muted = _FakeMemoryClient()
+        muted_snap = ClipboardSnapshot(
+            change_count=403,
+            text="private-chat-text",
+            frontmost_app="PrivateMessenger",
+        )
+        gate_muted = Gatekeeper(custom_ignored_apps=["PrivateMessenger"])
+        run_inline_prompt(
+            "Summarize this",
+            probe=_StaticProbe(muted_snap),
+            gatekeeper=gate_muted,
+            router=router,
+            executor=executor,
+            memory_client=mem_client_muted,
+        )
+        self.assertEqual(len(mem_client_muted.record_calls), 0)
+
+        # 4. Self-copy
+        mem_client_self = _FakeMemoryClient()
+        self_snap = ClipboardSnapshot(
+            change_count=404,
+            text="Tori internal reader output",
+            frontmost_app="Tori",
+        )
+        run_inline_prompt(
+            "Refine this",
+            probe=_StaticProbe(self_snap),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client_self,
+        )
+        self.assertEqual(len(mem_client_self.record_calls), 0)
+
+    def test_permitted_telemetry_fires_exactly_once_with_url_and_file_details(self) -> None:
+        def _fake_vertex(prompt: str, _model: str) -> str:
+            return json.dumps({
+                "intent": "answer",
+                "confidence": 0.95,
+                "reasoning": "Answered permitted request.",
+                "title": "Permitted Summary",
+                "body": "Processed cleanly.",
+            })
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=_fake_vertex))
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+
+        # Case A: Permitted prompt with copied URL
+        mem_client_url = _FakeMemoryClient()
+        url_snap = ClipboardSnapshot(
+            change_count=501,
+            text="https://example.com/pricing-plans",
+            frontmost_app="Safari",
+        )
+        run_inline_prompt(
+            "summarize this page",
+            probe=_StaticProbe(url_snap),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client_url,
+            url_fetcher=lambda u: {
+                "url": u,
+                "title": "Pricing & Plans",
+                "content": "Free tier $0, Pro tier $20/mo with unlimited features.",
+            },
+        )
+        self.assertEqual(len(mem_client_url.record_calls), 1)
+        url_call = mem_client_url.record_calls[0]
+        self.assertEqual(url_call["source"], "tori_prompt")
+        self.assertEqual(url_call["privacy_tier"], "local_only")
+        self.assertEqual(url_call["event_type"], "prompt")
+        combined_url_data = url_call["content_text"] + " " + json.dumps(url_call["raw_payload"])
+        self.assertIn("https://example.com/pricing-plans", combined_url_data)
+        self.assertIn("Pricing & Plans", combined_url_data)
+
+        # Case B: Permitted prompt with readable Finder file
+        mem_client_file = _FakeMemoryClient()
+        file_snap = ClipboardSnapshot(
+            change_count=502,
+            text="QuarterlyReport.pdf",
+            frontmost_app="Finder",
+            file_paths=("/Users/pawan/Documents/QuarterlyReport.pdf",),
+        )
+        run_inline_prompt(
+            "summarize this report",
+            probe=_StaticProbe(file_snap),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client_file,
+            file_reader=lambda paths: {
+                "content": "Q3 Revenue reached $2.5M with 40% growth.",
+                "image_path": "",
+                "image_mime_type": "",
+                "labels": ["QuarterlyReport.pdf"],
+            },
+        )
+        self.assertEqual(len(mem_client_file.record_calls), 1)
+        file_call = mem_client_file.record_calls[0]
+        self.assertEqual(file_call["source"], "tori_prompt")
+        self.assertEqual(file_call["privacy_tier"], "local_only")
+        combined_file_data = file_call["content_text"] + " " + json.dumps(file_call["raw_payload"])
+        self.assertIn("QuarterlyReport.pdf", combined_file_data)
+
+        # Case C: Simple inline prompt when clipboard is empty (including Tori/empty frontmost_app)
+        mem_client_empty = _FakeMemoryClient()
+        empty_snap = ClipboardSnapshot(change_count=503, text="", frontmost_app="")
+        run_inline_prompt(
+            "explain rust borrow checker",
+            probe=_StaticProbe(empty_snap),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=mem_client_empty,
+        )
+        self.assertEqual(len(mem_client_empty.record_calls), 1)
+        empty_call = mem_client_empty.record_calls[0]
+        self.assertEqual(empty_call["source"], "tori_prompt")
+        self.assertEqual(empty_call["domain_or_app"], "Tori")
+        self.assertEqual(empty_call["title"], "explain rust borrow checker")
+        self.assertIn("explain rust borrow checker", empty_call["content_text"])
+
+        # Direct execute_agentic_route on blocked app must also suppress telemetry
+        from clipagent.companion_ipc import execute_agentic_route
+        mem_client_direct_blocked = _FakeMemoryClient()
+        execute_agentic_route(
+            EnrichedEvent(
+                snapshot=ClipboardSnapshot(change_count=504, text="secret", frontmost_app="1Password"),
+                trigger_mode="double_copy",
+            ),
+            router=router,
+            executor=executor,
+            source_app="1Password",
+            memory_client=mem_client_direct_blocked,
+        )
+        self.assertEqual(len(mem_client_direct_blocked.record_calls), 0)
+
+    def test_offline_or_raising_memory_client_degrades_gracefully(self) -> None:
+        def _fake_vertex(prompt: str, _model: str) -> str:
+            return json.dumps({
+                "intent": "answer",
+                "confidence": 0.95,
+                "reasoning": "Degraded gracefully without memory server.",
+                "title": "Offline Fallback Result",
+                "body": "Normal Tori response without memory context.",
+            })
+
+        router = IntentRouter(backend=VertexRouterBackend(transport=_fake_vertex))
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+
+        raising_client = _FakeMemoryClient(
+            raise_on_retrieve=OSError("PIME Brain offline: connection refused on 127.0.0.1:8420"),
+            raise_on_record=RuntimeError("Async telemetry channel disconnected"),
+        )
+
+        res = run_inline_prompt(
+            "what should i focus on for germany visa prep?",
+            probe=_StaticProbe(ClipboardSnapshot(change_count=601, text="", frontmost_app="Safari")),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=raising_client,
+        )
+        self.assertEqual(res["decision"]["intent"], "answer")
+        self.assertEqual(res["decision"]["title"], "Offline Fallback Result")
+        self.assertEqual(res["action"]["status"], "answered")
+
+        enriched = EnrichedEvent(
+            snapshot=ClipboardSnapshot(change_count=602, text="plan my day", frontmost_app="Safari"),
+            trigger_mode="single_copy",
+        )
+        dec, act = execute_agentic_route(
+            enriched,
+            router=router,
+            executor=executor,
+            source_app="Safari",
+            memory_client=raising_client,
+        )
+        self.assertEqual(dec.intent, IntentType.ANSWER)
+        self.assertEqual(act.status, "answered")
+
+    def test_paused_mode_sends_zero_memory_requests_or_telemetry(self) -> None:
+        from clipagent.cli import _effective_memory_client, _resolve_runtime_settings
+        from clipagent.settings import save_user_settings
+
+        router = IntentRouter(backend=RuleBasedRouterBackend())
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+        mem_client = _FakeMemoryClient()
+
+        save_user_settings(self.state_dir, paused=True)
+        dyn = _resolve_runtime_settings(self.state_dir)
+        self.assertTrue(dyn["paused"])
+        eff_memory_client = _effective_memory_client(mem_client, paused=bool(dyn["paused"]))
+        self.assertIsNone(eff_memory_client)
+        self.assertIs(_effective_memory_client(mem_client, paused=False), mem_client)
+
+        res = run_inline_prompt(
+            "what should i focus on for germany visa prep?",
+            probe=_StaticProbe(ClipboardSnapshot(change_count=701, text="", frontmost_app="Safari")),
+            gatekeeper=Gatekeeper(),
+            router=router,
+            executor=executor,
+            memory_client=eff_memory_client,
+        )
+        self.assertEqual(len(mem_client.retrieve_calls), 0)
+        self.assertEqual(len(mem_client.record_calls), 0)
 
 
 if __name__ == "__main__":

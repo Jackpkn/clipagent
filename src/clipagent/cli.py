@@ -38,6 +38,7 @@ from clipagent.companion_ipc import (
 )
 from clipagent.env import load_dotenv_file, load_project_env, mask_api_key, upsert_dotenv_vars
 from clipagent.gatekeeper import Gatekeeper
+from clipagent.memory_client import MemoryClient
 from clipagent.models import ActionResult, ClipboardSnapshot, EnrichedEvent, RouteDecision
 from clipagent.router import (
     DEFAULT_GEMINI_MODEL,
@@ -144,6 +145,14 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _effective_memory_client(
+    memory_client: MemoryClient | None,
+    *,
+    paused: bool,
+) -> MemoryClient | None:
+    return None if paused else memory_client
+
+
 def _process_snapshot(
     snapshot: ClipboardSnapshot,
     *,
@@ -151,6 +160,7 @@ def _process_snapshot(
     gatekeeper: Gatekeeper,
     router: IntentRouter,
     executor: ActionExecutor,
+    memory_client: MemoryClient | None = None,
     on_thinking: Callable[[str], None] | None = None,
     on_stream_preview: Callable[[str, str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
@@ -180,6 +190,7 @@ def _process_snapshot(
         router=router,
         executor=executor,
         source_app=snapshot.frontmost_app,
+        memory_client=memory_client,
         on_thinking=on_thinking,
         on_stream_preview=on_stream_preview,
         pause_on_sensitive=pause_on_sensitive,
@@ -344,6 +355,11 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     on_demand = bool(getattr(args, "on_demand", False))
     pending_cmd_session: PendingCommandSession | None = None
     session_memory = ConversationMemory(max_turns=5)
+    memory_client: MemoryClient | None = None
+    try:
+        memory_client = MemoryClient()
+    except Exception as exc:
+        print(f"[Tori Warning] Failed to initialize MemoryClient: {exc}")
     executor = ActionExecutor(
         state_dir=state_dir,
         on_self_write=gatekeeper.mark_self_write,
@@ -607,12 +623,14 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
                     executor.set_targets(calendar_target=dyn["calendar_target"])
                     active_cancel_event = threading.Event()
+                    eff_memory_client = _effective_memory_client(memory_client, paused=bool(dyn["paused"]))
                     try:
                         res = await asyncio.to_thread(
                             resume_pending_command,
                             sess,
                             router=router,
                             executor=executor,
+                            memory_client=eff_memory_client,
                             on_thinking=_emit_thinking,
                             on_stream_preview=_emit_stream,
                             on_result=_emit_result,
@@ -657,6 +675,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
                     executor.set_targets(calendar_target=dyn["calendar_target"])
                     active_cancel_event = threading.Event()
+                    eff_memory_client = _effective_memory_client(memory_client, paused=bool(dyn["paused"]))
                     try:
                         res = await asyncio.to_thread(
                             run_inline_prompt,
@@ -665,6 +684,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             gatekeeper=gatekeeper,
                             router=router,
                             executor=executor,
+                            memory_client=eff_memory_client,
                             on_thinking=_emit_thinking,
                             on_stream_preview=_emit_stream,
                             on_result=_emit_result,
@@ -723,6 +743,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             )
                 else:
                     active_cancel_event = threading.Event()
+                    eff_memory_client = _effective_memory_client(memory_client, paused=bool(dyn["paused"]))
                     try:
                         pending_cmd_session = None
                         res = await asyncio.to_thread(
@@ -732,6 +753,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             gatekeeper=gatekeeper,
                             router=router,
                             executor=executor,
+                            memory_client=eff_memory_client,
                             on_thinking=_emit_thinking,
                             on_stream_preview=_emit_stream,
                             on_result=_emit_result,

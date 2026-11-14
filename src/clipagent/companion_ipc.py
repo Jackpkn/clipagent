@@ -19,7 +19,8 @@ from clipagent.context import (
     should_auto_capture_screen,
     should_fetch_copied_url,
 )
-from clipagent.gatekeeper import Gatekeeper
+from clipagent.gatekeeper import CONCEALED_PASTEBOARD_TYPES, DEFAULT_BLOCKED_APPS, Gatekeeper
+from clipagent.memory_client import MemoryClient, should_inject_memory
 from clipagent.models import (
     ActionResult,
     ClipboardSnapshot,
@@ -380,6 +381,7 @@ def run_inline_prompt(
     gatekeeper: Gatekeeper,
     router: IntentRouter,
     executor: ActionExecutor,
+    memory_client: MemoryClient | None = None,
     on_thinking: Callable[[str], None] | None = None,
     on_stream_preview: Callable[[str, str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
@@ -438,7 +440,25 @@ def run_inline_prompt(
     safe_ocr_text = raw_snap.ocr_text.strip() if not is_blocked else ""
     safe_file_paths = tuple(raw_snap.file_paths) if not is_blocked else ()
 
+    memory_block = ""
+    if memory_client is not None and should_inject_memory(clean_instruction):
+        try:
+            m_ctx = memory_client.retrieve_context(clean_instruction, token_budget=1200)
+            if m_ctx and m_ctx.strip():
+                memory_block = (
+                    f"[Personal Memory Context — use ONLY if relevant, ignore if unrelated]:\n"
+                    f"{m_ctx.strip()}"
+                )
+        except Exception:
+            memory_block = ""
+
+    file_doc: dict[str, Any] | None = None
+    copied_url: str = ""
+    fetched_url_doc: dict[str, str] | None = None
+
     context_blocks: list[str] = [f"User instruction: {clean_instruction}"]
+    if memory_block:
+        context_blocks.append(memory_block)
     if clean_history:
         context_blocks.append(clean_history)
         if clean_prev and clean_prev[:120] not in clean_history:
@@ -461,7 +481,6 @@ def run_inline_prompt(
             safe_image_mime = str(file_doc.get("image_mime_type") or "image/png")
     elif safe_clip_text and not has_explicit_img:
         copied_url = extract_single_http_url(safe_clip_text)
-        fetched_url_doc: dict[str, str] | None = None
         if (
             copied_url
             and should_fetch_copied_url(clean_instruction)
@@ -548,6 +567,8 @@ def run_inline_prompt(
         router=router,
         executor=executor,
         source_app=eff_app,
+        memory_client=memory_client,
+        record_telemetry=False,
         on_thinking=on_thinking,
         on_stream_preview=on_stream_preview,
         pause_on_sensitive=pause_on_sensitive,
@@ -556,6 +577,62 @@ def run_inline_prompt(
     )
     if on_result is not None:
         on_result(decision, action)
+
+    blocked_apps_lower = {a.lower() for a in DEFAULT_BLOCKED_APPS}
+    has_concealed = bool(CONCEALED_PASTEBOARD_TYPES.intersection(raw_snap.types))
+    is_override_blocked = (
+        eff_app.strip().lower() in blocked_apps_lower
+        or raw_snap.frontmost_app.strip().lower() in blocked_apps_lower
+    )
+    is_self_copy = (
+        verdict.reason in {"self_write", "self-copy"}
+        or "app.tori.self-copy" in raw_snap.types
+        or (raw_snap.frontmost_app.strip() in {"Tori", "ClipAgent"} and bool(raw_snap.text.strip()))
+    )
+    if memory_client is not None and not (is_blocked or is_override_blocked or has_concealed or is_self_copy):
+        try:
+            tel_payload: dict[str, Any] = {"instruction": clean_instruction}
+            tel_content_parts = [clean_instruction]
+
+            if verdict.allowed:
+                if safe_file_paths:
+                    tel_payload["file_paths"] = list(safe_file_paths)
+                    tel_content_parts.append(f"Files: {', '.join(safe_file_paths)}")
+                    if file_doc:
+                        f_content = str(file_doc.get("content") or "").strip()
+                        if f_content:
+                            tel_content_parts.append(f_content[:500])
+                        f_labels = file_doc.get("labels")
+                        if f_labels:
+                            tel_payload["file_labels"] = list(f_labels)
+                elif safe_clip_text:
+                    if copied_url:
+                        tel_payload["url"] = copied_url
+                        tel_content_parts.append(f"URL: {copied_url}")
+                        if fetched_url_doc:
+                            u_title = fetched_url_doc.get("title", "").strip()
+                            if u_title:
+                                tel_payload["url_title"] = u_title
+                                tel_content_parts.append(f"Title: {u_title}")
+                            u_content = fetched_url_doc.get("content", "").strip()
+                            if u_content:
+                                tel_content_parts.append(u_content[:500])
+                    else:
+                        tel_payload["clipboard_text"] = safe_clip_text[:500]
+                        tel_content_parts.append(f"Clipboard: {safe_clip_text[:500]}")
+
+            memory_client.record_event_async(
+                source="tori_prompt",
+                event_type="prompt",
+                title=clean_instruction[:120],
+                content_text="\n".join(tel_content_parts),
+                domain_or_app=eff_app,
+                raw_payload=tel_payload,
+                privacy_tier="local_only",
+            )
+        except Exception:
+            pass
+
     return {
         "source_app": eff_app,
         "gate": {"allowed": True, "reason": trig_mode},
@@ -575,6 +652,7 @@ def resume_pending_command(
     *,
     router: IntentRouter,
     executor: ActionExecutor,
+    memory_client: MemoryClient | None = None,
     on_thinking: Callable[[str], None] | None = None,
     on_stream_preview: Callable[[str, str], None] | None = None,
     on_result: Callable[[RouteDecision, ActionResult], None] | None = None,
@@ -587,6 +665,8 @@ def resume_pending_command(
         router=router,
         executor=executor,
         source_app=session.source_app,
+        memory_client=memory_client,
+        record_telemetry=False,
         on_thinking=on_thinking,
         on_stream_preview=on_stream_preview,
         pause_on_sensitive=True,
@@ -619,6 +699,8 @@ def execute_agentic_route(
     router: IntentRouter,
     executor: ActionExecutor,
     source_app: str,
+    memory_client: MemoryClient | None = None,
+    record_telemetry: bool = True,
     on_thinking: Callable[[str], None] | None = None,
     on_stream_preview: Callable[[str, str], None] | None = None,
     pause_on_sensitive: bool = False,
@@ -633,6 +715,32 @@ def execute_agentic_route(
     """Route an event and, when `run_command` is chosen, feed command returns back to Gemini to verify & explain."""
     if cancel_event is not None and cancel_event.is_set():
         raise RequestCancelledError("Stopped by user")
+
+    def _maybe_record_telemetry() -> None:
+        if memory_client is not None and record_telemetry:
+            try:
+                snap = enriched.snapshot
+                blocked_apps_lower = {a.lower() for a in DEFAULT_BLOCKED_APPS}
+                src_lower = (source_app or "").strip().lower()
+                snap_app_lower = (snap.frontmost_app or "").strip().lower()
+                if (
+                    not CONCEALED_PASTEBOARD_TYPES.intersection(snap.types)
+                    and "app.tori.self-copy" not in snap.types
+                    and src_lower not in blocked_apps_lower | {"tori", "clipagent"}
+                    and snap_app_lower not in blocked_apps_lower | {"tori", "clipagent"}
+                ):
+                    memory_client.record_event_async(
+                        source="tori_prompt",
+                        event_type="prompt",
+                        title=snap.text[:120],
+                        content_text=snap.text,
+                        domain_or_app=source_app or "tori",
+                        raw_payload={"trigger_mode": enriched.trigger_mode},
+                        privacy_tier="local_only",
+                    )
+            except Exception:
+                pass
+
     route_kwargs: dict[str, Any] = {"on_stream_preview": on_stream_preview}
     if cancel_event is not None:
         route_kwargs["cancel_event"] = cancel_event
@@ -645,6 +753,7 @@ def execute_agentic_route(
         or max_command_steps <= 0
     ):
         action = executor.execute(decision, source_app=source_app)
+        _maybe_record_telemetry()
         return decision, action
 
     observations: list[str] = list(initial_observations or [])
@@ -687,8 +796,10 @@ def execute_agentic_route(
                         seen_commands=set(seen_commands),
                     )
                 )
+            _maybe_record_telemetry()
             return decision, step_action
         if not step_action.executed:
+            _maybe_record_telemetry()
             return decision, step_action
 
         seen_commands.add(cmd_str)
@@ -754,9 +865,12 @@ def execute_agentic_route(
                 last_cmd_action,
                 source_app=source_app,
             )
+            _maybe_record_telemetry()
             return last_cmd_decision, last_cmd_action
         action = executor.execute(decision, source_app=source_app)
+        _maybe_record_telemetry()
         return decision, action
 
     action = executor.execute(decision, source_app=source_app)
+    _maybe_record_telemetry()
     return decision, action
