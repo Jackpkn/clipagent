@@ -1,6 +1,7 @@
 """PIME Brain package."""
 
 from pime_brain.config import BrainConfig, PrivacyTier, load_config
+from pime_brain.db import PostgresMemoryStore, create_in_memory_connection_factory
 from pime_brain.models import (
     ActionProposal,
     EventIn,
@@ -12,6 +13,12 @@ from pime_brain.models import (
     RetrieveRequest,
     RetrieveResponse,
     WorldClaim,
+)
+from pime_brain.scrubber import (
+    compute_dedupe_hash,
+    resolve_privacy_tier,
+    scrub_payload,
+    scrub_secrets,
 )
 
 __version__ = "0.1.0"
@@ -30,4 +37,10 @@ __all__ = [
     "RetrieveRequest",
     "RetrieveResponse",
     "WorldClaim",
+    "PostgresMemoryStore",
+    "create_in_memory_connection_factory",
+    "compute_dedupe_hash",
+    "resolve_privacy_tier",
+    "scrub_payload",
+    "scrub_secrets",
 ]
