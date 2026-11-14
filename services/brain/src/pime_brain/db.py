@@ -455,6 +455,7 @@ class PostgresMemoryStore:
         max_privacy_tier: PrivacyTier = "local_only",
         limit: int = 20,
         status: str | None = "active",
+        as_of: datetime | None = None,
     ) -> list[tuple[MemoryRecord, float]]:
         """Searches memories using cosine similarity over pgvector embeddings."""
         if not query_embedding:
@@ -475,6 +476,9 @@ class PostgresMemoryStore:
         if status is not None:
             query.append("AND status = %s")
             params.append(status)
+        if as_of is not None:
+            query.append("AND first_seen_at <= %s")
+            params.append(as_of)
 
         query.append("ORDER BY embedding <=> %s::vector ASC LIMIT %s;")
         params.append(emb_param)
@@ -494,6 +498,7 @@ class PostgresMemoryStore:
         max_privacy_tier: PrivacyTier = "local_only",
         limit: int = 20,
         status: str | None = "active",
+        as_of: datetime | None = None,
     ) -> list[tuple[MemoryRecord, float]]:
         """Searches memories using Postgres full-text search ts_rank and plainto_tsquery."""
         if not query or not query.strip():
@@ -513,6 +518,9 @@ class PostgresMemoryStore:
         if status is not None:
             sql_parts.append("AND status = %s")
             params.append(status)
+        if as_of is not None:
+            sql_parts.append("AND first_seen_at <= %s")
+            params.append(as_of)
 
         sql_parts.append("ORDER BY score DESC LIMIT %s;")
         params.append(limit)
@@ -599,6 +607,7 @@ class PostgresMemoryStore:
         query_embedding: list[float] | None = None,
         *,
         limit: int = 10,
+        as_of: datetime | None = None,
     ) -> list[WorldClaim]:
         """Searches world claims via vector similarity and/or full-text search."""
         results: list[WorldClaim] = []
@@ -607,18 +616,27 @@ class PostgresMemoryStore:
         # 1. Vector branch if query_embedding is provided
         if query_embedding is not None:
             emb_param = f"[{','.join(str(float(x)) for x in query_embedding)}]"
-            sql = """
-            SELECT id, claim_text, verification_status, confidence, source_url,
-                   source_publication_date, observed_timestamp, embedding, embedding_model,
-                   (1.0 - (embedding <=> %s::vector)) AS score
-            FROM world_claims
-            WHERE embedding IS NOT NULL
-            ORDER BY embedding <=> %s::vector ASC
-            LIMIT %s;
-            """
+            query_parts = [
+                """
+                SELECT id, claim_text, verification_status, confidence, source_url,
+                       source_publication_date, observed_timestamp, embedding, embedding_model,
+                       (1.0 - (embedding <=> %s::vector)) AS score
+                FROM world_claims
+                WHERE embedding IS NOT NULL
+                """
+            ]
+            params: list[Any] = [emb_param]
+            if as_of is not None:
+                query_parts.append("AND observed_timestamp <= %s")
+                params.append(as_of)
+            query_parts.append("ORDER BY embedding <=> %s::vector ASC LIMIT %s;")
+            params.append(emb_param)
+            params.append(limit)
+
+            sql = " ".join(query_parts)
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(sql, (emb_param, emb_param, limit))
+                    cur.execute(sql, tuple(params))
                     for row in cur.fetchall():
                         claim = self._row_to_world_claim(row)
                         if claim.id not in seen_ids:
@@ -628,18 +646,26 @@ class PostgresMemoryStore:
         # 2. FTS branch if query is non-empty and budget remains
         if query and query.strip() and len(results) < limit:
             remaining = limit - len(results)
-            sql = """
-            SELECT id, claim_text, verification_status, confidence, source_url,
-                   source_publication_date, observed_timestamp, embedding, embedding_model,
-                   ts_rank(tsv, plainto_tsquery('english', %s)) AS score
-            FROM world_claims
-            WHERE tsv @@ plainto_tsquery('english', %s)
-            ORDER BY score DESC
-            LIMIT %s;
-            """
+            query_parts = [
+                """
+                SELECT id, claim_text, verification_status, confidence, source_url,
+                       source_publication_date, observed_timestamp, embedding, embedding_model,
+                       ts_rank(tsv, plainto_tsquery('english', %s)) AS score
+                FROM world_claims
+                WHERE tsv @@ plainto_tsquery('english', %s)
+                """
+            ]
+            params = [query, query]
+            if as_of is not None:
+                query_parts.append("AND observed_timestamp <= %s")
+                params.append(as_of)
+            query_parts.append("ORDER BY score DESC LIMIT %s;")
+            params.append(remaining)
+
+            sql = " ".join(query_parts)
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(sql, (query, query, remaining))
+                    cur.execute(sql, tuple(params))
                     for row in cur.fetchall():
                         claim = self._row_to_world_claim(row)
                         if claim.id not in seen_ids:
@@ -648,16 +674,24 @@ class PostgresMemoryStore:
 
         # 3. Fallback: if both are empty/none, return recent claims
         if not results and query_embedding is None and not (query and query.strip()):
-            sql = """
-            SELECT id, claim_text, verification_status, confidence, source_url,
-                   source_publication_date, observed_timestamp, embedding, embedding_model
-            FROM world_claims
-            ORDER BY observed_timestamp DESC
-            LIMIT %s;
-            """
+            query_parts = [
+                """
+                SELECT id, claim_text, verification_status, confidence, source_url,
+                       source_publication_date, observed_timestamp, embedding, embedding_model
+                FROM world_claims
+                """
+            ]
+            params = []
+            if as_of is not None:
+                query_parts.append("WHERE observed_timestamp <= %s")
+                params.append(as_of)
+            query_parts.append("ORDER BY observed_timestamp DESC LIMIT %s;")
+            params.append(limit)
+
+            sql = " ".join(query_parts)
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(sql, (limit,))
+                    cur.execute(sql, tuple(params))
                     for row in cur.fetchall():
                         claim = self._row_to_world_claim(row)
                         if claim.id not in seen_ids:
@@ -1288,6 +1322,15 @@ def _calc_token_overlap_rank(query_tokens: list[str], text: str) -> float:
     return float(matches) / max(len(query_tokens), 1)
 
 
+def _dt_le(a: datetime | None, b: datetime | None) -> bool:
+    """Safe comparison ensuring naive and aware datetimes are compared in UTC."""
+    if a is None or b is None:
+        return True
+    a_norm = a if a.tzinfo is not None else a.replace(tzinfo=timezone.utc)
+    b_norm = b if b.tzinfo is not None else b.replace(tzinfo=timezone.utc)
+    return a_norm <= b_norm
+
+
 # ============================================================================
 # In-Memory Database Double for Hermetic Unit Testing
 # ============================================================================
@@ -1588,8 +1631,14 @@ class _InMemoryCursor:
             emb_param = params[0]
             allowed_tiers = params[1]
             status_filter = None
+            as_of_val = None
+            param_idx = 2
             if "AND status = %s" in q:
-                status_filter = params[2]
+                status_filter = params[param_idx]
+                param_idx += 1
+            if "AND first_seen_at <= %s" in q:
+                as_of_val = params[param_idx]
+                param_idx += 1
             limit = params[-1]
 
             q_vec = None
@@ -1604,9 +1653,10 @@ class _InMemoryCursor:
             for m in self.state.memories.values():
                 if m["privacy_tier"] in allowed_tiers:
                     if status_filter is None or m["status"] == status_filter:
-                        if m["embedding"] is not None and q_vec is not None:
-                            sim = _calc_cosine_similarity(q_vec, m["embedding"])
-                            scored.append((m, sim))
+                        if as_of_val is None or _dt_le(m.get("first_seen_at"), as_of_val):
+                            if m["embedding"] is not None and q_vec is not None:
+                                sim = _calc_cosine_similarity(q_vec, m["embedding"])
+                                scored.append((m, sim))
             scored.sort(key=lambda x: x[1], reverse=True)
             sliced = scored[:limit]
             self.results = [
@@ -1635,8 +1685,14 @@ class _InMemoryCursor:
             query_text = params[0]
             allowed_tiers = params[1]
             status_filter = None
+            as_of_val = None
+            param_idx = 3
             if "AND status = %s" in q:
-                status_filter = params[3]
+                status_filter = params[param_idx]
+                param_idx += 1
+            if "AND first_seen_at <= %s" in q:
+                as_of_val = params[param_idx]
+                param_idx += 1
             limit = params[-1]
 
             q_tokens = [t.lower() for t in re.findall(r"\b\w+\b", str(query_text)) if t.strip()]
@@ -1644,10 +1700,11 @@ class _InMemoryCursor:
             for m in self.state.memories.values():
                 if m["privacy_tier"] in allowed_tiers:
                     if status_filter is None or m["status"] == status_filter:
-                        text = f"{m['summary']} {m['detail']}"
-                        rank = _calc_token_overlap_rank(q_tokens, text)
-                        if rank > 0:
-                            scored_fts.append((m, rank))
+                        if as_of_val is None or _dt_le(m.get("first_seen_at"), as_of_val):
+                            text = f"{m['summary']} {m['detail']}"
+                            rank = _calc_token_overlap_rank(q_tokens, text)
+                            if rank > 0:
+                                scored_fts.append((m, rank))
             scored_fts.sort(key=lambda x: x[1], reverse=True)
             sliced = scored_fts[:limit]
             self.results = [
@@ -2066,6 +2123,13 @@ class _InMemoryCursor:
 
         # 23. SELECT FROM world_claims
         if "FROM world_claims" in q:
+            as_of_val = None
+            if "AND observed_timestamp <= %s" in q or "WHERE observed_timestamp <= %s" in q:
+                for p in params:
+                    if isinstance(p, datetime):
+                        as_of_val = p
+                        break
+
             if "embedding <=>" in q:
                 emb_param = params[0]
                 limit = params[-1]
@@ -2079,9 +2143,10 @@ class _InMemoryCursor:
 
                 scored_wc: list[tuple[dict[str, Any], float]] = []
                 for c in self.state.world_claims.values():
-                    if c["embedding"] is not None and q_vec is not None:
-                        sim = _calc_cosine_similarity(q_vec, c["embedding"])
-                        scored_wc.append((c, sim))
+                    if as_of_val is None or _dt_le(c.get("observed_timestamp"), as_of_val):
+                        if c["embedding"] is not None and q_vec is not None:
+                            sim = _calc_cosine_similarity(q_vec, c["embedding"])
+                            scored_wc.append((c, sim))
                 scored_wc.sort(key=lambda x: x[1], reverse=True)
                 self.results = [
                     (
@@ -2107,9 +2172,10 @@ class _InMemoryCursor:
                 q_tokens = [t.lower() for t in re.findall(r"\b\w+\b", str(query_text)) if t.strip()]
                 scored_wc_fts: list[tuple[dict[str, Any], float]] = []
                 for c in self.state.world_claims.values():
-                    rank = _calc_token_overlap_rank(q_tokens, c["claim_text"])
-                    if rank > 0:
-                        scored_wc_fts.append((c, rank))
+                    if as_of_val is None or _dt_le(c.get("observed_timestamp"), as_of_val):
+                        rank = _calc_token_overlap_rank(q_tokens, c["claim_text"])
+                        if rank > 0:
+                            scored_wc_fts.append((c, rank))
                 scored_wc_fts.sort(key=lambda x: x[1], reverse=True)
                 self.results = [
                     (
@@ -2129,8 +2195,11 @@ class _InMemoryCursor:
                 self.rowcount = len(self.results)
                 return
 
-            limit = params[0] if params else 10
-            claims = list(self.state.world_claims.values())
+            limit = params[0] if params and isinstance(params[0], int) else (params[-1] if params and isinstance(params[-1], int) else 10)
+            claims = [
+                c for c in self.state.world_claims.values()
+                if as_of_val is None or _dt_le(c.get("observed_timestamp"), as_of_val)
+            ]
             claims.sort(key=lambda x: x["observed_timestamp"], reverse=True)
             self.results = [
                 (

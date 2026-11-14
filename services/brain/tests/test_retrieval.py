@@ -477,6 +477,185 @@ def test_db_search_methods_and_world_claims(
     assert found_claims[0].claim_text == claim.claim_text
 
 
+def test_as_of_temporal_filtering_across_memories_intents_graph_and_claims(
+    retriever: HybridRetriever,
+    mem_store: PostgresMemoryStore,
+    mem_graph: BiTemporalGraphStore,
+    test_gateway: ModelGateway,
+):
+    """Verifies as_of point-in-time temporal filtering across memories, intents, claims, and graph edges."""
+    t_early = datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc)
+    t_mid = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+    t_late = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    emb_early = test_gateway.embed("User lives in Seattle Washington")
+    emb_late = test_gateway.embed("User relocated to Amsterdam Netherlands")
+
+    # 1. Memories
+    m_early = MemoryRecord(
+        id=uuid4(),
+        plane="semantic",
+        privacy_tier="local_only",
+        summary="User lives in Seattle Washington",
+        first_seen_at=t_early,
+        last_seen_at=t_early,
+        embedding=emb_early,
+    )
+    m_late = MemoryRecord(
+        id=uuid4(),
+        plane="semantic",
+        privacy_tier="local_only",
+        summary="User relocated to Amsterdam Netherlands",
+        first_seen_at=t_late,
+        last_seen_at=t_late,
+        embedding=emb_late,
+    )
+    mem_store.insert_memory(m_early)
+    mem_store.insert_memory(m_late)
+
+    # 2. Intent Hypotheses
+    i_early = IntentHypothesis(
+        id=uuid4(),
+        title="Learn Golang concurrency",
+        latent_goal="Master Goroutines and Channels",
+        privacy_tier="local_only",
+        first_observed_at=t_early,
+        last_observed_at=t_early,
+        confidence=0.8,
+    )
+    i_late = IntentHypothesis(
+        id=uuid4(),
+        title="Learn Rust Tokio async",
+        latent_goal="Master async Rust ecosystem",
+        privacy_tier="local_only",
+        first_observed_at=t_late,
+        last_observed_at=t_late,
+        confidence=0.8,
+    )
+    mem_store.upsert_intent_hypothesis(i_early)
+    mem_store.upsert_intent_hypothesis(i_late)
+
+    # 3. World Claims
+    c_early = WorldClaim(
+        id=uuid4(),
+        claim_text="Seattle tech minimum compensation 2024",
+        observed_timestamp=t_early,
+        embedding=emb_early,
+    )
+    c_late = WorldClaim(
+        id=uuid4(),
+        claim_text="Amsterdam 30 percent ruling revision 2025",
+        observed_timestamp=t_late,
+        embedding=emb_late,
+    )
+    mem_store.insert_world_claim(c_early)
+    mem_store.insert_world_claim(c_late)
+
+    # 4. Bi-Temporal Graph Edges
+    mem_graph.upsert_node("Person", "user", "User", privacy_tier="local_only")
+    mem_graph.upsert_node("City", "seattle", "Seattle", privacy_tier="local_only")
+    mem_graph.upsert_node("City", "amsterdam", "Amsterdam", privacy_tier="local_only")
+
+    e1 = mem_graph.assert_edge(
+        "user", "LIVES_IN", "seattle",
+        valid_at=t_early,
+        source_event_id="evt-early", privacy_tier="local_only"
+    )
+    mem_graph.invalidate_edge(e1, invalid_at=t_late, by_event_id="evt-late")
+    mem_graph.assert_edge(
+        "user", "LIVES_IN", "amsterdam",
+        valid_at=t_late,
+        source_event_id="evt-late", privacy_tier="local_only"
+    )
+
+    # Direct store queries with as_of=t_mid
+    vec_res = mem_store.search_memories_vector(emb_late, as_of=t_mid, limit=10)
+    assert all("Amsterdam" not in r[0].summary for r in vec_res)
+    assert any("Seattle" in r[0].summary for r in vec_res)
+
+    fts_res = mem_store.search_memories_fts("Amsterdam", as_of=t_mid, limit=10)
+    assert len(fts_res) == 0
+
+    claim_res = mem_store.search_world_claims("Amsterdam", as_of=t_mid, limit=10)
+    assert len(claim_res) == 0
+
+    # HybridRetriever query with as_of=t_mid
+    req = RetrieveRequest(query="Where does user live and what to learn?", as_of=t_mid, max_privacy_tier="local_only")
+    resp = retriever.retrieve(req)
+
+    # Only early facts/intents/claims valid at t_mid may appear
+    assert any("Seattle" in f for f in resp.confirmed_facts)
+    assert not any("Amsterdam" in f for f in resp.confirmed_facts)
+
+    assert any(h["title"] == "Learn Golang concurrency" for h in resp.active_hypotheses)
+    assert not any(h["title"] == "Learn Rust Tokio async" for h in resp.active_hypotheses)
+
+    assert not any("Amsterdam" in c["claim_text"] for c in resp.world_claims)
+
+
+def test_short_token_stopwords_do_not_falsely_match_skills_or_hypotheses(
+    retriever: HybridRetriever,
+    mem_store: PostgresMemoryStore,
+    compiler: BriefCompiler,
+):
+    """Verifies short 2-letter tokens ('in', 'at', 'to', 'on') do not falsely match skills or hypotheses via substring."""
+    # Write skill with trigger 'testing'
+    compiler.write_procedural_skill(
+        name="Python Unit Testing Standards",
+        slug="python-testing",
+        privacy_tier="local_only",
+        triggers=["testing"],
+        guidance="Always write pytest test suites.",
+    )
+    compiler.write_procedural_skill(
+        name="Rust Tokio Async Guide",
+        slug="rust-async",
+        privacy_tier="local_only",
+        triggers=["rust", "tokio"],
+        guidance="Use Tokio runtime for async tasks.",
+    )
+
+    # Intent with title containing 'in' as part of other words like 'Internship'
+    intent = IntentHypothesis(
+        id=uuid4(),
+        title="Engineering Internship in Berlin",
+        latent_goal="Gain European software engineering experience",
+        privacy_tier="local_only",
+        status="active",
+        confidence=0.7,
+    )
+    mem_store.upsert_intent_hypothesis(intent)
+
+    # Query with stopwords and short words: 'in' is inside 'testing' as substring!
+    # With whole-word matching, 'in', 'at', 'on', 'to' must NOT trigger 'testing'!
+    req = RetrieveRequest(
+        query="I am in Berlin at work on vacation to relax",
+        max_privacy_tier="local_only",
+    )
+    resp = retriever.retrieve(req)
+
+    # 'testing' skill must NOT be triggered by 'in'
+    skill_slugs = [s["slug"] for s in resp.procedural_skills]
+    assert "python-testing" not in skill_slugs
+    assert "rust-async" not in skill_slugs
+
+    # Pure stopword query must not falsely boost overlap scores
+    req_stopwords = RetrieveRequest(
+        query="at to on in",
+        max_privacy_tier="local_only",
+    )
+    resp_stopwords = retriever.retrieve(req_stopwords)
+    assert "python-testing" not in [s["slug"] for s in resp_stopwords.procedural_skills]
+
+    # Meaningful domain query properly matches
+    req_valid = RetrieveRequest(
+        query="python unit testing guidelines",
+        max_privacy_tier="local_only",
+    )
+    resp_valid = retriever.retrieve(req_valid)
+    assert "python-testing" in [s["slug"] for s in resp_valid.procedural_skills]
+
+
 @pytest.mark.skipif(
     not is_service_connectable("127.0.0.1", 5433) or not is_service_connectable("127.0.0.1", 6380),
     reason="Requires live Postgres :5433 and FalkorDB :6380",

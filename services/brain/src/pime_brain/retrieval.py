@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pime_brain.briefs import BriefCompiler, _parse_yaml_frontmatter
 from pime_brain.config import BrainConfig, PrivacyTier
-from pime_brain.db import PostgresMemoryStore
+from pime_brain.db import PostgresMemoryStore, _dt_le
 from pime_brain.graph import BiTemporalGraphStore, allowed_tiers_for
 from pime_brain.llm import ModelGateway
 from pime_brain.models import (
@@ -20,6 +20,24 @@ from pime_brain.models import (
 from pime_brain.scrubber import scrub_secrets
 
 VALID_PRIVACY_TIERS: set[str] = {"local_only", "sanitized_cloud", "public"}
+
+STOPWORDS: set[str] = {
+    "a", "an", "the", "and", "or", "in", "on", "at", "to", "for", "of", "with",
+    "by", "from", "as", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "it", "its", "this", "that",
+    "these", "those", "i", "you", "he", "she", "we", "they", "me", "my",
+    "your", "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+}
+
+SHORT_PROGRAMMING_TERMS: set[str] = {
+    "go", "rs", "db", "ml", "ai", "ui", "ci", "cd", "js", "ts", "py", "sh", "os", "ip",
+}
+
+
+def _extract_meaningful_tokens(text: str) -> set[str]:
+    """Extracts lowercase word tokens excluding common stopwords and short non-domain words."""
+    words = {w.lower() for w in re.findall(r"\b[\w\-]+\b", text) if w.strip()}
+    return {w for w in words if w not in STOPWORDS and (len(w) >= 3 or w in SHORT_PROGRAMMING_TERMS)}
 
 
 class HybridRetriever:
@@ -81,6 +99,7 @@ class HybridRetriever:
                     max_privacy_tier=req.max_privacy_tier,
                     limit=req.top_k,
                     status="active",
+                    as_of=req.as_of,
                 )
             except Exception:
                 vector_matches = []
@@ -96,6 +115,7 @@ class HybridRetriever:
                     max_privacy_tier=req.max_privacy_tier,
                     limit=req.top_k,
                     status="active",
+                    as_of=req.as_of,
                 )
             except Exception:
                 fts_matches = []
@@ -119,9 +139,11 @@ class HybridRetriever:
         # Collect candidate memories from vector, FTS, and recent active memories
         all_candidate_memories: dict[UUID, MemoryRecord] = {}
         for m, _ in vector_matches:
-            all_candidate_memories[m.id] = m
+            if req.as_of is None or _dt_le(m.first_seen_at, req.as_of):
+                all_candidate_memories[m.id] = m
         for m, _ in fts_matches:
-            all_candidate_memories[m.id] = m
+            if req.as_of is None or _dt_le(m.first_seen_at, req.as_of):
+                all_candidate_memories[m.id] = m
 
         if pagerank_results:
             try:
@@ -131,7 +153,8 @@ class HybridRetriever:
                     limit=50,
                 )
                 for m in recent_mems:
-                    all_candidate_memories[m.id] = m
+                    if req.as_of is None or _dt_le(m.first_seen_at, req.as_of):
+                        all_candidate_memories[m.id] = m
             except Exception:
                 pass
 
@@ -169,15 +192,16 @@ class HybridRetriever:
         if req.as_of is not None:
             raw_intents = [
                 it for it in raw_intents
-                if it.first_observed_at <= req.as_of
+                if _dt_le(it.first_observed_at, req.as_of)
             ]
 
-        # Rank hypotheses by query token overlap + seed entity boost
-        token_set = set(raw_tokens)
+        # Rank hypotheses by whole-word token overlap + seed entity boost
+        meaningful_tokens = _extract_meaningful_tokens(req.query)
         matched_intents: list[tuple[Any, float]] = []
         for it in raw_intents:
             it_text = f"{it.title} {it.latent_goal} {' '.join(it.related_entities)}".lower()
-            overlap = sum(1 for tok in token_set if tok in it_text)
+            it_tokens = set(re.findall(r"\b[\w\-]+\b", it_text))
+            overlap = len(meaningful_tokens & it_tokens)
             entity_boost = sum(1 for e in it.related_entities if e.lower() in seed_slugs)
             score = (1.0 + overlap + 2.0 * entity_boost) * float(it.confidence)
             matched_intents.append((it, score))
@@ -204,6 +228,7 @@ class HybridRetriever:
                 req.query,
                 query_embedding=query_embedding,
                 limit=req.top_k,
+                as_of=req.as_of,
             )
         except Exception:
             raw_claims = []
@@ -288,6 +313,8 @@ class HybridRetriever:
 
         # Procedural skills filtering
         procedural_skills: list[dict[str, Any]] = []
+        q_lower = req.query.lower()
+
         for skill_file in sorted(self.brief_compiler.skills_dir.glob("*.md")):
             try:
                 content = skill_file.read_text(encoding="utf-8")
@@ -296,22 +323,31 @@ class HybridRetriever:
                 if skill_tier not in allowed_tiers:
                     continue
 
-                triggers = [str(tr).lower() for tr in (metadata.get("triggers") or [])]
+                triggers = [str(tr).strip().lower() for tr in (metadata.get("triggers") or []) if str(tr).strip()]
                 skill_name = metadata.get("name", skill_file.stem)
                 skill_slug = metadata.get("slug", skill_file.stem)
 
-                # Check query relevance
+                # Check query relevance using exact phrase or whole-word token matching (no substring false positives)
                 matches = False
                 if not triggers:
                     matches = True
                 else:
-                    q_lower = req.query.lower()
                     for tr in triggers:
-                        if tr in q_lower or any(tok in tr for tok in raw_tokens):
+                        # 1. Exact phrase / word-boundary match of trigger in query
+                        if re.search(r"\b" + re.escape(tr) + r"\b", q_lower):
                             matches = True
                             break
-                    if not matches and (skill_slug.lower() in q_lower or skill_name.lower() in q_lower):
-                        matches = True
+                        # 2. Whole-word token intersection (excluding stopwords)
+                        tr_tokens = _extract_meaningful_tokens(tr)
+                        if tr_tokens and (tr_tokens & meaningful_tokens):
+                            matches = True
+                            break
+                    if not matches:
+                        # Check whole-word match on skill slug or name
+                        if re.search(r"\b" + re.escape(skill_slug.lower()) + r"\b", q_lower) or (
+                            _extract_meaningful_tokens(skill_name) & meaningful_tokens
+                        ):
+                            matches = True
 
                 if matches:
                     guidance = body.strip()
