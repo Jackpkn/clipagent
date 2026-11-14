@@ -2,6 +2,11 @@
 
 from pime_brain.config import BrainConfig, PrivacyTier, load_config
 from pime_brain.db import PostgresMemoryStore, create_in_memory_connection_factory
+from pime_brain.graph import (
+    BiTemporalGraphStore,
+    allowed_tiers_for,
+    create_in_memory_graph,
+)
 from pime_brain.models import (
     ActionProposal,
     EventIn,
@@ -39,6 +44,9 @@ __all__ = [
     "WorldClaim",
     "PostgresMemoryStore",
     "create_in_memory_connection_factory",
+    "BiTemporalGraphStore",
+    "allowed_tiers_for",
+    "create_in_memory_graph",
     "compute_dedupe_hash",
     "resolve_privacy_tier",
     "scrub_payload",
