@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PIME Browser Collector Settings</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-hover: #0284c7;
+      --danger: #f43f5e;
+      --success: #34d399;
+    }
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      margin: 0;
+      padding: 24px;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 640px;
+      margin: 0 auto;
+      background: var(--card-bg);
+      padding: 28px;
+      border-radius: 12px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+      border: 1px solid var(--border);
+    }
+    h1 {
+      margin-top: 0;
+      font-size: 1.5rem;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    p.description {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      margin-bottom: 24px;
+    }
+    .form-group {
+      margin-bottom: 18px;
+    }
+    label {
+      display: block;
+      font-weight: 500;
+      margin-bottom: 6px;
+      font-size: 0.9rem;
+    }
+    .label-hint {
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      font-weight: normal;
+    }
+    input[type="text"],
+    input[type="password"],
+    select,
+    textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.95rem;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input:focus,
+    select:focus,
+    textarea:focus {
+      border-color: var(--primary);
+    }
+    .checkbox-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .checkbox-group input {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+    .btn-row {
+      display: flex;
+      gap: 12px;
+      margin-top: 24px;
+      flex-wrap: wrap;
+    }
+    button {
+      padding: 10px 18px;
+      border-radius: 6px;
+      font-weight: 500;
+      cursor: pointer;
+      font-size: 0.9rem;
+      border: none;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: #0f172a;
+    }
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+    .btn-secondary {
+      background: var(--border);
+      color: var(--text);
+    }
+    .btn-secondary:hover {
+      background: #475569;
+    }
+    .status-msg {
+      margin-top: 18px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      font-size: 0.875rem;
+      display: none;
+    }
+    .status-msg.success {
+      display: block;
+      background: rgba(52, 211, 153, 0.15);
+      border: 1px solid var(--success);
+      color: var(--success);
+    }
+    .status-msg.error {
+      display: block;
+      background: rgba(244, 63, 94, 0.15);
+      border: 1px solid var(--danger);
+      color: var(--danger);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>PIME Collector Settings</h1>
+    <p class="description">
+      Configure connection to PIME Brain and privacy ingestion thresholds.
+    </p>
+
+    <form id="optionsForm">
+      <div class="form-group">
+        <label for="brainUrl">Brain API URL</label>
+        <input type="text" id="brainUrl" placeholder="http://127.0.0.1:8420" required>
+      </div>
+
+      <div class="form-group">
+        <label for="authToken">
+          Auth Token
+          <span class="label-hint">(from ~/.pime/auth_token)</span>
+        </label>
+        <input type="password" id="authToken" placeholder="Enter bearer auth token">
+      </div>
+
+      <div class="form-group">
+        <label for="defaultPrivacyTier">Default Privacy Tier</label>
+        <select id="defaultPrivacyTier">
+          <option value="local_only">local_only (Strict local privacy)</option>
+          <option value="sanitized_cloud">sanitized_cloud (Opt-in scrubbed cloud sharing)</option>
+        </select>
+        <span class="label-hint">AI chat sessions always emit local_only regardless of this setting.</span>
+      </div>
+
+      <div class="form-group">
+        <label for="allowlist">
+          Domain Allowlist
+          <span class="label-hint">(comma or newline separated; overrides default denylist)</span>
+        </label>
+        <textarea id="allowlist" rows="2" placeholder="notion.so"></textarea>
+      </div>
+
+      <div class="form-group">
+        <label for="denylist">
+          Additional Blocklist
+          <span class="label-hint">(comma or newline separated)</span>
+        </label>
+        <textarea id="denylist" rows="2" placeholder="unwanted-domain.com"></textarea>
+      </div>
+
+      <div class="form-group checkbox-group">
+        <input type="checkbox" id="paused">
+        <label for="paused" style="margin-bottom: 0;">Pause Collection</label>
+      </div>
+
+      <div class="btn-row">
+        <button type="submit" class="btn-primary" id="saveBtn">Save Settings</button>
+        <button type="button" class="btn-secondary" id="testConnectionBtn">Test Connection</button>
+        <button type="button" class="btn-secondary" id="togglePauseBtn">Pause Capture</button>
+        <button type="button" class="btn-secondary" id="flushQueueBtn">Flush Queue Now</button>
+      </div>
+    </form>
+
+    <div id="status" class="status-msg" role="status"></div>
+  </div>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

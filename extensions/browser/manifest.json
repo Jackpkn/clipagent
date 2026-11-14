@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "PIME Browser Collector",
+  "version": "0.1.0",
+  "description": "Privacy-filtered web search, settled page, and AI chat collector for PIME Brain",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8420/*",
+    "http://localhost:8420/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  }
+}
