@@ -40,6 +40,7 @@ interface ActiveVisit {
   focusStartTime: number | null;
   accumulatedDwellMs: number;
   settledEmitted: boolean;
+  timerId: ReturnType<typeof setTimeout> | null;
 }
 
 export class DwellTracker {
@@ -71,13 +72,21 @@ export class DwellTracker {
     if (newConfig.dwellThresholdMs !== undefined) {
       this.dwellThresholdMs = newConfig.dwellThresholdMs;
     }
+    // If paused became true, cancel all prompt timers and drop active visits
+    if (this.config.paused) {
+      for (const visit of this.activeVisits.values()) {
+        this.clearVisitTimer(visit);
+      }
+      this.activeVisits.clear();
+      this.persistActiveVisits();
+    }
   }
 
   getConfig(): TrackerConfig {
     return { ...this.config };
   }
 
-  private isBlocked(url: string, incognito?: boolean): boolean {
+  isBlocked(url: string, incognito?: boolean): boolean {
     if (this.config.paused) return true;
     if (incognito) return true;
     return isUrlBlocked(url, {
@@ -86,47 +95,162 @@ export class DwellTracker {
     });
   }
 
+  private clearVisitTimer(visit: ActiveVisit): void {
+    if (visit.timerId !== null) {
+      clearTimeout(visit.timerId);
+      visit.timerId = null;
+    }
+  }
+
+  private scheduleVisitTimer(visit: ActiveVisit): void {
+    this.clearVisitTimer(visit);
+    if (visit.settledEmitted || !visit.focused || visit.focusStartTime === null) {
+      return;
+    }
+    const activeMs =
+      visit.accumulatedDwellMs + Math.max(0, this.nowFn() - visit.focusStartTime);
+    const remainingMs = Math.max(0, this.dwellThresholdMs - activeMs);
+    if (remainingMs <= 0) {
+      this.checkAndEmitSettled(visit);
+    } else {
+      visit.timerId = setTimeout(() => {
+        visit.timerId = null;
+        if (visit.focused && visit.focusStartTime !== null) {
+          const delta = Math.max(0, this.nowFn() - visit.focusStartTime);
+          visit.accumulatedDwellMs += delta;
+          visit.focusStartTime = this.nowFn();
+          this.checkAndEmitSettled(visit);
+        }
+      }, remainingMs);
+    }
+  }
+
+  private async persistActiveVisits(): Promise<void> {
+    if (typeof chrome !== "undefined" && chrome?.storage?.session) {
+      try {
+        const serializable: Record<string, any> = {};
+        for (const [tabId, v] of this.activeVisits.entries()) {
+          serializable[String(tabId)] = {
+            tabId: v.tabId,
+            url: v.url,
+            title: v.title,
+            domain: v.domain,
+            snippet: v.snippet,
+            incognito: v.incognito,
+            focused: v.focused,
+            focusStartTime: v.focusStartTime,
+            accumulatedDwellMs: v.accumulatedDwellMs,
+            settledEmitted: v.settledEmitted,
+          };
+        }
+        await chrome.storage.session.set({ pime_active_visits: serializable });
+      } catch {
+        // Session storage failure safely ignored
+      }
+    }
+  }
+
+  restoreVisits(data: Record<string, any>): void {
+    for (const [key, v] of Object.entries(data)) {
+      const tabId = Number(key);
+      if (!isNaN(tabId) && v?.url && !this.isBlocked(v.url, v.incognito)) {
+        const visit: ActiveVisit = {
+          tabId,
+          url: v.url,
+          title: v.title || "",
+          domain: v.domain || "",
+          snippet: v.snippet || "",
+          incognito: Boolean(v.incognito),
+          focused: Boolean(v.focused),
+          focusStartTime: v.focusStartTime,
+          accumulatedDwellMs: v.accumulatedDwellMs || 0,
+          settledEmitted: Boolean(v.settledEmitted),
+          timerId: null,
+        };
+        this.activeVisits.set(tabId, visit);
+        if (visit.focused) {
+          this.scheduleVisitTimer(visit);
+        }
+      }
+    }
+  }
+
   /**
    * Records active focus on a tab.
-   * Starts or resumes dwell clock ONLY if non-incognito, not paused, and URL is allowed.
+   * Finalizes any prior visit on this tab if URL changed, and resets timer cleanly.
+   * If new URL is blocked or incognito, drops prior visit without leaking.
    */
-  recordFocus(tabId: number, meta: TabMeta): void {
+  async recordFocus(tabId: number, meta: TabMeta): Promise<void> {
     const now = this.nowFn();
+    const isNewBlocked = this.isBlocked(meta.url, meta.incognito);
+    const existingVisit = this.activeVisits.get(tabId);
 
-    if (this.isBlocked(meta.url, meta.incognito)) {
-      this.activeVisits.delete(tabId);
+    // If there was an existing visit on this tab
+    if (existingVisit) {
+      this.clearVisitTimer(existingVisit);
+
+      // If URL changed or new URL is blocked/incognito
+      if (existingVisit.url !== meta.url || isNewBlocked) {
+        // Accumulate dwell on the prior visit
+        if (existingVisit.focused && existingVisit.focusStartTime !== null) {
+          const delta = Math.max(0, now - existingVisit.focusStartTime);
+          existingVisit.accumulatedDwellMs += delta;
+          existingVisit.focused = false;
+          existingVisit.focusStartTime = null;
+        }
+
+        // Evaluate prior visit ONLY if >= dwellThresholdMs and not blocked
+        if (
+          existingVisit.accumulatedDwellMs >= this.dwellThresholdMs &&
+          !existingVisit.settledEmitted &&
+          !this.isBlocked(existingVisit.url, existingVisit.incognito)
+        ) {
+          await this.checkAndEmitSettled(existingVisit);
+        }
+
+        // Clean up previous visit entry
+        this.activeVisits.delete(tabId);
+        await this.persistActiveVisits();
+
+        // If the new URL is blocked or incognito, stop here
+        if (isNewBlocked) {
+          return;
+        }
+      } else {
+        // Same URL being refocused or updated with new snippet/title
+        if (meta.title) existingVisit.title = meta.title;
+        if (meta.snippet) existingVisit.snippet = meta.snippet;
+
+        if (!existingVisit.focused) {
+          existingVisit.focused = true;
+          existingVisit.focusStartTime = now;
+        }
+        this.scheduleVisitTimer(existingVisit);
+        await this.persistActiveVisits();
+        return;
+      }
+    } else if (isNewBlocked) {
       return;
     }
 
-    let visit = this.activeVisits.get(tabId);
-
-    // If tab URL changed or visit not started, initialize a new visit
-    if (!visit || visit.url !== meta.url) {
-      const sanitized = sanitizeUrlAndExtractSearchQuery(meta.url);
-      visit = {
-        tabId,
-        url: meta.url,
-        title: meta.title || "",
-        domain: sanitized.domain,
-        snippet: meta.snippet || "",
-        incognito: Boolean(meta.incognito),
-        focused: true,
-        focusStartTime: now,
-        accumulatedDwellMs: 0,
-        settledEmitted: false,
-      };
-      this.activeVisits.set(tabId, visit);
-      return;
-    }
-
-    // Resume existing visit for the same URL
-    if (meta.title) visit.title = meta.title;
-    if (meta.snippet) visit.snippet = meta.snippet;
-
-    if (!visit.focused) {
-      visit.focused = true;
-      visit.focusStartTime = now;
-    }
+    // Start a fresh visit for the new allowed URL
+    const sanitized = sanitizeUrlAndExtractSearchQuery(meta.url);
+    const visit: ActiveVisit = {
+      tabId,
+      url: meta.url,
+      title: meta.title || "",
+      domain: sanitized.domain,
+      snippet: meta.snippet || "",
+      incognito: Boolean(meta.incognito),
+      focused: true,
+      focusStartTime: now,
+      accumulatedDwellMs: 0,
+      settledEmitted: false,
+      timerId: null,
+    };
+    this.activeVisits.set(tabId, visit);
+    this.scheduleVisitTimer(visit);
+    await this.persistActiveVisits();
   }
 
   /**
@@ -137,6 +261,7 @@ export class DwellTracker {
     const visit = this.activeVisits.get(tabId);
     if (!visit) return;
 
+    this.clearVisitTimer(visit);
     const now = this.nowFn();
     if (visit.focused && visit.focusStartTime !== null) {
       const delta = Math.max(0, now - visit.focusStartTime);
@@ -146,6 +271,7 @@ export class DwellTracker {
     }
 
     await this.checkAndEmitSettled(visit);
+    await this.persistActiveVisits();
   }
 
   /**
@@ -156,8 +282,10 @@ export class DwellTracker {
     const visit = this.activeVisits.get(tabId);
     if (!visit) return;
 
+    this.clearVisitTimer(visit);
     await this.recordBlur(tabId);
     this.activeVisits.delete(tabId);
+    await this.persistActiveVisits();
   }
 
   /**
@@ -171,7 +299,7 @@ export class DwellTracker {
         const currentTotal = visit.accumulatedDwellMs + delta;
         if (currentTotal >= this.dwellThresholdMs && !visit.settledEmitted) {
           visit.accumulatedDwellMs = currentTotal;
-          visit.focusStartTime = now; // reset delta baseline
+          visit.focusStartTime = now;
           await this.checkAndEmitSettled(visit);
         }
       }
@@ -183,6 +311,7 @@ export class DwellTracker {
     if (visit.accumulatedDwellMs < this.dwellThresholdMs) return;
     if (this.isBlocked(visit.url, visit.incognito)) return;
 
+    this.clearVisitTimer(visit);
     visit.settledEmitted = true;
     const sanitized = sanitizeUrlAndExtractSearchQuery(visit.url);
 
@@ -201,6 +330,7 @@ export class DwellTracker {
     };
 
     await this.queue.enqueue(event);
+    await this.persistActiveVisits();
   }
 
   /**
@@ -258,6 +388,13 @@ export class DwellTracker {
 
     await this.queue.enqueue(event);
   }
+
+  destroy(): void {
+    for (const visit of this.activeVisits.values()) {
+      this.clearVisitTimer(visit);
+    }
+    this.activeVisits.clear();
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -296,6 +433,18 @@ export async function initBackgroundService(storage?: StorageAdapter): Promise<{
     },
   });
 
+  // Restore sessions from storage.session if present
+  if (typeof chrome !== "undefined" && chrome?.storage?.session) {
+    try {
+      const sess = await chrome.storage.session.get("pime_active_visits");
+      if (sess?.pime_active_visits) {
+        tracker.restoreVisits(sess.pime_active_visits);
+      }
+    } catch {
+      // Ignored
+    }
+  }
+
   globalQueue = queue;
   globalTracker = tracker;
 
@@ -325,7 +474,7 @@ if (typeof chrome !== "undefined" && chrome?.runtime && chrome?.tabs) {
       try {
         const tab = await chrome.tabs.get(activeInfo.tabId);
         if (tab?.url) {
-          tracker.recordFocus(tab.id!, {
+          await tracker.recordFocus(tab.id!, {
             url: tab.url,
             title: tab.title,
             incognito: tab.incognito,
@@ -336,7 +485,7 @@ if (typeof chrome !== "undefined" && chrome?.runtime && chrome?.tabs) {
       }
     });
 
-    // 3. Tab updates (navigation, title changes, loading complete)
+    // 3. Tab updates (SPA URL updates, navigation, loading complete)
     chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       if (changeInfo.url) {
         await tracker.handleNavigation({
@@ -344,34 +493,67 @@ if (typeof chrome !== "undefined" && chrome?.runtime && chrome?.tabs) {
           title: tab.title,
           incognito: tab.incognito,
         });
+
+        if (tab.active) {
+          await tracker.recordFocus(tabId, {
+            url: changeInfo.url,
+            title: tab.title,
+            incognito: tab.incognito,
+          });
+
+          // Request snippet extraction if allowed and non-incognito
+          if (!tab.incognito && !tracker.isBlocked(changeInfo.url, tab.incognito)) {
+            try {
+              chrome.tabs.sendMessage(
+                tabId,
+                { type: "EXTRACT_PAGE_CONTEXT" },
+                (response) => {
+                  if (chrome.runtime.lastError) return;
+                  if (response?.snippet) {
+                    tracker.recordFocus(tabId, {
+                      url: changeInfo.url!,
+                      title: tab.title,
+                      snippet: response.snippet,
+                      incognito: tab.incognito,
+                    });
+                  }
+                }
+              );
+            } catch {
+              // Content script may not be loaded yet
+            }
+          }
+        }
       }
 
       if (changeInfo.status === "complete" && tab.url && tab.active) {
-        tracker.recordFocus(tabId, {
+        await tracker.recordFocus(tabId, {
           url: tab.url,
           title: tab.title,
           incognito: tab.incognito,
         });
 
-        // Request snippet extraction from content script
-        try {
-          chrome.tabs.sendMessage(
-            tabId,
-            { type: "EXTRACT_PAGE_CONTEXT" },
-            (response) => {
-              if (chrome.runtime.lastError) return;
-              if (response?.snippet) {
-                tracker.recordFocus(tabId, {
-                  url: tab.url!,
-                  title: tab.title,
-                  snippet: response.snippet,
-                  incognito: tab.incognito,
-                });
+        // Block DOM extraction BEFORE sending EXTRACT_PAGE_CONTEXT
+        if (!tab.incognito && !tracker.isBlocked(tab.url, tab.incognito)) {
+          try {
+            chrome.tabs.sendMessage(
+              tabId,
+              { type: "EXTRACT_PAGE_CONTEXT" },
+              (response) => {
+                if (chrome.runtime.lastError) return;
+                if (response?.snippet) {
+                  tracker.recordFocus(tabId, {
+                    url: tab.url!,
+                    title: tab.title,
+                    snippet: response.snippet,
+                    incognito: tab.incognito,
+                  });
+                }
               }
-            }
-          );
-        } catch {
-          // Content script may not be present on restricted or error pages
+            );
+          } catch {
+            // Content script may not be present
+          }
         }
       }
     });
@@ -385,7 +567,7 @@ if (typeof chrome !== "undefined" && chrome?.runtime && chrome?.tabs) {
     if (chrome.windows?.onFocusChanged) {
       chrome.windows.onFocusChanged.addListener(async (windowId) => {
         if (windowId === chrome.windows.WINDOW_ID_NONE) {
-          // Chrome lost OS focus: blur all
+          // Chrome lost OS focus: blur all active tabs
           const tabs = await chrome.tabs.query({ active: true });
           for (const t of tabs) {
             if (t.id) await tracker.recordBlur(t.id);
@@ -395,7 +577,7 @@ if (typeof chrome !== "undefined" && chrome?.runtime && chrome?.tabs) {
           const tabs = await chrome.tabs.query({ active: true, windowId });
           for (const t of tabs) {
             if (t.id && t.url) {
-              tracker.recordFocus(t.id, {
+              await tracker.recordFocus(t.id, {
                 url: t.url,
                 title: t.title,
                 incognito: t.incognito,
@@ -428,7 +610,11 @@ if (typeof chrome !== "undefined" && chrome?.runtime && chrome?.tabs) {
     // 7. Messages from content script & options page
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message?.type === "AI_CHAT_TURNS") {
-        tracker.handleAiChatTurns(message.payload).then(() => {
+        const isIncognito = Boolean(_sender?.tab?.incognito || message.payload?.incognito);
+        tracker.handleAiChatTurns({
+          ...message.payload,
+          incognito: isIncognito,
+        }).then(() => {
           sendResponse({ ok: true });
         });
         return true; // async sendResponse

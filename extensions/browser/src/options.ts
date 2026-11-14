@@ -2,6 +2,8 @@
  * PIME Chrome Extension Options Controller & UI.
  * Configures Brain URL, authentication token, paused capture mode, allowlists/denylists,
  * and default privacy tier with fail-safe DOM manipulations (zero innerHTML XSS).
+ * Strictly validates that Brain URL points to local loopback (127.0.0.1 or localhost)
+ * to prevent exfiltration of authentication tokens or user history to remote origins.
  */
 
 import { ChromeStorageAdapter, MemoryStorageAdapter, type StorageAdapter } from "./queue";
@@ -23,6 +25,14 @@ export const DEFAULT_OPTIONS: PimeOptions = {
   denylist: [],
   defaultPrivacyTier: "local_only",
 };
+
+export const LOOPBACK_BRAIN_URL_REGEX = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+
+export function isValidLoopbackBrainUrl(url: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  const clean = url.trim().replace(/\/+$/, "");
+  return LOOPBACK_BRAIN_URL_REGEX.test(clean);
+}
 
 export class OptionsController {
   private storage: StorageAdapter;
@@ -55,15 +65,22 @@ export class OptionsController {
 
   /**
    * Saves updated options into storage.
+   * Validates that brainUrl is a strict loopback HTTP address.
    */
   async save(updates: Partial<PimeOptions>): Promise<PimeOptions> {
     const current = await this.load();
+
+    const targetUrl = (updates.brainUrl ?? current.brainUrl).trim().replace(/\/+$/, "");
+    if (!isValidLoopbackBrainUrl(targetUrl)) {
+      throw new Error(
+        "Brain URL must be a loopback HTTP URL (http://127.0.0.1[:port] or http://localhost[:port])"
+      );
+    }
+
     const merged: PimeOptions = {
       ...current,
       ...updates,
-      // Normalize URLs (trim whitespace, remove trailing slashes)
-      brainUrl: (updates.brainUrl ?? current.brainUrl).trim().replace(/\/+$/, ""),
-      // Normalize token
+      brainUrl: targetUrl,
       authToken: (updates.authToken ?? current.authToken).trim(),
     };
     await this.storage.set({ [this.storageKey]: merged });
@@ -78,8 +95,12 @@ export class OptionsController {
     fetchFn: typeof fetch = globalThis.fetch
   ): Promise<{ ok: boolean; message: string; data?: any }> {
     const cleanUrl = brainUrl.trim().replace(/\/+$/, "");
-    if (!cleanUrl) {
-      return { ok: false, message: "Brain URL cannot be empty." };
+    if (!isValidLoopbackBrainUrl(cleanUrl)) {
+      return {
+        ok: false,
+        message:
+          "Brain URL must be a loopback HTTP URL (http://127.0.0.1[:port] or http://localhost[:port])",
+      };
     }
 
     try {
@@ -174,15 +195,20 @@ export function setupOptionsUI(doc: Document = globalThis.document): void {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
+      const isPaused = pausedInput ? pausedInput.checked : false;
       await controller.save({
         brainUrl: brainUrlInput.value,
         authToken: authTokenInput.value,
-        paused: pausedInput ? pausedInput.checked : false,
+        paused: isPaused,
         allowlist: allowlistInput ? parseList(allowlistInput.value) : [],
         denylist: denylistInput ? parseList(denylistInput.value) : [],
         defaultPrivacyTier:
           privacyTierSelect?.value === "sanitized_cloud" ? "sanitized_cloud" : "local_only",
       });
+      // Minor 3.1: sync toggle button text on form submit
+      if (togglePauseBtn) {
+        togglePauseBtn.textContent = isPaused ? "Resume Capture" : "Pause Capture";
+      }
       showStatus("Settings saved successfully.");
     } catch (err: any) {
       showStatus(`Failed to save: ${err.message}`, true);

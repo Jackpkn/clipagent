@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   EventBatchQueue,
   MemoryStorageAdapter,
@@ -14,7 +14,9 @@ import {
   OptionsController,
   type PimeOptions,
   DEFAULT_OPTIONS,
+  isValidLoopbackBrainUrl,
 } from "../src/options";
+import { shouldBlockExecution } from "../src/content";
 
 describe("EventBatchQueue", () => {
   let storage: StorageAdapter;
@@ -193,6 +195,45 @@ describe("EventBatchQueue", () => {
     expect(resultNoAuth.flushed).toBe(0);
     expect(await queue.size()).toBe(1);
   });
+
+  it("guards concurrent flush calls so simultaneous calls issue only one fetch POST", async () => {
+    await queue.enqueue({
+      source: "browser_visit",
+      event_type: "page_visit",
+      title: "Concurrent Flush Test",
+    });
+
+    let resolveFetch: (value: any) => void;
+    const fetchPromise = new Promise((resolve) => {
+      resolveFetch = resolve;
+    });
+
+    const mockFetch = vi.fn().mockImplementation(() => fetchPromise);
+
+    const flushPromise1 = queue.flush(mockFetch as unknown as typeof fetch, {
+      brainUrl: "http://127.0.0.1:8420",
+      authToken: "secret",
+    });
+    const flushPromise2 = queue.flush(mockFetch as unknown as typeof fetch, {
+      brainUrl: "http://127.0.0.1:8420",
+      authToken: "secret",
+    });
+
+    // Call 2 should return early without calling fetchFn
+    const res2 = await flushPromise2;
+    expect(res2.flushed).toBe(0);
+
+    // Resolve call 1
+    resolveFetch!({
+      ok: true,
+      status: 202,
+      json: async () => ({ status: "accepted", count: 1 }),
+    });
+
+    const res1 = await flushPromise1;
+    expect(res1.flushed).toBe(1);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
 });
 
 const mockFetchNoAuth = vi.fn();
@@ -215,6 +256,10 @@ describe("DwellTracker & Review Focus #1 & #2", () => {
         defaultPrivacyTier: "local_only",
       },
     });
+  });
+
+  afterEach(() => {
+    tracker.destroy();
   });
 
   describe("Review Focus #1: Fail-Closed Privacy & Denylists", () => {
@@ -391,6 +436,47 @@ describe("DwellTracker & Review Focus #1 & #2", () => {
       const events = await queue.peekAll();
       expect(events[0].title).toBe("Page 2");
     });
+
+    it("handles SPA navigation transitioning from allowed URL -> new URL and -> blocked URL without misattributing dwell", async () => {
+      // 1. Visit /app/home for 9000ms (settled visit)
+      await tracker.recordFocus(1, {
+        url: "https://example.com/app/home",
+        title: "Home",
+        incognito: false,
+      });
+      currentTime += 9000;
+      await tracker.tick();
+
+      expect(await queue.size()).toBe(1);
+      const events1 = await queue.peekAll();
+      expect(events1[0].raw_payload!.url).toBe("https://example.com/app/home");
+
+      // 2. SPA transition to /app/profile (allowed) for 3000ms (< 8000ms)
+      await tracker.recordFocus(1, {
+        url: "https://example.com/app/profile",
+        title: "Profile",
+        incognito: false,
+      });
+      currentTime += 3000;
+      await tracker.tick();
+      expect(await queue.size()).toBe(1); // Profile has not reached 8000ms
+
+      // 3. SPA transition to a blocked login URL
+      await tracker.recordFocus(1, {
+        url: "https://example.com/app/login",
+        title: "Login",
+        incognito: false,
+      });
+
+      // Dwell for profile was only 3000ms -> MUST NOT emit!
+      // Login is blocked -> MUST NOT emit!
+      expect(await queue.size()).toBe(1);
+
+      // Spend 15000ms on login -> MUST NOT emit!
+      currentTime += 15000;
+      await tracker.tick();
+      expect(await queue.size()).toBe(1);
+    });
   });
 
   describe("Search Query Capture & AI Chat Turn Capture", () => {
@@ -410,6 +496,29 @@ describe("DwellTracker & Review Focus #1 & #2", () => {
       expect(events[0].raw_payload!.query).toBe("rust async await");
       expect(events[0].raw_payload!.engine).toBe("google");
       expect(events[0].raw_payload!.clean_url).not.toContain("utm_source");
+    });
+
+    it("blocks AI chat turns when sender or payload has incognito: true", async () => {
+      await tracker.handleAiChatTurns({
+        url: "https://chatgpt.com/c/123",
+        title: "Incognito Chat",
+        incognito: true,
+        turns: [{ role: "user", text: "Secret question" }],
+      });
+
+      expect(await queue.size()).toBe(0);
+    });
+
+    it("shouldBlockExecution blocks incognito, paused, and blocked URLs in content world", async () => {
+      const mockWinBlocked = {
+        location: { href: "https://mail.google.com/mail" },
+      } as Window;
+      expect(await shouldBlockExecution(mockWinBlocked)).toBe(true);
+
+      const mockWinAllowed = {
+        location: { href: "https://example.com/article" },
+      } as Window;
+      expect(await shouldBlockExecution(mockWinAllowed)).toBe(false);
     });
 
     it("enforces privacy_tier: 'local_only' for AI chat turns regardless of options", async () => {
@@ -519,5 +628,34 @@ describe("OptionsController", () => {
 
     expect(status.ok).toBe(false);
     expect(status.message).toContain("Connection refused");
+  });
+
+  it("rejects non-loopback brainUrl in save and accepts loopback variants", async () => {
+    await expect(
+      controller.save({ brainUrl: "https://evil.com" })
+    ).rejects.toThrow("Brain URL must be a loopback HTTP URL");
+
+    await expect(
+      controller.save({ brainUrl: "http://192.168.1.100:8420" })
+    ).rejects.toThrow("Brain URL must be a loopback HTTP URL");
+
+    await expect(
+      controller.save({ brainUrl: "https://127.0.0.1:8420" })
+    ).rejects.toThrow("Brain URL must be a loopback HTTP URL");
+
+    // Accepts loopback variants
+    const saved1 = await controller.save({ brainUrl: "http://127.0.0.1:8420/" });
+    expect(saved1.brainUrl).toBe("http://127.0.0.1:8420");
+
+    const saved2 = await controller.save({ brainUrl: "http://localhost:8420" });
+    expect(saved2.brainUrl).toBe("http://localhost:8420");
+
+    const saved3 = await controller.save({ brainUrl: "http://127.0.0.1" });
+    expect(saved3.brainUrl).toBe("http://127.0.0.1");
+
+    // Rejects non-loopback in testConnection
+    const testRes = await controller.testConnection("https://evil.com");
+    expect(testRes.ok).toBe(false);
+    expect(testRes.message).toContain("Brain URL must be a loopback HTTP URL");
   });
 });

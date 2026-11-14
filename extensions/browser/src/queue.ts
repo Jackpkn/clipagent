@@ -132,6 +132,7 @@ export class EventBatchQueue {
   private maxQueueSize: number;
   private defaultBatchSize: number;
   private mutex: Promise<void> = Promise.resolve();
+  private isFlushing = false;
 
   constructor(options: EventBatchQueueOptions = {}) {
     this.storage =
@@ -235,59 +236,69 @@ export class EventBatchQueue {
     fetchFn: typeof fetch = globalThis.fetch,
     config: QueueConfig = {}
   ): Promise<{ flushed: number; remaining: number }> {
-    const brainUrl = (config.brainUrl || "http://127.0.0.1:8420").replace(/\/+$/, "");
-    const authToken = config.authToken || "";
-    const batchLimit = config.batchSize ?? this.defaultBatchSize;
-
-    if (!authToken || !authToken.trim()) {
+    if (this.isFlushing) {
       const remainingCount = await this.size();
       return { flushed: 0, remaining: remainingCount };
     }
 
-    // Step 1: In serialized lock, inspect queue and snapshot the batch to flush
-    let batchToFlush: QueuedItem[] = [];
-    await this.runSerialized(async () => {
-      const items = await this.loadItems();
-      if (items.length > 0) {
-        batchToFlush = items.slice(0, batchLimit);
-      }
-    });
-
-    if (batchToFlush.length === 0) {
-      return { flushed: 0, remaining: 0 };
-    }
-
-    const batchIds = new Set(batchToFlush.map((i) => i.id));
-    const eventsPayload = batchToFlush.map((i) => i.event);
-
-    // Step 2: Perform network fetch OUTSIDE the lock so concurrent enqueues are not blocked
-    let success = false;
+    this.isFlushing = true;
     try {
-      const response = await fetchFn(`${brainUrl}/v1/events`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${authToken.trim()}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ events: eventsPayload }),
+      const brainUrl = (config.brainUrl || "http://127.0.0.1:8420").replace(/\/+$/, "");
+      const authToken = config.authToken || "";
+      const batchLimit = config.batchSize ?? this.defaultBatchSize;
+
+      if (!authToken || !authToken.trim()) {
+        const remainingCount = await this.size();
+        return { flushed: 0, remaining: remainingCount };
+      }
+
+      // Step 1: In serialized lock, inspect queue and snapshot the batch to flush
+      let batchToFlush: QueuedItem[] = [];
+      await this.runSerialized(async () => {
+        const items = await this.loadItems();
+        if (items.length > 0) {
+          batchToFlush = items.slice(0, batchLimit);
+        }
       });
 
-      if (response.ok && response.status >= 200 && response.status < 300) {
-        success = true;
+      if (batchToFlush.length === 0) {
+        return { flushed: 0, remaining: 0 };
       }
-    } catch {
-      success = false;
-    }
 
-    // Step 3: In serialized lock, prune acked batch if successful, or retain on failure
-    return this.runSerialized(async () => {
-      const currentItems = await this.loadItems();
-      if (success) {
-        const remaining = currentItems.filter((item) => !batchIds.has(item.id));
-        await this.saveItems(remaining);
-        return { flushed: batchToFlush.length, remaining: remaining.length };
+      const batchIds = new Set(batchToFlush.map((i) => i.id));
+      const eventsPayload = batchToFlush.map((i) => i.event);
+
+      // Step 2: Perform network fetch OUTSIDE the lock so concurrent enqueues are not blocked
+      let success = false;
+      try {
+        const response = await fetchFn(`${brainUrl}/v1/events`, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${authToken.trim()}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ events: eventsPayload }),
+        });
+
+        if (response.ok && response.status >= 200 && response.status < 300) {
+          success = true;
+        }
+      } catch {
+        success = false;
       }
-      return { flushed: 0, remaining: currentItems.length };
-    });
+
+      // Step 3: In serialized lock, prune acked batch if successful, or retain on failure
+      return await this.runSerialized(async () => {
+        const currentItems = await this.loadItems();
+        if (success) {
+          const remaining = currentItems.filter((item) => !batchIds.has(item.id));
+          await this.saveItems(remaining);
+          return { flushed: batchToFlush.length, remaining: remaining.length };
+        }
+        return { flushed: 0, remaining: currentItems.length };
+      });
+    } finally {
+      this.isFlushing = false;
+    }
   }
 }
