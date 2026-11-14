@@ -745,7 +745,14 @@ def test_live_watch_loop_integration(tmp_path: Path):
     )
 
     now = datetime.now(timezone.utc)
+    loop = None
     try:
+        # Ensure live Postgres starts with clean notifications/open_loops state for repeatable runs
+        with store.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM notifications")
+                cur.execute("DELETE FROM open_loops WHERE match_criteria = %s", ("live test search",))
+
         loop = store.upsert_open_loop(
             OpenLoop(
                 watch_type="web_search",
@@ -778,6 +785,19 @@ def test_live_watch_loop_integration(tmp_path: Path):
         plan_file = watcher.generate_draft_plan(str(loop.id))
         assert plan_file.is_file()
     finally:
+        try:
+            with store.get_connection() as conn:
+                with conn.cursor() as cur:
+                    if loop is not None:
+                        cur.execute("DELETE FROM notifications WHERE open_loop_id = %s", (str(loop.id),))
+                        cur.execute("DELETE FROM open_loops WHERE id = %s", (str(loop.id),))
+                    cur.execute("DELETE FROM world_claims WHERE source_url = %s", ("https://news.ycombinator.com",))
+                    cur.execute(
+                        "DELETE FROM events WHERE source = %s AND domain_or_app = %s",
+                        ("world_web", "news.ycombinator.com"),
+                    )
+        except Exception:
+            pass
         store.close()
         gateway.close()
         try:
