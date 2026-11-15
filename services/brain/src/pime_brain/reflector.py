@@ -1,9 +1,10 @@
 """System 2 Reflection Cycle, Intent Lifecycle, and Patch Consolidation."""
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
 from uuid import UUID, uuid4
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from pime_brain.briefs import BriefCompiler
 from pime_brain.config import BrainConfig, PrivacyTier
@@ -26,6 +27,44 @@ from pime_brain.scrubber import scrub_secrets
 # LLM Consolidation Patch Schemas
 # ============================================================================
 
+_VALID_MEMORY_PLANES = frozenset({"episodic", "semantic", "learning", "cognitive", "social"})
+_VALID_PRIVACY_TIERS = frozenset({"local_only", "sanitized_cloud", "public"})
+
+
+def _coerce_memory_plane(value: Any) -> str:
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in _VALID_MEMORY_PLANES:
+            return norm
+    return "semantic"
+
+
+def _coerce_privacy_tier(value: Any) -> str:
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in _VALID_PRIVACY_TIERS:
+            return norm
+    return "local_only"
+
+
+def _sanitize_graph_identifier(value: str, *, default: str, upper: bool = False) -> str:
+    """Normalizes LLM-emitted labels/rel_types to Cypher-safe [A-Za-z_][A-Za-z0-9_]*."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", (value or "").strip()).strip("_")
+    cleaned = re.sub(r"_+", "_", cleaned)
+    if not cleaned:
+        return default
+    if cleaned[0].isdigit():
+        cleaned = f"_{cleaned}"
+    return cleaned.upper() if upper else cleaned
+
+
+def _sanitize_slug(value: str, fallback: str = "entity") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (value or "").strip().lower()).strip("_-")
+    if cleaned:
+        return cleaned
+    fallback_clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", (fallback or "").strip().lower()).strip("_-")
+    return fallback_clean or "entity"
+
 
 class MemoryProposal(BaseModel):
     """Proposal for a consolidated memory record."""
@@ -38,6 +77,22 @@ class MemoryProposal(BaseModel):
     supporting_event_ids: list[str] = Field(default_factory=list)
     supersedes_summary: str | None = None
 
+    @field_validator("plane", mode="before")
+    @classmethod
+    def _validate_plane(cls, value: Any) -> str:
+        return _coerce_memory_plane(value)
+
+    @field_validator("privacy_tier", mode="before")
+    @classmethod
+    def _validate_privacy_tier(cls, value: Any) -> str:
+        return _coerce_privacy_tier(value)
+
+
+_VALID_INTENT_STATUSES = frozenset({
+    "emerging", "active", "confirmed", "dormant", "completed", "abandoned", "rejected", "expired",
+})
+_VALID_WATCH_TYPES = frozenset({"web_search", "page_diff", "deadline"})
+
 
 class GraphNodeProposal(BaseModel):
     """Proposal for a graph entity node."""
@@ -47,6 +102,25 @@ class GraphNodeProposal(BaseModel):
     name: str
     aliases: list[str] = Field(default_factory=list)
     privacy_tier: PrivacyTier = "local_only"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        name = out.get("name") or out.get("title") or out.get("slug") or out.get("id") or "Entity"
+        slug = out.get("slug") or out.get("id") or _sanitize_slug(str(name))
+        out["name"] = str(name)
+        out["slug"] = str(slug)
+        if not out.get("label"):
+            out["label"] = "Entity"
+        return out
+
+    @field_validator("privacy_tier", mode="before")
+    @classmethod
+    def _validate_privacy_tier(cls, value: Any) -> str:
+        return _coerce_privacy_tier(value)
 
 
 class GraphEdgeProposal(BaseModel):
@@ -59,6 +133,25 @@ class GraphEdgeProposal(BaseModel):
     privacy_tier: PrivacyTier = "local_only"
     exclusive_rel: bool = False
     source_event_id: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "src_slug" not in out:
+            out["src_slug"] = out.get("src") or out.get("source") or out.get("from") or ""
+        if "dst_slug" not in out:
+            out["dst_slug"] = out.get("dst") or out.get("target") or out.get("to") or ""
+        if "rel_type" not in out:
+            out["rel_type"] = out.get("type") or out.get("relation") or out.get("rel") or "RELATED_TO"
+        return out
+
+    @field_validator("privacy_tier", mode="before")
+    @classmethod
+    def _validate_privacy_tier(cls, value: Any) -> str:
+        return _coerce_privacy_tier(value)
 
 
 class IntentProposal(BaseModel):
@@ -74,6 +167,28 @@ class IntentProposal(BaseModel):
     related_entities: list[str] = Field(default_factory=list)
     reassessment_date: datetime | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("latent_goal"):
+            out["latent_goal"] = out.get("goal") or out.get("description") or out.get("title") or ""
+        return out
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _validate_status(cls, value: Any) -> str:
+        if isinstance(value, str) and value.strip().lower() in _VALID_INTENT_STATUSES:
+            return value.strip().lower()
+        return "emerging"
+
+    @field_validator("privacy_tier", mode="before")
+    @classmethod
+    def _validate_privacy_tier(cls, value: Any) -> str:
+        return _coerce_privacy_tier(value)
+
 
 class OpenLoopProposal(BaseModel):
     """Proposal for a future watch trigger loop."""
@@ -83,6 +198,25 @@ class OpenLoopProposal(BaseModel):
     sanitized_query_or_url: str
     match_criteria: str = ""
     cadence_hours: int = 24
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("sanitized_query_or_url"):
+            out["sanitized_query_or_url"] = (
+                out.get("query") or out.get("url") or out.get("title") or out.get("topic") or ""
+            )
+        return out
+
+    @field_validator("watch_type", mode="before")
+    @classmethod
+    def _validate_watch_type(cls, value: Any) -> str:
+        if isinstance(value, str) and value.strip().lower() in _VALID_WATCH_TYPES:
+            return value.strip().lower()
+        return "web_search"
 
 
 class LearningTopicProposal(BaseModel):
@@ -94,6 +228,33 @@ class LearningTopicProposal(BaseModel):
     demonstrated_signals: list[dict[str, Any]] = Field(default_factory=list)
     gaps: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            return {"concept_name": data, "topic_slug": _sanitize_slug(data)}
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        concept = (
+            out.get("concept_name")
+            or out.get("topic")
+            or out.get("name")
+            or out.get("title")
+            or out.get("subject")
+            or out.get("topic_slug")
+            or "topic"
+        )
+        slug = out.get("topic_slug") or out.get("slug") or _sanitize_slug(str(concept))
+        out["concept_name"] = str(concept)
+        out["topic_slug"] = _sanitize_slug(str(slug), fallback=str(concept))
+        sigs = out.get("demonstrated_signals")
+        if isinstance(sigs, list):
+            out["demonstrated_signals"] = [
+                s if isinstance(s, dict) else {"signal": str(s)} for s in sigs
+            ]
+        return out
+
 
 class ProceduralSkillProposal(BaseModel):
     """Proposal for procedural skill guidance notes."""
@@ -103,6 +264,25 @@ class ProceduralSkillProposal(BaseModel):
     privacy_tier: PrivacyTier = "local_only"
     triggers: list[str] = Field(default_factory=list)
     guidance: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            return {"name": data, "slug": _sanitize_slug(data)}
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        name = out.get("name") or out.get("title") or out.get("skill") or out.get("slug") or "skill"
+        slug = out.get("slug") or _sanitize_slug(str(name))
+        out["name"] = str(name)
+        out["slug"] = _sanitize_slug(str(slug), fallback=str(name))
+        return out
+
+    @field_validator("privacy_tier", mode="before")
+    @classmethod
+    def _validate_privacy_tier(cls, value: Any) -> str:
+        return _coerce_privacy_tier(value)
 
 
 class ConsolidationPatch(BaseModel):
@@ -115,6 +295,25 @@ class ConsolidationPatch(BaseModel):
     open_loops: list[OpenLoopProposal] = Field(default_factory=list)
     learning_topics: list[LearningTopicProposal] = Field(default_factory=list)
     procedural_skills: list[ProceduralSkillProposal] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for key in (
+            "memories",
+            "graph_nodes",
+            "graph_edges",
+            "intent_hypotheses",
+            "open_loops",
+            "learning_topics",
+            "procedural_skills",
+        ):
+            if out.get(key) is None:
+                out[key] = []
+        return out
 
 
 # ============================================================================
@@ -228,7 +427,6 @@ class System2Reflector:
         batch_limit: int = 50,
     ) -> dict[str, Any]:
         """Executes a reflection consolidation cycle across privacy tiers."""
-        """Executes a reflection consolidation cycle across privacy tiers."""
         cycle_now = now or datetime.now(timezone.utc)
         tiers: list[PrivacyTier] = ["local_only", "sanitized_cloud", "public"]
 
@@ -302,8 +500,15 @@ class System2Reflector:
 
         prompt = "\n".join(event_lines)
         system_prompt = (
-            "You are PIME Brain System 2 Reflector. Analyze the unconsolidated events and "
-            "propose high-confidence consolidation updates matching the ConsolidationPatch schema."
+            "PIME Brain Reflector. Emit ONE compact minified ConsolidationPatch JSON (no newlines/indent):\n"
+            '- memories (max 2): [{"summary":"<=15w","detail":"<=15w","plane":"semantic"|"episodic","supporting_event_ids":["<uuid>"]}]\n'
+            '- graph_nodes (max 3): [{"label":"CamelCaseNoSpaces","slug":"lowercase_slug","name":"Name"}]\n'
+            '- graph_edges (max 3): [{"src_slug":"...","rel_type":"UPPER_SNAKE_CASE","dst_slug":"...","source_event_id":"<uuid>"}]\n'
+            '- intent_hypotheses: [] (or [{"title":"...","latent_goal":"<=15w","supporting_event_ids":["<uuid>"]}])\n'
+            '- learning_topics: [] (or [{"topic_slug":"lowercase_slug","concept_name":"Topic"}])\n'
+            "- open_loops: []\n"
+            "- procedural_skills: []\n"
+            "Copy exact event UUIDs into supporting_event_ids."
         )
 
         return self.gateway.complete_json(
@@ -389,24 +594,32 @@ class System2Reflector:
         # 2. Persist Graph Nodes & Edges
         for node_prop in patch.graph_nodes:
             clamped_node_tier = _clamp_privacy_tier(node_prop.privacy_tier, tier)
+            safe_label = _sanitize_graph_identifier(node_prop.label, default="Entity")
+            safe_slug = _sanitize_slug(node_prop.slug, fallback=node_prop.name)
+            safe_name = (node_prop.name or safe_slug).strip() or safe_slug
             self.graph.upsert_node(
-                label=node_prop.label,
-                slug=node_prop.slug,
-                name=node_prop.name,
+                label=safe_label,
+                slug=safe_slug,
+                name=safe_name,
                 aliases=node_prop.aliases,
                 privacy_tier=clamped_node_tier,
             )
 
         for edge_prop in patch.graph_edges:
             clamped_edge_tier = _clamp_privacy_tier(edge_prop.privacy_tier, tier)
+            safe_src_slug = _sanitize_slug(edge_prop.src_slug)
+            safe_dst_slug = _sanitize_slug(edge_prop.dst_slug)
+            safe_rel_type = _sanitize_graph_identifier(
+                edge_prop.rel_type, default="RELATED_TO", upper=True
+            )
             # Ensure endpoints exist
-            if not self.graph.get_node(edge_prop.src_slug):
+            if not self.graph.get_node(safe_src_slug):
                 self.graph.upsert_node(
-                    "Entity", edge_prop.src_slug, edge_prop.src_slug, privacy_tier=clamped_edge_tier
+                    "Entity", safe_src_slug, safe_src_slug, privacy_tier=clamped_edge_tier
                 )
-            if not self.graph.get_node(edge_prop.dst_slug):
+            if not self.graph.get_node(safe_dst_slug):
                 self.graph.upsert_node(
-                    "Entity", edge_prop.dst_slug, edge_prop.dst_slug, privacy_tier=clamped_edge_tier
+                    "Entity", safe_dst_slug, safe_dst_slug, privacy_tier=clamped_edge_tier
                 )
 
             src_ev_id = edge_prop.source_event_id
@@ -414,9 +627,9 @@ class System2Reflector:
                 src_ev_id = str(events[0].id) if events else "system2_reflector"
 
             self.graph.assert_edge(
-                src_slug=edge_prop.src_slug,
-                rel_type=edge_prop.rel_type,
-                dst_slug=edge_prop.dst_slug,
+                src_slug=safe_src_slug,
+                rel_type=safe_rel_type,
+                dst_slug=safe_dst_slug,
                 valid_at=now,
                 source_event_id=src_ev_id,
                 confidence=edge_prop.confidence,

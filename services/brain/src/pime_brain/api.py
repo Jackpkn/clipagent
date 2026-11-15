@@ -121,9 +121,13 @@ def create_app(
 
     # Determine auth token
     auth_token = cfg.auth_token
+    auth_file = cfg.pime_dir / "auth_token"
     token_file = cfg.pime_dir / "brain.token"
     if not auth_token:
-        auth_token = load_or_create_token(token_file)
+        if auth_file.is_file():
+            auth_token = load_or_create_token(auth_file)
+        else:
+            auth_token = load_or_create_token(token_file)
 
     # Initialize store, graph, compiler, reflector, retriever, watcher, policy, forgetter if not injected
     st = store or PostgresMemoryStore(config=cfg)
@@ -162,6 +166,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if store is None:
+            await asyncio.to_thread(st.ensure_schema)
         scheduler_task: asyncio.Task[None] | None = None
         if start_scheduler:
             async def _scheduler_loop():

@@ -110,6 +110,8 @@ def main(
         host = args.host or cfg.api_host
         port = args.port or cfg.api_port
         st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
+        if connection_factory is None:
+            st.ensure_schema()
         gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
         app = create_app(
             config=cfg,
@@ -133,6 +135,7 @@ def main(
             srv = BrainMcpService(config=cfg, store=st, retriever=retr, reflector=refl, forgetter=forg)
             run_stdio(service=srv, config=cfg, gateway=gw)
         else:
+            PostgresMemoryStore(config=cfg).ensure_schema()
             run_stdio(config=cfg, gateway=gw)
         return 0
 

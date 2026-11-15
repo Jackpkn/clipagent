@@ -700,3 +700,69 @@ def test_complete_json_repair_fences_previous_output_and_avoids_duplication(tmp_
     assert retry_prompt.count("MALFORMED_OUTPUT_TOKEN_XYZ123") == 1
 
 
+def test_local_only_auto_resolves_installed_ollama_model_when_default_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When default gemma4:26b is missing locally, ModelGateway discovers installed Ollama chat model."""
+    from pime_brain import ModelGateway
+
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    monkeypatch.delenv("PIME_LOCAL_MODEL", raising=False)
+
+    requested_models: list[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/api/tags"):
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "nomic-embed-text:latest"},
+                        {"name": "x/flux2-klein:latest"},
+                        {"name": "llama3.2:latest"},
+                        {"name": "gemma4:latest"},
+                    ]
+                },
+            )
+        if url.endswith("/api/chat"):
+            body = json.loads(request.content.decode("utf-8"))
+            requested_models.append(body["model"])
+            if body["model"] == "gemma4:26b":
+                return httpx.Response(404, json={"error": "model 'gemma4:26b' not found"})
+            return httpx.Response(
+                200,
+                json={"message": {"role": "assistant", "content": '{"summary": "resolved", "confidence": 0.9, "tags": []}'}},
+            )
+        return httpx.Response(404, text="Not Found")
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(config=config, transport=httpx.MockTransport(mock_handler)) as gateway:
+        out = gateway.complete_json("Test prompt", privacy_tier="local_only", schema_model=SampleSchema)
+        assert out.summary == "resolved"
+        assert gateway.local_model == "gemma4:latest"
+
+    assert requested_models == ["gemma4:26b", "gemma4:latest"]
+
+
+def test_local_only_explicit_model_does_not_silently_fallback(tmp_path: Path) -> None:
+    """Explicitly configured local_model should raise 404 instead of substituting another model."""
+    from pime_brain import ModelGateway
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/api/tags"):
+            pytest.fail("Should not auto-discover fallback when explicit local_model is specified")
+        return httpx.Response(404, json={"error": "model 'custom-missing:latest' not found"})
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(
+        config=config,
+        transport=httpx.MockTransport(mock_handler),
+        local_model="custom-missing:latest",
+    ) as gateway:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            gateway.complete_text("Hello", privacy_tier="local_only")
+        assert exc_info.value.response.status_code == 404
+
+
+

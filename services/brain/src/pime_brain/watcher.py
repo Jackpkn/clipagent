@@ -244,6 +244,14 @@ class OpenLoopWatcher:
         privacy_tier: PrivacyTier,
     ) -> WatchExtractionResult:
         """Invokes ModelGateway or falls back to deterministic analysis under test_mode."""
+        is_unmocked = (
+            isinstance(self.gateway, ModelGateway)
+            and "complete_json" not in self.gateway.__dict__
+            and getattr(type(self.gateway), "complete_json", None) is ModelGateway.complete_json
+        )
+        if getattr(self.gateway, "test_mode", False) and is_unmocked:
+            return self._deterministic_test_analysis(loop, results)
+
         try:
             return self.gateway.complete_json(
                 prompt=prompt,

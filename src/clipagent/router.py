@@ -752,9 +752,34 @@ class OllamaRouterBackend:
         transport: Callable[[str], str] | None = None,
     ) -> None:
         self._model = model
+        self._explicit_model = model != "gemma4:26b"
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._transport = transport
+
+    def _resolve_installed_model(self) -> str | None:
+        skip = ("embed", "nomic", "bge", "minilm", "flux", "sdxl", "whisper")
+        try:
+            req = urllib.request.Request(f"{self._base_url}/api/tags", method="GET")
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            names = [
+                str(m.get("name", "")).strip()
+                for m in (data.get("models") or [])
+                if isinstance(m, dict) and m.get("name")
+            ]
+            chat = [n for n in names if n and not any(s in n.lower() for s in skip)]
+            if not chat:
+                return None
+            if self._model in chat:
+                return self._model
+            for prefix in ("gemma4:latest", "gemma4:", "gemma", "qwen", "llama", "mistral"):
+                for n in chat:
+                    if n.lower().startswith(prefix):
+                        return n
+            return chat[0]
+        except Exception:
+            return None
 
     def _build_user_content(self, event: EnrichedEvent, prompt: str) -> Any:
         if event.snapshot.image_path:
@@ -779,33 +804,44 @@ class OllamaRouterBackend:
         if cancel_event is not None and cancel_event.is_set():
             raise RequestCancelledError("Stopped by user")
         use_stream = on_stream_preview is not None or cancel_event is not None
-        payload = json.dumps(
-            {
-                "model": self._model,
-                "response_format": {"type": "json_object"},
-                "stream": use_stream,
-                "messages": [
-                    {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
-                    {"role": "user", "content": self._build_user_content(event, prompt)},
-                ],
-                "temperature": 0.1,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}/v1/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            if use_stream:
-                return consume_ollama_sse_stream(
-                    resp,
-                    on_stream_preview=on_stream_preview,
-                    cancel_event=cancel_event,
-                )
-            body = json.loads(resp.read().decode("utf-8"))
-        return body["choices"][0]["message"]["content"]
+        user_content = self._build_user_content(event, prompt)
+        for attempt in range(2):
+            payload = json.dumps(
+                {
+                    "model": self._model,
+                    "response_format": {"type": "json_object"},
+                    "stream": use_stream,
+                    "messages": [
+                        {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "temperature": 0.1,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self._base_url}/v1/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    if use_stream:
+                        return consume_ollama_sse_stream(
+                            resp,
+                            on_stream_preview=on_stream_preview,
+                            cancel_event=cancel_event,
+                        )
+                    body = json.loads(resp.read().decode("utf-8"))
+                return body["choices"][0]["message"]["content"]
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404 and attempt == 0 and not self._explicit_model:
+                    candidate = self._resolve_installed_model()
+                    if candidate and candidate != self._model:
+                        self._model = candidate
+                        continue
+                raise
+        raise RuntimeError("Ollama request did not complete")
 
     def _default_transport(self, prompt: str) -> str:
         dummy_event = EnrichedEvent(

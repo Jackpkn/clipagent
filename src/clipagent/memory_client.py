@@ -191,7 +191,7 @@ class MemoryClient:
         base_url: str = "http://127.0.0.1:8420",
         pime_dir: Path | str | None = None,
         connect_timeout: float = 0.15,
-        read_timeout: float = 0.8,
+        read_timeout: float = 3.0,
     ) -> None:
         parsed = urllib.parse.urlsplit(base_url)
         if parsed.scheme not in ("http", "https"):

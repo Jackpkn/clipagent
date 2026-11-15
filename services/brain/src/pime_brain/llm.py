@@ -23,6 +23,27 @@ DEFAULT_LOCAL_MODEL = "gemma4:26b"
 DEFAULT_CLOUD_MODEL = "gemini-2.5-flash"
 
 VALID_PRIVACY_TIERS: set[str] = {"local_only", "sanitized_cloud", "public"}
+_NON_CHAT_MODEL_MARKERS = ("embed", "nomic", "bge", "minilm", "flux", "sdxl", "whisper")
+
+
+def _pick_ollama_chat_model(models: list[str], preferred: str) -> str | None:
+    """Selects the best installed chat/completion model from Ollama /api/tags output."""
+    candidates = [
+        m.strip()
+        for m in models
+        if isinstance(m, str)
+        and m.strip()
+        and not any(marker in m.lower() for marker in _NON_CHAT_MODEL_MARKERS)
+    ]
+    if not candidates:
+        return None
+    if preferred in candidates:
+        return preferred
+    for prefix in ("gemma4:latest", "gemma4:", "gemma", "qwen", "llama", "mistral", "deepseek", "phi"):
+        for name in candidates:
+            if name.lower().startswith(prefix):
+                return name
+    return candidates[0]
 
 
 class OllamaOfflineForLocalTierError(RuntimeError):
@@ -128,7 +149,9 @@ class ModelGateway:
         test_mode: bool = False,
     ) -> None:
         self.config = config
-        self.local_model = local_model or os.environ.get("OLLAMA_MODEL", DEFAULT_LOCAL_MODEL)
+        explicit_local = local_model or os.environ.get("PIME_LOCAL_MODEL") or os.environ.get("OLLAMA_MODEL")
+        self._explicit_local_model = bool(explicit_local)
+        self.local_model = explicit_local or DEFAULT_LOCAL_MODEL
         self.cloud_model = cloud_model or os.environ.get("GEMINI_MODEL", DEFAULT_CLOUD_MODEL)
         self.cloud_api_key = (
             cloud_api_key
@@ -141,7 +164,10 @@ class ModelGateway:
             self._client = http_client
             self._owns_client = False
         else:
-            self._client = httpx.Client(transport=transport, timeout=30.0)
+            self._client = httpx.Client(
+                transport=transport,
+                timeout=httpx.Timeout(300.0, connect=5.0),
+            )
             self._owns_client = True
 
     def close(self) -> None:
@@ -231,11 +257,16 @@ class ModelGateway:
         if privacy_tier not in VALID_PRIVACY_TIERS:
             raise ValueError(f"Invalid or unrecognized privacy_tier: {privacy_tier!r}")
 
+        field_list = ", ".join(schema_model.model_fields.keys())
+        effective_system = (
+            f"{system}\n\nOutput strictly ONE valid compact (no whitespace indentation) JSON object with keys: {field_list}."
+        ).strip()
+
         # Attempt 1
         raw_output = self._dispatch(
             prompt=prompt,
             privacy_tier=privacy_tier,
-            system=system,
+            system=effective_system,
             json_mode=True,
         )
 
@@ -257,7 +288,7 @@ class ModelGateway:
         repair_output = self._dispatch(
             prompt=repair_prompt,
             privacy_tier=privacy_tier,
-            system=system,
+            system=effective_system,
             json_mode=True,
         )
 
@@ -271,6 +302,7 @@ class ModelGateway:
         privacy_tier: PrivacyTier,
         system: str = "",
         json_mode: bool = False,
+        json_schema: dict[str, Any] | None = None,
     ) -> str:
         if privacy_tier not in VALID_PRIVACY_TIERS:
             raise ValueError(f"Invalid or unrecognized privacy_tier: {privacy_tier!r}")
@@ -285,6 +317,7 @@ class ModelGateway:
                 prompt=prompt,
                 system=system,
                 json_mode=json_mode,
+                json_schema=json_schema,
                 privacy_tier=privacy_tier,
             )
 
@@ -303,14 +336,71 @@ class ModelGateway:
                 prompt=scrubbed_prompt,
                 system=scrubbed_system,
                 json_mode=json_mode,
+                json_schema=json_schema,
                 privacy_tier=privacy_tier,
             )
+
+    def _discover_installed_ollama_model(self) -> str | None:
+        if not _is_loopback_or_local_host(self.config.ollama_host):
+            return None
+        tags_url = f"{self.config.ollama_host.rstrip('/')}/api/tags"
+        try:
+            resp = self._client.get(tags_url, headers={"Content-Type": "application/json"})
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            raw_models = data.get("models") if isinstance(data, dict) else None
+            if not isinstance(raw_models, list):
+                return None
+            names = [
+                str(item.get("name", ""))
+                for item in raw_models
+                if isinstance(item, dict) and item.get("name")
+            ]
+            return _pick_ollama_chat_model(names, self.local_model)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_model_not_found(resp: httpx.Response) -> bool:
+        body_lower = resp.text.lower()
+        return resp.status_code == 404 and "model" in body_lower and "not found" in body_lower
+
+    def _post_ollama_with_fallback(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> httpx.Response:
+        """Posts to an Ollama endpoint, stripping unsupported optional params on 400 and discovering missing models on 404."""
+        resp = self._client.post(url, json=payload, headers=headers)
+        if resp.status_code == 400 and "think" in payload and "think" in resp.text.lower():
+            payload.pop("think", None)
+            resp = self._client.post(url, json=payload, headers=headers)
+        if resp.status_code == 400 and isinstance(payload.get("format"), dict):
+            payload["format"] = "json"
+            resp = self._client.post(url, json=payload, headers=headers)
+
+        if self._is_model_not_found(resp) and not self._explicit_local_model:
+            candidate = self._discover_installed_ollama_model()
+            if candidate and candidate != self.local_model:
+                self.local_model = candidate
+                payload["model"] = candidate
+                resp = self._client.post(url, json=payload, headers=headers)
+                if resp.status_code == 400 and "think" in payload and "think" in resp.text.lower():
+                    payload.pop("think", None)
+                    resp = self._client.post(url, json=payload, headers=headers)
+                if resp.status_code == 400 and isinstance(payload.get("format"), dict):
+                    payload["format"] = "json"
+                    resp = self._client.post(url, json=payload, headers=headers)
+        return resp
 
     def _call_ollama(
         self,
         prompt: str,
         system: str = "",
         json_mode: bool = False,
+        json_schema: dict[str, Any] | None = None,
         privacy_tier: PrivacyTier = "local_only",
     ) -> str:
         chat_url = f"{self.config.ollama_host.rstrip('/')}/api/chat"
@@ -323,6 +413,7 @@ class ModelGateway:
             "model": self.local_model,
             "messages": messages,
             "stream": False,
+            "think": False,
         }
         if json_mode:
             payload["format"] = "json"
@@ -331,7 +422,8 @@ class ModelGateway:
         headers = {"Content-Type": "application/json"}
 
         try:
-            resp = self._client.post(chat_url, json=payload, headers=headers)
+            resp = self._post_ollama_with_fallback(chat_url, payload, headers)
+
             if resp.status_code == 404:
                 # Fallback to /api/generate
                 gen_url = f"{self.config.ollama_host.rstrip('/')}/api/generate"
@@ -339,12 +431,13 @@ class ModelGateway:
                     "model": self.local_model,
                     "prompt": prompt,
                     "stream": False,
+                    "think": False,
                 }
                 if system:
                     gen_payload["system"] = system
                 if json_mode:
                     gen_payload["format"] = "json"
-                resp = self._client.post(gen_url, json=gen_payload, headers=headers)
+                resp = self._post_ollama_with_fallback(gen_url, gen_payload, headers)
 
             if resp.status_code >= 500:
                 raise httpx.HTTPStatusError(

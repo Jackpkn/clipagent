@@ -336,6 +336,75 @@ class IntentRouterTests(unittest.TestCase):
         with self.assertRaises(RequestCancelledError):
             consume_ollama_sse_stream(ollama_chunks, cancel_event=cancel_ev)
 
+    def test_ollama_backend_auto_resolves_installed_model_on_404(self) -> None:
+        from unittest.mock import patch
+        import io
+        import urllib.error
+
+        seen_models: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _fake_urlopen(req, timeout=0):
+            url = req.full_url
+            if url.endswith("/api/tags"):
+                payload = json.dumps(
+                    {
+                        "models": [
+                            {"name": "nomic-embed-text:latest"},
+                            {"name": "gemma4:latest"},
+                        ]
+                    }
+                ).encode("utf-8")
+                return _FakeResp(payload)
+
+            body = json.loads(req.data.decode("utf-8"))
+            seen_models.append(body["model"])
+            if body["model"] == "gemma4:26b":
+                raise urllib.error.HTTPError(
+                    url,
+                    404,
+                    "Not Found",
+                    {},
+                    io.BytesIO(b'{"error":"model not found"}'),
+                )
+            ok = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"intent":"answer","confidence":0.9,"title":"Resolved","body":"OK"}'
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            return _FakeResp(ok)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            backend = OllamaRouterBackend()
+            dec = IntentRouter(backend=backend).route(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=88, text="say hi", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+
+        self.assertEqual(seen_models, ["gemma4:26b", "gemma4:latest"])
+        self.assertEqual(backend._model, "gemma4:latest")
+        self.assertEqual(dec.title, "Resolved")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1327,3 +1327,82 @@ def test_l0_boundary_length_strict_token_bound(
     assert len(l0_text) <= 2400, f"Expected len <= 2400, got {len(l0_text)}"
     est_tokens = len(l0_text) // 4
     assert est_tokens <= 600, f"Expected est_tokens <= 600, got {est_tokens}"
+
+
+def test_real_llm_enum_coercion_and_graph_identifier_sanitization(
+    tmp_path: Path, mem_store: PostgresMemoryStore, mem_graph: BiTemporalGraphStore, test_gateway: ModelGateway
+):
+    """Real local LLMs sometimes emit source names for plane or spaced graph labels/rel_types."""
+    compiler = BriefCompiler(pime_dir=tmp_path / ".pime", store=mem_store, graph=mem_graph)
+    reflector = System2Reflector(
+        config=load_config(tmp_path),
+        store=mem_store,
+        graph=mem_graph,
+        gateway=test_gateway,
+        brief_compiler=compiler,
+    )
+
+    ev, _ = mem_store.ingest_event(
+        EventIn(
+            source="ai_chat",
+            event_type="prompt",
+            title="HNSW Tuning",
+            content_text="Configure pgvector HNSW tuning with ef_search 64.",
+            privacy_tier="local_only",
+        )
+    )
+
+    # Simulate raw JSON validation of real LLM drift
+    patch = ConsolidationPatch.model_validate(
+        {
+            "memories": [
+                {
+                    "summary": "pgvector HNSW uses ef_search 64",
+                    "detail": "Tuned local index.",
+                    "plane": "clipagent_notes",
+                    "privacy_tier": "invalid_tier",
+                    "supporting_event_ids": [str(ev.id)],
+                }
+            ],
+            "graph_nodes": [
+                {
+                    "label": "pgvector HNSW Tuning",
+                    "slug": "  HNSW Index ",
+                    "name": "HNSW Index",
+                }
+            ],
+            "graph_edges": [
+                {
+                    "src_slug": "hnsw_index",
+                    "rel_type": "uses param!",
+                    "dst_slug": "ef search",
+                    "source_event_id": str(ev.id),
+                }
+            ],
+            "learning_topics": [
+                {"topic": "pgvector HNSW tuning", "proposal": True},
+            ],
+            "open_loops": None,
+            "procedural_skills": None,
+        }
+    )
+    assert patch.memories[0].plane == "semantic"
+    assert patch.memories[0].privacy_tier == "local_only"
+    assert patch.learning_topics[0].topic_slug == "pgvector_hnsw_tuning"
+    assert patch.learning_topics[0].concept_name == "pgvector HNSW tuning"
+    assert patch.open_loops == []
+    assert patch.procedural_skills == []
+
+    test_gateway.complete_json = MagicMock(return_value=patch)
+    result = reflector.run_cycle()
+    assert result["processed_events"] == 1
+    assert result["tiers"]["local_only"]["status"] == "completed"
+
+    mems = mem_store.list_memories(max_privacy_tier="local_only", status="active", plane="semantic")
+    assert any(m.summary == "pgvector HNSW uses ef_search 64" and m.plane == "semantic" for m in mems)
+
+    node = mem_graph.get_node("hnsw_index")
+    assert node is not None
+    assert node["label"] == "pgvector_HNSW_Tuning"
+    dst_node = mem_graph.get_node("ef_search")
+    assert dst_node is not None
