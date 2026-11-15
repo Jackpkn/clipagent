@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 from typing import Any, Callable
+import urllib.parse
 
 from clipagent.actions import ActionExecutor
 from clipagent.context import (
@@ -132,6 +133,42 @@ def format_done_event(
         "subtitle": subtitle.strip()[:140],
         "body": card_body[:12000],
         "can_undo": can_undo,
+    }
+
+
+def format_watch_alert_event(notification: dict[str, Any]) -> dict[str, Any]:
+    """Build a watch_alert IPC event payload from a PIME notification dict."""
+    notif_id = str(
+        notification.get("notification_id")
+        if notification.get("notification_id") is not None
+        else (notification.get("id") or "")
+    ).strip()
+
+    raw_intent = notification.get("intent_id")
+    intent_id = str(raw_intent).strip() if raw_intent is not None and str(raw_intent).strip() else None
+
+    raw_loop = notification.get("open_loop_id")
+    open_loop_id = str(raw_loop).strip() if raw_loop is not None and str(raw_loop).strip() else None
+
+    title = str(notification.get("title") or "").strip()
+    summary = str(notification.get("summary") or "").strip()
+
+    raw_urls = notification.get("evidence_urls")
+    evidence_urls: list[str] = []
+    candidates = raw_urls if isinstance(raw_urls, (list, tuple)) else ([raw_urls] if isinstance(raw_urls, str) else [])
+    for u in candidates:
+        su = str(u).strip()
+        if su and urllib.parse.urlsplit(su).scheme.lower() in {"http", "https"}:
+            evidence_urls.append(su)
+
+    return {
+        "type": "watch_alert",
+        "notification_id": notif_id,
+        "intent_id": intent_id,
+        "open_loop_id": open_loop_id,
+        "title": title,
+        "summary": summary,
+        "evidence_urls": evidence_urls,
     }
 
 
@@ -578,7 +615,8 @@ def run_inline_prompt(
     if on_result is not None:
         on_result(decision, action)
 
-    blocked_apps_lower = {a.lower() for a in DEFAULT_BLOCKED_APPS}
+    raw_blocked = getattr(gatekeeper, "_blocked_apps", DEFAULT_BLOCKED_APPS)
+    blocked_apps_lower = {str(a).lower() for a in raw_blocked}
     has_concealed = bool(CONCEALED_PASTEBOARD_TYPES.intersection(raw_snap.types))
     is_override_blocked = (
         eff_app.strip().lower() in blocked_apps_lower
@@ -733,7 +771,7 @@ def execute_agentic_route(
                         source="tori_prompt",
                         event_type="prompt",
                         title=snap.text[:120],
-                        content_text=snap.text,
+                        content_text=snap.text[:2000],
                         domain_or_app=source_app or "tori",
                         raw_payload={"trigger_mode": enriched.trigger_mode},
                         privacy_tier="local_only",

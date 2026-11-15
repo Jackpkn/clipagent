@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+import urllib.parse
 import urllib.request
 
 from clipagent.actions import ActionExecutor
@@ -33,6 +35,7 @@ from clipagent.companion_ipc import (
     build_copy_nudge_event,
     execute_agentic_route,
     format_done_event,
+    format_watch_alert_event,
     resume_pending_command,
     run_inline_prompt,
 )
@@ -151,6 +154,225 @@ def _effective_memory_client(
     paused: bool,
 ) -> MemoryClient | None:
     return None if paused else memory_client
+
+
+logger = logging.getLogger("clipagent.cli")
+
+
+def poll_and_broadcast_watch_alerts(
+    memory_client: MemoryClient | None,
+    ipc: CompanionIPCServer | None,
+    *,
+    active_watch_ids: set[str],
+    paused: bool = False,
+) -> list[dict[str, Any]]:
+    """Polls pending PIME watch notifications and broadcasts new watch_alert events over IPC.
+
+    Deduplicates strictly against active_watch_ids so repeated polls for the same
+    pending alert do not re-broadcast or re-steal focus.
+    """
+    if paused or memory_client is None or ipc is None:
+        return []
+
+    try:
+        notifications = memory_client.poll_notifications()
+    except Exception as exc:
+        logger.debug("Failed to poll PIME notifications: %s", exc)
+        return []
+
+    if not isinstance(notifications, list):
+        return []
+
+    broadcasted_events: list[dict[str, Any]] = []
+    current_returned_ids: set[str] = set()
+
+    for item in notifications:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "pending").strip().lower()
+        if status != "pending":
+            continue
+
+        notif_id = str(
+            item.get("notification_id")
+            if item.get("notification_id") is not None
+            else (item.get("id") or "")
+        ).strip()
+        if not notif_id:
+            continue
+
+        current_returned_ids.add(notif_id)
+        if notif_id in active_watch_ids:
+            continue
+
+        active_watch_ids.add(notif_id)
+        ev = format_watch_alert_event(item)
+        try:
+            ipc.broadcast(ev)
+        except Exception as exc:
+            logger.debug("Failed to broadcast watch_alert event: %s", exc)
+        broadcasted_events.append(ev)
+
+    # Review Focus #4: Guard against unbounded set growth on long-running daemons.
+    # Only prune when set is excessively large (> 500), and only discard IDs
+    # that are no longer present in current_returned_ids.
+    if len(active_watch_ids) > 500:
+        stale_ids = active_watch_ids - current_returned_ids
+        excess = len(active_watch_ids) - 500
+        for sid in list(stale_ids)[:excess]:
+            active_watch_ids.discard(sid)
+
+    return broadcasted_events
+
+
+def handle_watch_alert_response_command(
+    cmd: dict[str, Any],
+    *,
+    memory_client: MemoryClient | None,
+    ipc: CompanionIPCServer | None,
+    active_watch_ids: set[str],
+) -> dict[str, Any] | None:
+    """Handles watch_alert_response IPC command from Swift companion HUD.
+
+    Executes user action feedback (confirm_goal, draft_plan, not_relevant, snooze_30d)
+    via MemoryClient and broadcasts resulting done card/status pill.
+    """
+    notif_id = str(
+        cmd.get("notification_id")
+        if cmd.get("notification_id") is not None
+        else (cmd.get("id") or "")
+    ).strip()
+
+    raw_intent = cmd.get("intent_id")
+    intent_id = str(raw_intent).strip() if raw_intent is not None and str(raw_intent).strip() else None
+
+    raw_loop = cmd.get("open_loop_id")
+    open_loop_id = str(raw_loop).strip() if raw_loop is not None and str(raw_loop).strip() else None
+
+    action = str(cmd.get("action") or "").strip()
+
+    valid_actions = {"confirm_goal", "draft_plan", "not_relevant", "snooze_30d"}
+    if not notif_id or action not in valid_actions:
+        if ipc is not None:
+            ipc.broadcast(
+                {
+                    "type": "done",
+                    "status": "info",
+                    "title": "Invalid alert action",
+                    "subtitle": "Could not process response",
+                    "body": "",
+                    "can_undo": False,
+                }
+            )
+        return None
+
+    # Keep tracked in active_watch_ids so lag or re-delivery does not re-pop the card
+    active_watch_ids.add(notif_id)
+
+    res: dict[str, Any] | None = None
+    if memory_client is not None:
+        try:
+            res = memory_client.respond_watch_alert(
+                notification_id=notif_id,
+                intent_id=intent_id,
+                open_loop_id=open_loop_id,
+                action=action,
+            )
+        except Exception as exc:
+            logger.debug("respond_watch_alert error: %s", exc)
+            res = None
+
+    if action == "draft_plan":
+        # Review Focus #5:
+        # On success: broadcast done card with status="answered", non-empty body
+        # containing Markdown [Open Draft](file://...) link + content.
+        if isinstance(res, dict) and (res.get("draft_path") or res.get("content") or res.get("summary")):
+            draft_path = str(res.get("draft_path") or "").strip()
+            content = str(res.get("content") or "").strip()
+            summary = str(res.get("summary") or "").strip()
+
+            body_parts: list[str] = []
+            if draft_path:
+                draft_uri = f"file://{urllib.parse.quote(draft_path, safe='/:')}"
+                body_parts.append(f"[Open Draft]({draft_uri})")
+            if content:
+                body_parts.append(content)
+            elif summary and not draft_path:
+                body_parts.append(summary)
+
+            body = "\n\n".join(body_parts).strip()
+            if not body and summary:
+                body = summary
+            if not body:
+                body = "Action plan draft generated."
+
+            subtitle = f"Saved to {Path(draft_path).name}" if draft_path else "Action plan ready"
+            if ipc is not None:
+                ipc.broadcast(
+                    {
+                        "type": "done",
+                        "status": "answered",
+                        "intent": "answer",
+                        "title": "Action Plan Draft",
+                        "subtitle": subtitle[:140],
+                        "body": body[:12000],
+                        "can_undo": False,
+                    }
+                )
+            return res
+        else:
+            if ipc is not None:
+                ipc.broadcast(
+                    {
+                        "type": "done",
+                        "status": "info",
+                        "title": "Could not draft action plan",
+                        "subtitle": "PIME Brain offline or missing open loop",
+                        "body": "",
+                        "can_undo": False,
+                    }
+                )
+            return None
+
+    elif action in {"confirm_goal", "not_relevant", "snooze_30d"}:
+        if isinstance(res, dict):
+            if action == "confirm_goal":
+                title = "Goal confirmed"
+                subtitle = "Updated in PIME memory"
+            elif action == "not_relevant":
+                title = "Marked not relevant"
+                subtitle = "Dismissed open loop alert"
+            else:  # snooze_30d
+                title = "Snoozed for 30 days"
+                subtitle = "Will not alert on this goal for a month"
+
+            if ipc is not None:
+                ipc.broadcast(
+                    {
+                        "type": "done",
+                        "status": "info",
+                        "title": title,
+                        "subtitle": subtitle,
+                        "body": "",
+                        "can_undo": False,
+                    }
+                )
+            return res
+        else:
+            if ipc is not None:
+                ipc.broadcast(
+                    {
+                        "type": "done",
+                        "status": "info",
+                        "title": "PIME Brain unavailable",
+                        "subtitle": "Could not record feedback right now",
+                        "body": "",
+                        "can_undo": False,
+                    }
+                )
+            return None
+
+    return None
 
 
 def _process_snapshot(
@@ -360,6 +582,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         memory_client = MemoryClient()
     except Exception as exc:
         print(f"[Tori Warning] Failed to initialize MemoryClient: {exc}")
+    active_watch_ids: set[str] = set()
+    last_watch_poll = 0.0
     executor = ActionExecutor(
         state_dir=state_dir,
         on_self_write=gatekeeper.mark_self_write,
@@ -721,6 +945,26 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                                     "can_undo": False,
                                 }
                             )
+                elif cmd_type == "watch_alert_response":
+                    await asyncio.to_thread(
+                        handle_watch_alert_response_command,
+                        cmd,
+                        memory_client=memory_client,
+                        ipc=ipc,
+                        active_watch_ids=active_watch_ids,
+                    )
+
+            if ipc is not None and memory_client is not None and (now_mono - last_watch_poll >= 5.0):
+                last_watch_poll = now_mono
+                dyn_p = _resolve_runtime_settings(state_dir, args.calendar_target)
+                if not dyn_p["paused"]:
+                    await asyncio.to_thread(
+                        poll_and_broadcast_watch_alerts,
+                        memory_client,
+                        ipc,
+                        active_watch_ids=active_watch_ids,
+                        paused=False,
+                    )
 
             polled = None if on_demand else tracker.poll()
             if polled is not None:
