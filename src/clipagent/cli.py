@@ -74,6 +74,18 @@ def _probe_http(url: str, timeout: float = 0.4) -> bool:
         return False
 
 
+def _probe_json(url: str, timeout: float = 0.4) -> dict[str, Any] | None:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= resp.status < 500:
+                payload = json.loads(resp.read().decode("utf-8"))
+                return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+    return None
+
+
 def select_backend(
     name: str,
     *,
@@ -127,6 +139,12 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
     vertex_ready = bool(vertex_adc or api_key.startswith("AQ."))
     active_model = os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
     rt = _resolve_runtime_settings(root)
+    pime_host = os.environ.get("PIME_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    if pime_host in {"0.0.0.0", "::"}:
+        pime_host = "127.0.0.1"
+    pime_port = os.environ.get("PIME_API_PORT", "8420").strip() or "8420"
+    pime_url = f"http://{pime_host}:{pime_port}"
+    pime_health = _probe_json(f"{pime_url}/v1/health")
     return {
         "native_clipprobe": probe_bin.is_file(),
         "native_clipprobe_path": str(probe_bin),
@@ -143,6 +161,10 @@ def collect_doctor_report(state_dir: Path | None = None) -> dict[str, Any]:
         "ollama_binary": shutil.which("ollama")
         or ("/opt/homebrew/bin/ollama" if Path("/opt/homebrew/bin/ollama").is_file() else None),
         "ollama_server_reachable": _probe_http("http://127.0.0.1:11434/api/tags"),
+        "pime_brain_url": pime_url,
+        "pime_brain_reachable": bool(pime_health and pime_health.get("status") == "healthy"),
+        "pime_events_count": pime_health.get("events_count") if pime_health else None,
+        "pime_memories_count": pime_health.get("memories_count") if pime_health else None,
         "osascript_available": Path("/usr/bin/osascript").is_file(),
         "ready_for_zero_setup": True,
     }
@@ -1194,6 +1216,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Muted Apps             : {', '.join(report['ignored_apps']) or 'none'}")
             print(f"Installed App          : {'YES' if report['installed_app'] else 'NO'} (/Applications/Tori.app)")
             print(f"Launch at Login        : {'ENABLED' if report['autostart'] else 'DISABLED'}")
+            if report.get("pime_brain_reachable"):
+                pime_line = (
+                    f"READY (events={report.get('pime_events_count', 0)}, "
+                    f"memories={report.get('pime_memories_count', 0)})"
+                )
+            else:
+                pime_line = f"UNREACHABLE ({report.get('pime_brain_url')})"
+            print(f"PIME Brain             : {pime_line}")
         return 0
 
     if args.command in {"simulate", "simulate-image"}:

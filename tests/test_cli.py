@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from clipagent.cli import _poll_clipboard_safely, main
+from clipagent.cli import _poll_clipboard_safely, collect_doctor_report, main
 from clipagent.env import load_dotenv_file
+from clipagent.memory_client import MemoryClient
 
 
 class CliTests(unittest.TestCase):
@@ -206,6 +208,61 @@ class CliTests(unittest.TestCase):
         ok_res, ok_ts = _poll_clipboard_safely(_OkTracker(), on_demand=False, last_warn_mono=111.0, now_mono=112.0)
         self.assertEqual(ok_res, ("snap", "single_copy"))
         self.assertEqual(ok_ts, 111.0)
+
+    def test_collect_doctor_report_includes_pime_brain_metrics(self) -> None:
+        def _fake_probe_json(url: str, timeout: float = 0.4):
+            if url.endswith("/v1/health"):
+                return {
+                    "status": "healthy",
+                    "service": "pime-brain",
+                    "events_count": 7,
+                    "memories_count": 3,
+                }
+            return None
+
+        with (
+            patch("clipagent.cli._probe_http", return_value=True),
+            patch("clipagent.cli._probe_json", side_effect=_fake_probe_json),
+        ):
+            report = collect_doctor_report(self.state_dir)
+
+        self.assertTrue(report["pime_brain_reachable"])
+        self.assertEqual(report["pime_events_count"], 7)
+        self.assertEqual(report["pime_memories_count"], 3)
+
+        with (
+            patch("clipagent.cli._probe_http", return_value=False),
+            patch("clipagent.cli._probe_json", return_value=None),
+        ):
+            offline = collect_doctor_report(self.state_dir)
+
+        self.assertFalse(offline["pime_brain_reachable"])
+        self.assertIsNone(offline["pime_events_count"])
+        self.assertIsNone(offline["pime_memories_count"])
+
+    def test_memory_client_retrieve_context_formats_recent_events(self) -> None:
+        client = MemoryClient(pime_dir=self.state_dir)
+        payload = {
+            "query": "staging port",
+            "l0_brief": "",
+            "l1_brief": "",
+            "confirmed_facts": [],
+            "active_hypotheses": [],
+            "world_claims": [],
+            "procedural_skills": [],
+            "recent_events": [
+                {
+                    "title": "Staging note",
+                    "snippet": "Staging deploy port is 9443",
+                }
+            ],
+        }
+        with patch.object(client, "_request", return_value=payload):
+            ctx = client.retrieve_context("What is staging port?")
+        self.assertIsNotNone(ctx)
+        assert ctx is not None
+        self.assertIn("Recent Observations:", ctx)
+        self.assertIn("Staging note: Staging deploy port is 9443", ctx)
 
 
 if __name__ == "__main__":

@@ -3,9 +3,13 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import signal
+import socket
+import subprocess
 import sys
 import threading
+import time
 from typing import Any, Sequence
 
 from pime_brain.briefs import BriefCompiler
@@ -19,6 +23,60 @@ from pime_brain.policy import PolicyEngine
 from pime_brain.reflector import System2Reflector
 from pime_brain.retrieval import HybridRetriever
 from pime_brain.watcher import OpenLoopWatcher
+
+
+def _tcp_reachable(host: str, port: int, timeout: float = 0.4) -> bool:
+    """Returns True if host:port accepts a TCP connection within timeout."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_local_db_containers(cfg: BrainConfig, wait_seconds: float = 8.0) -> None:
+    """Best-effort start of local Docker DB containers if loopback ports are closed."""
+    missing: list[tuple[str, int, str]] = []
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+    if cfg.postgres_host in loopback_hosts and not _tcp_reachable(cfg.postgres_host, cfg.postgres_port):
+        missing.append((cfg.postgres_host, cfg.postgres_port, "pime-postgres"))
+    if cfg.falkordb_host in loopback_hosts and not _tcp_reachable(cfg.falkordb_host, cfg.falkordb_port):
+        missing.append((cfg.falkordb_host, cfg.falkordb_port, "pime-falkordb"))
+    if not missing:
+        return
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        for candidate in (
+            "/usr/local/bin/docker",
+            "/opt/homebrew/bin/docker",
+            "/Applications/Docker.app/Contents/Resources/bin/docker",
+        ):
+            if Path(candidate).is_file():
+                docker_bin = candidate
+                break
+    if not docker_bin:
+        return
+
+    containers = [name for _, _, name in missing]
+    try:
+        res = subprocess.run(
+            [docker_bin, "start", *containers],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            return
+    except Exception:
+        return
+
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while time.monotonic() < deadline:
+        if all(_tcp_reachable(host, port) for host, port, _ in missing):
+            return
+        time.sleep(0.25)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,6 +167,8 @@ def main(
 
         host = args.host or cfg.api_host
         port = args.port or cfg.api_port
+        if connection_factory is None:
+            _ensure_local_db_containers(cfg)
         st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
         if connection_factory is None:
             st.ensure_schema()
@@ -135,11 +195,14 @@ def main(
             srv = BrainMcpService(config=cfg, store=st, retriever=retr, reflector=refl, forgetter=forg)
             run_stdio(service=srv, config=cfg, gateway=gw)
         else:
+            _ensure_local_db_containers(cfg)
             PostgresMemoryStore(config=cfg).ensure_schema()
             run_stdio(config=cfg, gateway=gw)
         return 0
 
     elif args.subcommand == "consolidate":
+        if connection_factory is None:
+            _ensure_local_db_containers(cfg)
         st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
         st.ensure_schema()
         gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)
@@ -157,6 +220,8 @@ def main(
         return 0
 
     elif args.subcommand == "watch-once":
+        if connection_factory is None:
+            _ensure_local_db_containers(cfg)
         st = PostgresMemoryStore(config=cfg, connection_factory=connection_factory)
         st.ensure_schema()
         gr = BiTemporalGraphStore(config=cfg, client=graph_client) if graph_client else BiTemporalGraphStore(config=cfg)

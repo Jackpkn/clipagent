@@ -144,6 +144,7 @@ class RetrieveResponse(BaseModel):
     active_hypotheses: list[dict[str, Any]] = Field(default_factory=list)
     world_claims: list[dict[str, Any]] = Field(default_factory=list)
     procedural_skills: list[dict[str, Any]] = Field(default_factory=list)
+    recent_events: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class NotificationOut(BaseModel):

@@ -371,6 +371,54 @@ class HybridRetriever:
             except Exception:
                 pass
 
+        # --------------------------------------------------------------------
+        # 8. Recent Unconsolidated Events (Immediate hot recall before System 2)
+        # --------------------------------------------------------------------
+        recent_event_candidates: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
+        for tier in ("local_only", "sanitized_cloud", "public"):
+            if tier not in allowed_tiers:
+                continue
+            try:
+                pending_events = self.store.list_unconsolidated_events(tier, limit=200)
+            except Exception:
+                pending_events = []
+            for ev in pending_events:
+                if req.as_of is not None and not _dt_le(ev.timestamp, req.as_of):
+                    continue
+                combined = f"{ev.domain_or_app} {ev.title} {ev.content_text}".strip()
+                if not combined:
+                    continue
+                ev_tokens = _extract_meaningful_tokens(combined)
+                overlap = len(ev_tokens & meaningful_tokens) if meaningful_tokens else 0
+                if meaningful_tokens and overlap == 0:
+                    continue
+                snippet = (ev.content_text or ev.title or ev.domain_or_app or "").strip()
+                if len(snippet) > 280:
+                    snippet = snippet[:277].rstrip() + "..."
+                title = (ev.title or ev.domain_or_app or ev.source or "").strip()
+                if req.max_privacy_tier != "local_only":
+                    snippet = scrub_secrets(snippet)
+                    title = scrub_secrets(title)
+                source_boost = 1 if ev.source in {"tori", "browser", "clipboard"} else 0
+                score_key = (overlap, source_boost, ev.timestamp.timestamp())
+                recent_event_candidates.append(
+                    (
+                        score_key,
+                        {
+                            "id": str(ev.id),
+                            "source": ev.source,
+                            "event_type": ev.event_type,
+                            "privacy_tier": ev.privacy_tier,
+                            "timestamp": ev.timestamp.isoformat(),
+                            "title": title,
+                            "snippet": snippet,
+                        },
+                    )
+                )
+
+        recent_event_candidates.sort(key=lambda item: item[0], reverse=True)
+        recent_events = [item[1] for item in recent_event_candidates[: min(req.top_k, 5)]]
+
         return RetrieveResponse(
             query=req.query,
             l0_brief=l0_brief,
@@ -379,6 +427,7 @@ class HybridRetriever:
             active_hypotheses=active_hypotheses[: req.top_k],
             world_claims=world_claims[: req.top_k],
             procedural_skills=procedural_skills[: req.top_k],
+            recent_events=recent_events,
         )
 
     def ask(
@@ -426,6 +475,16 @@ class HybridRetriever:
             prompt_parts.append("--- Procedural Guidance ---")
             for s in ctx.procedural_skills:
                 prompt_parts.append(f"- {s['name']}: {s.get('guidance', '')}")
+
+        if ctx.recent_events:
+            prompt_parts.append("--- Recent Unconsolidated Observations ---")
+            for ev in ctx.recent_events:
+                label = ev.get("title") or ev.get("source", "event")
+                snippet = ev.get("snippet", "")
+                if snippet and snippet != label:
+                    prompt_parts.append(f"- [{ev.get('source', 'event')}] {label}: {snippet}")
+                else:
+                    prompt_parts.append(f"- [{ev.get('source', 'event')}] {label}")
 
         prompt_parts.append(
             "\nPlease answer the user's query truthfully using strictly the context provided above. "

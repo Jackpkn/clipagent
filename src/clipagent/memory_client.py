@@ -365,6 +365,20 @@ class MemoryClient:
                 else:
                     lines.append(f"- {s}")
 
+        recent_events = resp.get("recent_events") or []
+        if recent_events:
+            lines.append("Recent Observations:")
+            for ev in recent_events:
+                if isinstance(ev, dict):
+                    title = ev.get("title") or ev.get("source") or ""
+                    snippet = ev.get("snippet") or ev.get("content_text") or ""
+                    if title and snippet and title != snippet:
+                        lines.append(f"- {title}: {snippet}")
+                    elif title or snippet:
+                        lines.append(f"- {title or snippet}")
+                else:
+                    lines.append(f"- {ev}")
+
         if not lines:
             return None
 

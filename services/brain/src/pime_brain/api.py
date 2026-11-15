@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import threading
 from typing import Any, Literal
 from uuid import UUID
 
@@ -164,18 +165,96 @@ def create_app(
         brief_compiler=bc,
     )
 
+    _consolidation_lock = threading.Lock()
+    _consolidation_wake: asyncio.Event | None = None
+
+    def _pending_event_sample() -> set[str]:
+        sample: set[str] = set()
+        for tier in ("local_only", "sanitized_cloud", "public"):
+            for rec in st.list_unconsolidated_events(tier, limit=15):
+                sample.add(str(rec.id))
+        return sample
+
+    def _run_consolidation_and_briefs(batch_limit: int = 15) -> dict[str, Any]:
+        with _consolidation_lock:
+            report = refl.run_consolidation_cycle(batch_limit=batch_limit)
+            bc.compile_all()
+            return report
+
+    def _run_scheduler_consolidation_pass() -> bool:
+        before_sample = _pending_event_sample()
+        if not before_sample:
+            return False
+        _run_consolidation_and_briefs(batch_limit=15)
+        after_sample = _pending_event_sample()
+        return bool(after_sample) and after_sample != before_sample
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        nonlocal _consolidation_wake
         if store is None:
             await asyncio.to_thread(st.ensure_schema)
         scheduler_task: asyncio.Task[None] | None = None
         if start_scheduler:
+            _consolidation_wake = asyncio.Event()
+            try:
+                debounce_seconds = max(
+                    0.05, float(os.environ.get("PIME_CONSOLIDATION_DEBOUNCE_SECONDS", "10.0"))
+                )
+            except ValueError:
+                debounce_seconds = 10.0
+            if scheduler_interval_seconds > 0:
+                debounce_seconds = min(debounce_seconds, float(scheduler_interval_seconds))
+
+            try:
+                startup_delay = max(
+                    0.0, float(os.environ.get("PIME_SCHEDULER_STARTUP_DELAY_SECONDS", "3.0"))
+                )
+            except ValueError:
+                startup_delay = 3.0
+            if scheduler_interval_seconds > 0:
+                startup_delay = min(startup_delay, float(scheduler_interval_seconds))
+
             async def _scheduler_loop():
+                if startup_delay > 0:
+                    try:
+                        await asyncio.sleep(startup_delay)
+                    except asyncio.CancelledError:
+                        return
+                try:
+                    if _consolidation_wake is not None:
+                        _consolidation_wake.clear()
+                    more_pending = await asyncio.to_thread(_run_scheduler_consolidation_pass)
+                    if more_pending and _consolidation_wake is not None:
+                        _consolidation_wake.set()
+                    await asyncio.to_thread(wat.check_due_loops)
+                except asyncio.CancelledError:
+                    return
+                except Exception as e:
+                    logger.exception("Error in startup reflection/watch check: %s", e)
+
                 while True:
                     try:
-                        await asyncio.sleep(scheduler_interval_seconds)
-                        await asyncio.to_thread(refl.run_consolidation_cycle)
-                        await asyncio.to_thread(bc.compile_all)
+                        woken = False
+                        if _consolidation_wake is not None:
+                            try:
+                                await asyncio.wait_for(
+                                    _consolidation_wake.wait(),
+                                    timeout=scheduler_interval_seconds,
+                                )
+                                woken = True
+                            except asyncio.TimeoutError:
+                                woken = False
+                        else:
+                            await asyncio.sleep(scheduler_interval_seconds)
+
+                        if woken:
+                            await asyncio.sleep(debounce_seconds)
+                            if _consolidation_wake is not None:
+                                _consolidation_wake.clear()
+                        more_pending = await asyncio.to_thread(_run_scheduler_consolidation_pass)
+                        if more_pending and _consolidation_wake is not None:
+                            _consolidation_wake.set()
                         await asyncio.to_thread(wat.check_due_loops)
                     except asyncio.CancelledError:
                         break
@@ -272,6 +351,9 @@ def create_app(
             rec, _ = st.ingest_event(ev)
             ingested_ids.append(str(rec.id))
 
+        if ingested_ids and _consolidation_wake is not None:
+            _consolidation_wake.set()
+
         return {
             "status": "accepted",
             "count": len(ingested_ids),
@@ -281,8 +363,7 @@ def create_app(
     @app.post("/v1/consolidate", dependencies=[Depends(verify_bearer_auth)])
     def consolidate() -> dict[str, Any]:
         """Triggers a System 2 reflection consolidation cycle and briefs update."""
-        report = refl.run_cycle()
-        bc.compile_all()
+        report = _run_consolidation_and_briefs(batch_limit=50)
         return {
             "status": "consolidated",
             "report": report,
