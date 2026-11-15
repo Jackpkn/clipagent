@@ -672,6 +672,15 @@ struct PendingCommandPrompt: Equatable {
     let reasoning: String
 }
 
+struct PendingWatchAlert: Equatable {
+    let notificationId: String
+    let intentId: String
+    let openLoopId: String
+    let title: String
+    let summary: String
+    let evidenceUrls: [String]
+}
+
 // MARK: - Push-to-Talk Voice Dictation Controller
 
 final class VoiceDictationController: @unchecked Sendable {
@@ -767,6 +776,7 @@ enum CapsuleMode: Equatable {
     case prompt
     case thinking(String)
     case confirmCommand(PendingCommandPrompt)
+    case watchAlert(PendingWatchAlert)
     case done(DoneResultItem)
 }
 
@@ -832,7 +842,7 @@ final class CompanionViewModel: ObservableObject {
     var onAIConfigVisibilityChanged: ((Bool) -> Void)?
     var onQuitRequested: (() -> Void)?
 
-    private var autoCollapseTask: Task<Void, Never>?
+    var autoCollapseTask: Task<Void, Never>?
     private var happyPulseTask: Task<Void, Never>?
 
     var hasMinimizedOutput: Bool {
@@ -856,7 +866,7 @@ final class CompanionViewModel: ObservableObject {
             return .typing
         case .thinking:
             return .thinking
-        case .confirmCommand:
+        case .confirmCommand, .watchAlert:
             return .attentive
         case .done:
             return .happy
@@ -865,7 +875,7 @@ final class CompanionViewModel: ObservableObject {
 
     var isExpandedSurface: Bool {
         switch mode {
-        case .prompt, .nudge, .confirmCommand:
+        case .prompt, .nudge, .confirmCommand, .watchAlert:
             return true
         default:
             return false
@@ -1274,6 +1284,48 @@ final class CompanionViewModel: ObservableObject {
         ])
     }
 
+    func respondWatchAlert(action: String, alert explicitAlert: PendingWatchAlert? = nil) {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = nil
+        let targetAlert: PendingWatchAlert?
+        if let explicitAlert = explicitAlert {
+            targetAlert = explicitAlert
+        } else if case .watchAlert(let current) = mode {
+            targetAlert = current
+        } else {
+            targetAlert = nil
+        }
+        guard let alert = targetAlert else { return }
+
+        if action == "draft_plan" {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                mode = .thinking("Drafting plan…")
+            }
+        } else {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                mode = .idle
+            }
+        }
+
+        sendCommand?([
+            "type": "watch_alert_response",
+            "notification_id": alert.notificationId,
+            "intent_id": alert.intentId,
+            "open_loop_id": alert.openLoopId,
+            "action": action,
+        ])
+    }
+
+    func dismissWatchAlert() {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = nil
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            if case .watchAlert = mode {
+                mode = .idle
+            }
+        }
+    }
+
     func muteApp(_ appName: String) {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1604,6 +1656,7 @@ final class CompanionViewModel: ObservableObject {
             }
         case "confirm_command":
             autoCollapseTask?.cancel()
+            autoCollapseTask = nil
             isStreamingOutput = false
             isRefiningOutput = false
             let req = PendingCommandPrompt(
@@ -1615,6 +1668,38 @@ final class CompanionViewModel: ObservableObject {
             onPassivePromptShown?()
             withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
                 mode = .confirmCommand(req)
+            }
+        case "watch_alert":
+            autoCollapseTask?.cancel()
+            autoCollapseTask = nil
+            isStreamingOutput = false
+            isRefiningOutput = false
+            let notifID = ((msg["notification_id"] as? String) ?? (msg["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = ((msg["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = ((msg["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !notifID.isEmpty, (!title.isEmpty || !summary.isEmpty) else { break }
+            let intentID = ((msg["intent_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let openLoopID = ((msg["open_loop_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawEvidence = (msg["evidence_urls"] as? [Any]) ?? []
+            let evidenceURLs: [String] = rawEvidence.compactMap { item -> String? in
+                guard let str = item as? String else { return nil }
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" else { return nil }
+                return trimmed
+            }
+            let alert = PendingWatchAlert(
+                notificationId: notifID,
+                intentId: intentID,
+                openLoopId: openLoopID,
+                title: title.isEmpty ? "Watch Alert" : title,
+                summary: summary,
+                evidenceUrls: evidenceURLs
+            )
+            blinkTrigger &+= 1
+            onPassivePromptShown?()
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                mode = .watchAlert(alert)
             }
         case "done":
             autoCollapseTask?.cancel()
@@ -3234,7 +3319,7 @@ struct FloatingCompanionView: View {
     private var isCapsuleActive: Bool {
         switch viewModel.mode {
         case .idle: return false
-        case .nudge, .prompt, .thinking, .confirmCommand, .done: return true
+        case .nudge, .prompt, .thinking, .confirmCommand, .watchAlert, .done: return true
         }
     }
 
@@ -3388,6 +3473,9 @@ struct FloatingCompanionView: View {
             .padding(.vertical, 11)
             .frame(width: 344)
 
+        case .watchAlert(let alert):
+            WatchAlertCapsuleView(alert: alert, viewModel: viewModel)
+
         case .done(let info):
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
@@ -3475,6 +3563,120 @@ struct FloatingCompanionView: View {
         Button("Quit Tori") {
             viewModel.onQuitRequested?()
         }
+    }
+}
+
+struct WatchAlertCapsuleView: View {
+    let alert: PendingWatchAlert
+    @ObservedObject var viewModel: CompanionViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "brain.head.profile")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.58, green: 0.74, blue: 1.0))
+                Text("WATCH ALERT")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(Color(red: 0.58, green: 0.74, blue: 1.0))
+                    .tracking(0.6)
+                Spacer(minLength: 4)
+            }
+
+            Text(alert.title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.96))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !alert.summary.isEmpty {
+                Text(alert.summary)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.74))
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !alert.evidenceUrls.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(alert.evidenceUrls.prefix(2), id: \.self) { urlString in
+                        if let url = URL(string: urlString),
+                           let scheme = url.scheme?.lowercased(),
+                           scheme == "http" || scheme == "https" {
+                            Button(action: {
+                                NSWorkspace.shared.open(url)
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "link")
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text(url.host ?? urlString)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Color(red: 0.64, green: 0.80, blue: 1.0))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color.white.opacity(0.08))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Button(action: { viewModel.respondWatchAlert(action: "confirm_goal", alert: alert) }) {
+                        Text("Confirm Goal")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.09, blue: 0.14))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color(red: 0.44, green: 0.89, blue: 0.66)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: { viewModel.respondWatchAlert(action: "draft_plan", alert: alert) }) {
+                        Text("Draft Plan")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.96))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color(red: 0.38, green: 0.52, blue: 0.96)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 8) {
+                    Button(action: { viewModel.respondWatchAlert(action: "not_relevant", alert: alert) }) {
+                        Text("Not Relevant")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.76))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: { viewModel.respondWatchAlert(action: "snooze_30d", alert: alert) }) {
+                        Text("Snooze 30d")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.76))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4.5)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .frame(width: 344)
     }
 }
 
@@ -5684,8 +5886,125 @@ if cliOpts.selfTest {
             fputs("cancelActiveRequest during .thinking should return mode to .idle\n", stderr)
             exit(1)
         }
+
+        // --- Watch Alert Tests ---
+        vm.handleServerEvent([
+            "type": "watch_alert",
+            "notification_id": "notif_test_123",
+            "intent_id": "intent_test_456",
+            "open_loop_id": "loop_test_789",
+            "title": "Flight Booking Follow-up",
+            "summary": "Check flight prices to SFO for upcoming conference",
+            "evidence_urls": ["https://example.com/flight", "http://tracker.example.com"],
+        ])
+        guard case .watchAlert(let alert) = vm.mode,
+              alert.notificationId == "notif_test_123",
+              alert.intentId == "intent_test_456",
+              alert.openLoopId == "loop_test_789",
+              alert.title == "Flight Booking Follow-up",
+              alert.summary == "Check flight prices to SFO for upcoming conference",
+              alert.evidenceUrls == ["https://example.com/flight", "http://tracker.example.com"],
+              vm.autoCollapseTask == nil else {
+            fputs("Expected .watchAlert mode with correct fields and cancelled autoCollapseTask\n", stderr)
+            exit(1)
+        }
+
+        // Action: draft_plan
+        vm.respondWatchAlert(action: "draft_plan")
+        guard case .thinking = vm.mode,
+              let lastDraft = sentPayloads.last,
+              lastDraft["type"] as? String == "watch_alert_response",
+              lastDraft["action"] as? String == "draft_plan",
+              lastDraft["notification_id"] as? String == "notif_test_123",
+              lastDraft["intent_id"] as? String == "intent_test_456",
+              lastDraft["open_loop_id"] as? String == "loop_test_789" else {
+            fputs("respondWatchAlert(action: draft_plan) failed payload or thinking mode assertion\n", stderr)
+            exit(1)
+        }
+
+        // Server responds to draft_plan with done event
+        vm.handleServerEvent([
+            "type": "done",
+            "status": "answered",
+            "title": "Action Plan Draft",
+            "subtitle": "Flight Booking Plan",
+            "body": "## Draft Plan\n\n[Open Draft](file:///tmp/test-draft.md)\n\nSteps:\n1. Check airline deals",
+            "can_undo": false,
+        ])
+        guard vm.activeOutput?.hasExpandableCard == true,
+              vm.isReaderVisible == true,
+              case .idle = vm.mode else {
+            fputs("Done event after draft_plan should open OutputReaderPanel with expandable card\n", stderr)
+            exit(1)
+        }
+        vm.closeReader()
+
+        // Action: snooze_30d
+        vm.handleServerEvent([
+            "type": "watch_alert",
+            "notification_id": "notif_test_snooze",
+            "intent_id": "intent_test_snooze",
+            "open_loop_id": "loop_test_snooze",
+            "title": "Snooze Test Alert",
+            "summary": "Check monthly subscription",
+            "evidence_urls": ["https://example.com/sub"],
+        ])
+        guard case .watchAlert(let snoozeAlert) = vm.mode,
+              snoozeAlert.notificationId == "notif_test_snooze" else {
+            fputs("Failed to re-enter .watchAlert mode\n", stderr)
+            exit(1)
+        }
+        vm.respondWatchAlert(action: "snooze_30d")
+        guard case .idle = vm.mode,
+              let lastSnooze = sentPayloads.last,
+              lastSnooze["type"] as? String == "watch_alert_response",
+              lastSnooze["action"] as? String == "snooze_30d",
+              lastSnooze["notification_id"] as? String == "notif_test_snooze",
+              lastSnooze["intent_id"] as? String == "intent_test_snooze",
+              lastSnooze["open_loop_id"] as? String == "loop_test_snooze" else {
+            fputs("respondWatchAlert(action: snooze_30d) failed\n", stderr)
+            exit(1)
+        }
+
+        // Action: confirm_goal
+        vm.handleServerEvent([
+            "type": "watch_alert",
+            "notification_id": "notif_test_goal",
+            "intent_id": "intent_test_goal",
+            "open_loop_id": "loop_test_goal",
+            "title": "Goal Test Alert",
+            "summary": "Prepare quarterly review",
+            "evidence_urls": [],
+        ])
+        vm.respondWatchAlert(action: "confirm_goal")
+        guard case .idle = vm.mode,
+              sentPayloads.last?["action"] as? String == "confirm_goal" else {
+            fputs("respondWatchAlert(action: confirm_goal) failed\n", stderr)
+            exit(1)
+        }
+
+        // Action: not_relevant
+        vm.handleServerEvent([
+            "type": "watch_alert",
+            "notification_id": "notif_test_nr",
+            "intent_id": "",
+            "open_loop_id": "",
+            "title": "Not Relevant Test",
+            "summary": "Spam loop",
+            "evidence_urls": [],
+        ])
+        vm.respondWatchAlert(action: "not_relevant")
+        guard case .idle = vm.mode,
+              sentPayloads.last?["action"] as? String == "not_relevant" else {
+            fputs("respondWatchAlert(action: not_relevant) failed\n", stderr)
+            exit(1)
+        }
+
+        // Verify WatchAlertCapsuleView instantiation and body rendering
+        let testWatchView = WatchAlertCapsuleView(alert: alert, viewModel: vm)
+        _ = testWatchView.body
     }
-    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK frames=\(count) asset=\(animURL.lastPathComponent)")
+    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK WATCH_ALERT_CARD_OK frames=\(count) asset=\(animURL.lastPathComponent)")
     exit(0)
 }
 

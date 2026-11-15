@@ -75,6 +75,14 @@ class CompanionBinaryTests(unittest.TestCase):
             "macOS Permissions",
             "Pause Tori",
             "Quit Tori",
+            "PendingWatchAlert",
+            "WatchAlertCapsuleView",
+            "watch_alert_response",
+            "watch_alert",
+            "Confirm Goal",
+            "Draft Plan",
+            "Not Relevant",
+            "Snooze 30d",
         ):
             self.assertIn(expected, src_text)
 
@@ -119,6 +127,7 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertIn("COMPANION_SELF_TEST_OK", proc.stdout)
         self.assertIn("UI_CLICK_HITTEST_OK", proc.stdout)
         self.assertIn("READER_MARKDOWN_OK", proc.stdout)
+        self.assertIn("WATCH_ALERT_CARD_OK", proc.stdout)
 
 
 if __name__ == "__main__":
