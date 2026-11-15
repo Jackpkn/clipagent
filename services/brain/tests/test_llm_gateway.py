@@ -193,11 +193,14 @@ def test_sanitized_cloud_and_public_scrubs_secrets_before_gemini(tmp_path: Path)
 def test_sanitized_cloud_falls_back_to_ollama_when_no_cloud_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When no cloud key is configured, sanitized_cloud routes to Ollama fallback (with scrubbing)."""
+    """When neither cloud API key nor Vertex ADC is configured, sanitized_cloud falls back to Ollama (with scrubbing)."""
     from pime_brain import ModelGateway
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.delenv("PIME_VERTEX_ADC_PATH", raising=False)
+    monkeypatch.delenv("PIME_DISABLE_VERTEX_ADC", raising=False)
 
     recorded_requests: list[httpx.Request] = []
 
@@ -214,7 +217,12 @@ def test_sanitized_cloud_falls_back_to_ollama_when_no_cloud_key(
     transport = httpx.MockTransport(mock_handler)
     config = make_test_config(tmp_path)
 
-    with ModelGateway(config=config, transport=transport, cloud_api_key=None) as gateway:
+    with ModelGateway(
+        config=config,
+        transport=transport,
+        cloud_api_key=None,
+        vertex_adc_path=tmp_path / "missing_adc.json",
+    ) as gateway:
         prompt = "Explain quantum computing. Secret: sk-ant-123456789012345678901234."
         reply = gateway.complete_text(prompt, privacy_tier="sanitized_cloud")
         assert reply == "Ollama fallback answer"
@@ -763,6 +771,289 @@ def test_local_only_explicit_model_does_not_silently_fallback(tmp_path: Path) ->
         with pytest.raises(httpx.HTTPStatusError) as exc_info:
             gateway.complete_text("Hello", privacy_tier="local_only")
         assert exc_info.value.response.status_code == 404
+
+
+def test_default_cloud_model_is_gemini_4_argon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default cloud model must be gemini-4-argon unless overridden via arg/env."""
+    from pime_brain import ModelGateway
+    from pime_brain.llm import DEFAULT_CLOUD_MODEL
+
+    monkeypatch.delenv("PIME_CLOUD_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    assert DEFAULT_CLOUD_MODEL == "gemini-4-argon"
+    config = make_test_config(tmp_path)
+    with ModelGateway(config=config) as gateway:
+        assert gateway.cloud_model == "gemini-4-argon"
+
+
+def test_sanitized_cloud_and_public_use_vertex_adc_and_cache_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When cloud_api_key is unset and ADC JSON exists, cloud tiers use Vertex gemini-4-argon."""
+    from pime_brain import ModelGateway
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("PIME_CLOUD_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("PIME_DISABLE_VERTEX_ADC", raising=False)
+
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "client_id": "test-client-id.apps.googleusercontent.com",
+                "client_secret": "test-client-secret",
+                "refresh_token": "1//test-refresh-token",
+                "type": "authorized_user",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    recorded_requests: list[httpx.Request] = []
+    oauth_calls = 0
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal oauth_calls
+        recorded_requests.append(request)
+        url_str = str(request.url)
+
+        if url_str == "https://oauth2.googleapis.com/token":
+            oauth_calls += 1
+            form_body = request.content.decode("utf-8")
+            assert "grant_type=refresh_token" in form_body
+            assert "1%2F%2Ftest-refresh-token" in form_body
+            return httpx.Response(
+                200,
+                json={"access_token": "ya29.vertex_test_token", "expires_in": 3600},
+            )
+
+        assert url_str == (
+            "https://aiplatform.googleapis.com/v1beta1/projects/aisre-509712"
+            "/locations/global/publishers/google/models/gemini-4-argon:generateContent"
+        )
+        assert request.headers.get("authorization") == "Bearer ya29.vertex_test_token"
+        assert request.headers.get("x-goog-user-project") == "aisre-509712"
+
+        payload = json.loads(request.content.decode("utf-8"))
+        assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+
+        prompt_text = payload["contents"][0]["parts"][0]["text"]
+        assert "sk-ant-123456789012345678901234" not in prompt_text
+
+        if payload["generationConfig"].get("responseMimeType") == "application/json":
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "hidden thinking", "thought": True},
+                                    {
+                                        "text": '{"summary": "vertex ok", "confidence": 0.95, "tags": ["argon"]}'
+                                    },
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "internal thought", "thought": True},
+                                {"text": "Argon Vertex reply"},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(
+        config=config,
+        transport=httpx.MockTransport(mock_handler),
+        cloud_api_key=None,
+        vertex_adc_path=adc_file,
+    ) as gateway:
+        reply = gateway.complete_text(
+            "Summarize status. Secret: sk-ant-123456789012345678901234.",
+            privacy_tier="sanitized_cloud",
+        )
+        assert reply == "Argon Vertex reply"
+
+        structured = gateway.complete_json(
+            "Return JSON status.",
+            privacy_tier="public",
+            schema_model=SampleSchema,
+        )
+        assert structured.summary == "vertex ok"
+        assert structured.tags == ["argon"]
+
+    # Token exchange happened only once across both Vertex calls due to caching.
+    assert oauth_calls == 1
+    assert len(recorded_requests) == 3
+    first_vertex_body = recorded_requests[1].content.decode("utf-8")
+    assert "[REDACTED]" in first_vertex_body
+
+
+def test_vertex_adc_refreshes_token_once_on_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If Vertex returns 401 for a cached token, ModelGateway refreshes once and retries."""
+    from pime_brain import ModelGateway
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("PIME_DISABLE_VERTEX_ADC", raising=False)
+
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "client_id": "test-client",
+                "client_secret": "test-secret",
+                "refresh_token": "refresh-tok",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tokens_issued = ["ya29.stale_token", "ya29.fresh_token"]
+    oauth_calls = 0
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal oauth_calls
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            token = tokens_issued[oauth_calls]
+            oauth_calls += 1
+            return httpx.Response(200, json={"access_token": token, "expires_in": 3600})
+
+        auth = request.headers.get("authorization")
+        if auth == "Bearer ya29.stale_token":
+            return httpx.Response(401, json={"error": {"message": "Invalid Credentials"}})
+        assert auth == "Bearer ya29.fresh_token"
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Recovered after refresh"}]}}]},
+        )
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(
+        config=config,
+        transport=httpx.MockTransport(mock_handler),
+        cloud_api_key=None,
+        vertex_adc_path=adc_file,
+    ) as gateway:
+        reply = gateway.complete_text("Hello", privacy_tier="sanitized_cloud")
+        assert reply == "Recovered after refresh"
+
+    assert oauth_calls == 2
+
+
+def test_local_only_never_uses_vertex_adc_even_when_adc_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """local_only MUST remain isolated to Ollama and never touch OAuth or Vertex endpoints."""
+    from pime_brain import ModelGateway
+    from pime_brain.llm import OllamaOfflineForLocalTierError
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "client_id": "test-client",
+                "client_secret": "test-secret",
+                "refresh_token": "refresh-tok",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "googleapis.com" in url:
+            pytest.fail(f"local_only contacted forbidden cloud endpoint: {url}")
+        raise httpx.ConnectError("Ollama offline")
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(
+        config=config,
+        transport=httpx.MockTransport(mock_handler),
+        cloud_api_key=None,
+        vertex_adc_path=adc_file,
+    ) as gateway:
+        with pytest.raises(OllamaOfflineForLocalTierError):
+            gateway.complete_text("Secret local note", privacy_tier="local_only")
+        with pytest.raises(OllamaOfflineForLocalTierError):
+            gateway.complete_json(
+                "Secret local schema",
+                privacy_tier="local_only",
+                schema_model=SampleSchema,
+            )
+
+
+def test_vertex_adc_retries_once_on_transient_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient cloud ReadTimeout on a stale connection recovers cleanly on single retry."""
+    from pime_brain import ModelGateway
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("PIME_DISABLE_VERTEX_ADC", raising=False)
+
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "client_id": "test-client",
+                "client_secret": "test-secret",
+                "refresh_token": "refresh-tok",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    vertex_attempts = 0
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vertex_attempts
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "ya29.tok", "expires_in": 3600})
+        vertex_attempts += 1
+        if vertex_attempts == 1:
+            raise httpx.ReadTimeout("Transient Vertex stall")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Recovered after timeout"}]}}]},
+        )
+
+    config = make_test_config(tmp_path)
+    with ModelGateway(
+        config=config,
+        transport=httpx.MockTransport(mock_handler),
+        cloud_api_key=None,
+        vertex_adc_path=adc_file,
+    ) as gateway:
+        reply = gateway.complete_text("Hello", privacy_tier="sanitized_cloud")
+        assert reply == "Recovered after timeout"
+
+    assert vertex_attempts == 2
 
 
 

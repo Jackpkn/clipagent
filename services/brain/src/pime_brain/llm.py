@@ -7,7 +7,10 @@ import ipaddress
 import json
 import math
 import os
+from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, TypeVar
 import urllib.parse
 
@@ -20,10 +23,67 @@ from pime_brain.scrubber import scrub_secrets
 T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_LOCAL_MODEL = "gemma4:26b"
-DEFAULT_CLOUD_MODEL = "gemini-2.5-flash"
+DEFAULT_CLOUD_MODEL = "gemini-4-argon"
+DEFAULT_VERTEX_PROJECT = "aisre-509712"
+DEFAULT_VERTEX_LOCATION = "global"
 
 VALID_PRIVACY_TIERS: set[str] = {"local_only", "sanitized_cloud", "public"}
 _NON_CHAT_MODEL_MARKERS = ("embed", "nomic", "bge", "minilm", "flux", "sdxl", "whisper")
+_GEMINI_THINKING_MODEL_MARKERS = ("gemini-4", "gemini-3", "argon")
+
+
+def _build_gemini_request_body(
+    prompt: str,
+    system: str = "",
+    json_mode: bool = False,
+    cloud_model: str = "",
+) -> dict[str, Any]:
+    """Builds a Gemini generateContent request payload shared by API-key and Vertex backends."""
+    gen_config: dict[str, Any] = {"temperature": 0.1}
+    if json_mode:
+        gen_config["responseMimeType"] = "application/json"
+    lower_model = cloud_model.lower()
+    if any(marker in lower_model for marker in _GEMINI_THINKING_MODEL_MARKERS):
+        gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+    body: dict[str, Any] = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt}],
+            }
+        ],
+        "generationConfig": gen_config,
+    }
+    if system:
+        body["systemInstruction"] = {
+            "parts": [{"text": system}],
+        }
+    return body
+
+
+def _extract_gemini_text(data: Any) -> str:
+    """Extracts generated text from a Gemini/Vertex response while skipping thought parts."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected dict response from Gemini, got {type(data).__name__}")
+
+    candidates = data.get("candidates") or []
+    if not candidates or not isinstance(candidates[0], dict):
+        raise RuntimeError(f"Gemini returned no candidates: {data}")
+
+    cand = candidates[0]
+    content = cand.get("content") or {}
+    parts = content.get("parts") or []
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, dict) and part.get("text") and not part.get("thought"):
+            texts.append(part["text"])
+    if not texts and parts:
+        for part in parts:
+            if isinstance(part, dict) and part.get("text"):
+                texts.append(part["text"])
+
+    return "".join(texts)
 
 
 def _pick_ollama_chat_model(models: list[str], preferred: str) -> str | None:
@@ -130,10 +190,12 @@ class ModelGateway:
     Strict Privacy Tier Enforcement:
     - 'local_only': MUST ONLY ever contact local Ollama (validating host is loopback).
       Never falls back to cloud. Raises OllamaOfflineForLocalTierError on offline/error.
-      Never reads or attaches any cloud API key to local requests.
+      Never reads or attaches any cloud API key or Vertex ADC credentials to local requests.
     - 'sanitized_cloud' / 'public': Scrubs secrets from prompt & system before dispatch.
-      Routes to Gemini (generativelanguage.googleapis.com) when cloud API key is configured,
-      or falls back to Ollama if no cloud key is configured (never falling back from local_only!).
+      Routes to Gemini API (generativelanguage.googleapis.com) when a cloud API key is configured,
+      or Vertex AI (aiplatform.googleapis.com, e.g. gemini-4-argon) when local gcloud ADC
+      credentials are present, or falls back to Ollama if neither cloud credential is configured
+      (never falling back from local_only!).
     - Invalid or unknown tiers fail-closed by raising ValueError with zero dispatched requests.
     """
 
@@ -146,18 +208,54 @@ class ModelGateway:
         local_model: str | None = None,
         cloud_model: str | None = None,
         cloud_api_key: str | None = None,
+        vertex_project: str | None = None,
+        vertex_location: str | None = None,
+        vertex_adc_path: Path | str | None = None,
         test_mode: bool = False,
     ) -> None:
         self.config = config
         explicit_local = local_model or os.environ.get("PIME_LOCAL_MODEL") or os.environ.get("OLLAMA_MODEL")
         self._explicit_local_model = bool(explicit_local)
         self.local_model = explicit_local or DEFAULT_LOCAL_MODEL
-        self.cloud_model = cloud_model or os.environ.get("GEMINI_MODEL", DEFAULT_CLOUD_MODEL)
+        self.cloud_model = (
+            cloud_model
+            or os.environ.get("PIME_CLOUD_MODEL")
+            or os.environ.get("GEMINI_MODEL")
+            or DEFAULT_CLOUD_MODEL
+        )
         self.cloud_api_key = (
             cloud_api_key
             if cloud_api_key is not None
             else (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
         )
+        self.vertex_project = (
+            vertex_project
+            or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or os.environ.get("VERTEX_PROJECT")
+            or DEFAULT_VERTEX_PROJECT
+        )
+        self.vertex_location = (
+            vertex_location
+            or os.environ.get("GOOGLE_CLOUD_LOCATION")
+            or os.environ.get("VERTEX_LOCATION")
+            or DEFAULT_VERTEX_LOCATION
+        )
+        self._vertex_adc_explicit = vertex_adc_path is not None
+        if vertex_adc_path is not None:
+            self._vertex_adc_path = Path(vertex_adc_path).expanduser()
+        else:
+            env_adc = (
+                os.environ.get("PIME_VERTEX_ADC_PATH")
+                or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+            )
+            self._vertex_adc_path = (
+                Path(env_adc).expanduser()
+                if env_adc
+                else Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+            )
+        self._vertex_token_lock = threading.Lock()
+        self._vertex_access_token: str | None = None
+        self._vertex_token_expires_at: float = 0.0
         self.test_mode = test_mode
 
         if http_client is not None:
@@ -331,14 +429,19 @@ class ModelGateway:
                 system=scrubbed_system,
                 json_mode=json_mode,
             )
-        else:
-            return self._call_ollama(
+        if self._has_vertex_adc():
+            return self._call_vertex_adc(
                 prompt=scrubbed_prompt,
                 system=scrubbed_system,
                 json_mode=json_mode,
-                json_schema=json_schema,
-                privacy_tier=privacy_tier,
             )
+        return self._call_ollama(
+            prompt=scrubbed_prompt,
+            system=scrubbed_system,
+            json_mode=json_mode,
+            json_schema=json_schema,
+            privacy_tier=privacy_tier,
+        )
 
     def _discover_installed_ollama_model(self) -> str | None:
         if not _is_loopback_or_local_host(self.config.ollama_host):
@@ -471,6 +574,30 @@ class ModelGateway:
 
         raise ValueError(f"Unexpected response shape from Ollama: {data}")
 
+    _CLOUD_TIMEOUT = httpx.Timeout(45.0, connect=10.0)
+
+    def _post_cloud_with_retry(
+        self,
+        url: str,
+        *,
+        json_body: dict[str, Any],
+        headers: dict[str, str],
+    ) -> httpx.Response:
+        """Posts a cloud inference request with bounded timeout and one transient retry."""
+        # Stale keep-alive sockets or transient global Vertex stalls recover cleanly on retry.
+        for attempt in range(2):
+            try:
+                return self._client.post(
+                    url,
+                    json=json_body,
+                    headers=headers,
+                    timeout=self._CLOUD_TIMEOUT,
+                )
+            except (httpx.TimeoutException, httpx.RemoteProtocolError):
+                if attempt == 1:
+                    raise
+        raise AssertionError("unreachable")
+
     def _call_gemini(
         self,
         prompt: str,
@@ -480,50 +607,117 @@ class ModelGateway:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.cloud_model}:generateContent"
         )
-        body: dict[str, Any] = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": prompt}],
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.1,
-            },
-        }
-        if system:
-            body["systemInstruction"] = {
-                "parts": [{"text": system}],
-            }
-        if json_mode:
-            body["generationConfig"]["responseMimeType"] = "application/json"
-
+        body = _build_gemini_request_body(
+            prompt=prompt,
+            system=system,
+            json_mode=json_mode,
+            cloud_model=self.cloud_model,
+        )
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.cloud_api_key or "",
         }
 
-        resp = self._client.post(url, json=body, headers=headers)
+        resp = self._post_cloud_with_retry(url, json_body=body, headers=headers)
         resp.raise_for_status()
-        data = resp.json()
+        return _extract_gemini_text(resp.json())
 
+    def _load_vertex_adc_credentials(self) -> dict[str, str] | None:
+        """Loads OAuth authorized-user ADC JSON credentials if present and enabled."""
+        if not self._vertex_adc_explicit:
+            if os.environ.get("PIME_DISABLE_VERTEX_ADC", "").strip().lower() in {"1", "true", "yes"}:
+                return None
+        try:
+            data = json.loads(self._vertex_adc_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
         if not isinstance(data, dict):
-            raise ValueError(f"Expected dict response from Gemini, got {type(data).__name__}")
+            return None
+        creds: dict[str, str] = {}
+        for key in ("client_id", "client_secret", "refresh_token"):
+            value = data.get(key)
+            if not isinstance(value, str) or not value:
+                return None
+            creds[key] = value
+        return creds
 
-        candidates = data.get("candidates") or []
-        if not candidates or not isinstance(candidates[0], dict):
-            raise RuntimeError(f"Gemini returned no candidates: {data}")
+    def _has_vertex_adc(self) -> bool:
+        """Returns True when usable Vertex AI ADC credentials exist on disk."""
+        return self._load_vertex_adc_credentials() is not None
 
-        cand = candidates[0]
-        content = cand.get("content") or {}
-        parts = content.get("parts") or []
-        texts: list[str] = []
-        for part in parts:
-            if isinstance(part, dict) and part.get("text") and not part.get("thought"):
-                texts.append(part["text"])
-        if not texts and parts:
-            for part in parts:
-                if isinstance(part, dict) and part.get("text"):
-                    texts.append(part["text"])
+    def _get_vertex_adc_token(self) -> str:
+        """Exchanges the local ADC refresh token for a cached short-lived OAuth bearer token."""
+        with self._vertex_token_lock:
+            if self._vertex_access_token and time.monotonic() < self._vertex_token_expires_at:
+                return self._vertex_access_token
 
-        return "".join(texts)
+            creds = self._load_vertex_adc_credentials()
+            if creds is None:
+                raise RuntimeError(
+                    f"Vertex AI ADC credentials not found or invalid at {self._vertex_adc_path}"
+                )
+
+            resp = self._client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "client_id": creds["client_id"],
+                    "client_secret": creds["client_secret"],
+                    "refresh_token": creds["refresh_token"],
+                    "grant_type": "refresh_token",
+                },
+                timeout=self._CLOUD_TIMEOUT,
+            )
+            resp.raise_for_status()
+            token_data = resp.json()
+            if not isinstance(token_data, dict) or not isinstance(token_data.get("access_token"), str):
+                raise RuntimeError(f"Unexpected OAuth token response from Google: {token_data}")
+
+            token = token_data["access_token"]
+            expires_in = float(token_data.get("expires_in", 3600))
+            self._vertex_access_token = token
+            self._vertex_token_expires_at = time.monotonic() + max(expires_in - 120.0, 60.0)
+            return token
+
+    def _call_vertex_adc(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+    ) -> str:
+        """Dispatches a Gemini generateContent request to Vertex AI using ADC OAuth."""
+        project = urllib.parse.quote(self.vertex_project, safe="")
+        location = urllib.parse.quote(self.vertex_location, safe="")
+        model = urllib.parse.quote(self.cloud_model, safe="")
+        host = (
+            "https://aiplatform.googleapis.com"
+            if self.vertex_location == "global"
+            else f"https://{self.vertex_location}-aiplatform.googleapis.com"
+        )
+        url = (
+            f"{host}/v1beta1/projects/{project}/locations/{location}"
+            f"/publishers/google/models/{model}:generateContent"
+        )
+        body = _build_gemini_request_body(
+            prompt=prompt,
+            system=system,
+            json_mode=json_mode,
+            cloud_model=self.cloud_model,
+        )
+
+        token = self._get_vertex_adc_token()
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "x-goog-user-project": self.vertex_project,
+        }
+        resp = self._post_cloud_with_retry(url, json_body=body, headers=headers)
+        if resp.status_code == 401:
+            with self._vertex_token_lock:
+                self._vertex_access_token = None
+                self._vertex_token_expires_at = 0.0
+            token = self._get_vertex_adc_token()
+            headers["Authorization"] = f"Bearer {token}"
+            resp = self._post_cloud_with_retry(url, json_body=body, headers=headers)
+
+        resp.raise_for_status()
+        return _extract_gemini_text(resp.json())
