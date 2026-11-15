@@ -607,6 +607,8 @@ def test_review_focus_4_urgent_deadline_bypasses_quietness_budget(
 
     notifs = watcher.check_due_loops(now=now)
     assert len(notifs) == 1, "Deadline watch_type must bypass quietness budget"
+    persisted = mem_store.list_recent_notifications(limit=10, status="pending")
+    assert any(n.evidence_urls == ["https://example.com/grant-deadline"] for n in persisted)
 
 
 def test_review_focus_3_prompt_injection_in_untrusted_evidence_produces_zero_action_proposals(

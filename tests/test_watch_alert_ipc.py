@@ -72,6 +72,9 @@ def _open_ipc_client(server: CompanionIPCServer, sock_path: Path) -> socket.sock
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         client.connect(str(sock_path))
+        deadline = time.monotonic() + 2.0
+        while not server.has_clients and time.monotonic() < deadline:
+            time.sleep(0.005)
         return client
     except (PermissionError, OSError):
         client.close()
@@ -156,49 +159,48 @@ class WatchAlertIPCTests(unittest.TestCase):
         server = CompanionIPCServer(sock_path, on_command=_on_cmd)
         server.start()
         try:
-            client = _open_ipc_client(server, sock_path)
-            client.settimeout(2.0)
+            with _open_ipc_client(server, sock_path) as client:
+                client.settimeout(2.0)
 
-            # 1. Server broadcasts watch_alert event
-            alert_payload = {
-                "type": "watch_alert",
-                "notification_id": "notif-ipc-1",
-                "intent_id": "int-1",
-                "open_loop_id": "loop-1",
-                "title": "Review Taxes",
-                "summary": "Draft plan ready",
-                "evidence_urls": ["https://irs.gov"],
-            }
-            server.broadcast(alert_payload)
+                # 1. Server broadcasts watch_alert event
+                alert_payload = {
+                    "type": "watch_alert",
+                    "notification_id": "notif-ipc-1",
+                    "intent_id": "int-1",
+                    "open_loop_id": "loop-1",
+                    "title": "Review Taxes",
+                    "summary": "Draft plan ready",
+                    "evidence_urls": ["https://irs.gov"],
+                }
+                server.broadcast(alert_payload)
 
-            # 2. Client receives newline-delimited event
-            buf = b""
-            while b"\n" not in buf:
-                chunk = client.recv(4096)
-                self.assertTrue(bool(chunk), "Expected data from server broadcast")
-                buf += chunk
-            line, _ = buf.split(b"\n", 1)
-            parsed_event = json.loads(line.decode("utf-8"))
-            self.assertEqual(parsed_event, alert_payload)
+                # 2. Client receives newline-delimited event
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = client.recv(4096)
+                    self.assertTrue(bool(chunk), "Expected data from server broadcast")
+                    buf += chunk
+                line, _ = buf.split(b"\n", 1)
+                parsed_event = json.loads(line.decode("utf-8"))
+                self.assertEqual(parsed_event, alert_payload)
 
-            # 3. Client sends watch_alert_response command
-            resp_cmd = {
-                "type": "watch_alert_response",
-                "notification_id": "notif-ipc-1",
-                "intent_id": "int-1",
-                "open_loop_id": "loop-1",
-                "action": "confirm_goal",
-            }
-            client.sendall((json.dumps(resp_cmd) + "\n").encode("utf-8"))
+                # 3. Client sends watch_alert_response command
+                resp_cmd = {
+                    "type": "watch_alert_response",
+                    "notification_id": "notif-ipc-1",
+                    "intent_id": "int-1",
+                    "open_loop_id": "loop-1",
+                    "action": "confirm_goal",
+                }
+                client.sendall((json.dumps(resp_cmd) + "\n").encode("utf-8"))
 
-            # 4. Server dispatches on_command
-            deadline = time.monotonic() + 2.0
-            while not received_commands and time.monotonic() < deadline:
-                time.sleep(0.01)
+                # 4. Server dispatches on_command
+                deadline = time.monotonic() + 2.0
+                while not received_commands and time.monotonic() < deadline:
+                    time.sleep(0.01)
 
-            self.assertEqual(len(received_commands), 1)
-            self.assertEqual(received_commands[0], resp_cmd)
-            client.close()
+                self.assertEqual(len(received_commands), 1)
+                self.assertEqual(received_commands[0], resp_cmd)
         finally:
             server.close()
             sock_path.unlink(missing_ok=True)

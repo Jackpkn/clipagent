@@ -3221,6 +3221,8 @@ class _InMemoryCursor:
                     ev_list = []
             elif isinstance(n_evidence, list):
                 ev_list = n_evidence
+            elif hasattr(n_evidence, "obj"):
+                ev_list = list(n_evidence.obj) if isinstance(n_evidence.obj, (list, tuple)) else []
             elif hasattr(n_evidence, "adapted"):
                 ev_list = n_evidence.adapted
             else:
