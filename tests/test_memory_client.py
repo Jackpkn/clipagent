@@ -166,7 +166,8 @@ class MockBrainHandler(http.server.BaseHTTPRequestHandler):
                     {"claim_text": "Embassy appointment wait time is ~4 weeks"}
                 ],
                 "procedural_skills": [
-                    {"name": "Visa Prep", "detail": "Prepare certified translations"}
+                    {"name": "Visa Prep", "detail": "Prepare certified translations"},
+                    {"name": "Housing Search", "guidance": "Shortlist Kreuzberg flats"},
                 ],
             })
             return
@@ -483,7 +484,8 @@ class MemoryClientTests(unittest.TestCase):
         self.assertIn("Job offer from TechCorp", ctx)
         self.assertIn("Blue Card Relocation", ctx)
         self.assertIn("Embassy appointment wait time", ctx)
-        self.assertIn("Visa Prep", ctx)
+        self.assertIn("Visa Prep: Prepare certified translations", ctx)
+        self.assertIn("Housing Search: Shortlist Kreuzberg flats", ctx)
 
         # Empty response returns None
         empty_ctx = client.retrieve_context("empty query")

@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 
@@ -116,13 +117,14 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertTrue(self.bin_path.exists(), "bin/tori-companion should be compiled")
         self.assertTrue(os.access(self.bin_path, os.X_OK), "bin/tori-companion should be executable")
 
-        proc = subprocess.run(
-            [str(self.bin_path), "--self-test"],
-            cwd=str(self.repo_root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = subprocess.run(
+                [str(self.bin_path), "--self-test", "--state-dir", tmpdir],
+                cwd=str(self.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
         self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
         self.assertIn("COMPANION_SELF_TEST_OK", proc.stdout)
         self.assertIn("UI_CLICK_HITTEST_OK", proc.stdout)

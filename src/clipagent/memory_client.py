@@ -357,7 +357,7 @@ class MemoryClient:
             for s in procedural_skills:
                 if isinstance(s, dict):
                     name = s.get("name") or s.get("summary") or ""
-                    detail = s.get("detail", "")
+                    detail = s.get("detail") or s.get("guidance") or s.get("body") or ""
                     if name and detail:
                         lines.append(f"- {name}: {detail}")
                     elif name or detail:
