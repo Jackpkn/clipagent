@@ -152,6 +152,11 @@ def should_auto_capture_screen(instruction: str, *, has_explicit_context: bool) 
     return False
 
 
+_SCREEN_MAX_BYTES_BEFORE_DOWNSCALE = 512_000
+_SCREEN_DOWNSCALE_MAX_DIM = 1600
+_SCREEN_JPEG_QUALITY = 82
+
+
 def _default_screencapture_runner(cmd: list[str]) -> int:
     proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
     return proc.returncode
@@ -162,21 +167,48 @@ def capture_active_screen_image(
     *,
     runner: ScreenCaptureRunner | None = None,
 ) -> str:
-    """Capture a silent macOS screenshot of the current screen for zero-copy vision routing."""
+    """Capture a silent macOS screenshot of the current screen, downscaling Retina captures for fast vision inference."""
     root = (state_dir or default_state_dir()).expanduser()
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError:
         return ""
     out_path = root / "screen_look.png"
+    jpg_path = root / "screen_look.jpg"
     exec_runner = runner or _default_screencapture_runner
     try:
         rc = exec_runner(["/usr/sbin/screencapture", "-x", str(out_path)])
     except Exception:
         return ""
-    if rc == 0 and out_path.is_file():
+    if rc != 0 or not out_path.is_file():
+        return ""
+    try:
+        raw_size = out_path.stat().st_size
+    except OSError:
         return str(out_path)
-    return ""
+    if raw_size > _SCREEN_MAX_BYTES_BEFORE_DOWNSCALE:
+        try:
+            sips_rc = exec_runner(
+                [
+                    "/usr/bin/sips",
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    str(_SCREEN_JPEG_QUALITY),
+                    "-Z",
+                    str(_SCREEN_DOWNSCALE_MAX_DIM),
+                    str(out_path),
+                    "--out",
+                    str(jpg_path),
+                ]
+            )
+            if sips_rc == 0 and jpg_path.is_file() and jpg_path.stat().st_size > 0:
+                return str(jpg_path)
+        except Exception:
+            pass
+    return str(out_path)
 
 
 def extract_single_http_url(text: str) -> str:

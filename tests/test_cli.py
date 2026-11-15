@@ -2,10 +2,11 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
-from clipagent.cli import main
+from clipagent.cli import _poll_clipboard_safely, main
 from clipagent.env import load_dotenv_file
 
 
@@ -161,6 +162,50 @@ class CliTests(unittest.TestCase):
         load_dotenv_file(env_path, environ=target_env)
         self.assertEqual(target_env["GOOGLE_CLOUD_PROJECT"], "aisre-509712")
         self.assertEqual(target_env["GEMINI_MODEL"], "custom-override")
+
+    def test_poll_clipboard_safely_absorbs_timeout_and_throttles_warnings(self) -> None:
+        class _HangingTracker:
+            def poll(self):
+                raise subprocess.TimeoutExpired(cmd=["clipprobe"], timeout=3.0)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            polled1, warn_ts1 = _poll_clipboard_safely(
+                _HangingTracker(),
+                on_demand=False,
+                last_warn_mono=0.0,
+                now_mono=100.0,
+                warn_cooldown_sec=10.0,
+            )
+            polled2, warn_ts2 = _poll_clipboard_safely(
+                _HangingTracker(),
+                on_demand=False,
+                last_warn_mono=warn_ts1,
+                now_mono=103.0,
+                warn_cooldown_sec=10.0,
+            )
+            polled3, warn_ts3 = _poll_clipboard_safely(
+                _HangingTracker(),
+                on_demand=False,
+                last_warn_mono=warn_ts2,
+                now_mono=111.0,
+                warn_cooldown_sec=10.0,
+            )
+        self.assertIsNone(polled1)
+        self.assertIsNone(polled2)
+        self.assertIsNone(polled3)
+        self.assertEqual(warn_ts1, 100.0)
+        self.assertEqual(warn_ts2, 100.0)
+        self.assertEqual(warn_ts3, 111.0)
+        self.assertEqual(out.getvalue().count("Clipboard poll failed cleanly"), 2)
+
+        class _OkTracker:
+            def poll(self):
+                return ("snap", "single_copy")
+
+        ok_res, ok_ts = _poll_clipboard_safely(_OkTracker(), on_demand=False, last_warn_mono=111.0, now_mono=112.0)
+        self.assertEqual(ok_res, ("snap", "single_copy"))
+        self.assertEqual(ok_ts, 111.0)
 
 
 if __name__ == "__main__":

@@ -405,6 +405,145 @@ class IntentRouterTests(unittest.TestCase):
         self.assertEqual(backend._model, "gemma4:latest")
         self.assertEqual(dec.title, "Resolved")
 
+    def test_router_gates_google_search_local_files_and_streams_body_first(self) -> None:
+        from unittest.mock import patch
+        from clipagent.router import (
+            ROUTER_SYSTEM_PROMPT,
+            _should_enable_google_search,
+            format_router_prompt,
+        )
+
+        # Prompt schema puts answer title & body before summary/confidence/reasoning for faster streaming
+        self.assertLess(ROUTER_SYSTEM_PROMPT.index('"title"'), ROUTER_SYSTEM_PROMPT.index('"confidence"'))
+        self.assertLess(ROUTER_SYSTEM_PROMPT.index('"body"'), ROUTER_SYSTEM_PROMPT.index('"summary"'))
+        self.assertLess(ROUTER_SYSTEM_PROMPT.index('"summary"'), ROUTER_SYSTEM_PROMPT.index('"confidence"'))
+
+        # General coding/action prompts do NOT enable slow unstructured googleSearch
+        self.assertFalse(
+            _should_enable_google_search(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=1, text="User instruction: explain closures in python", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        )
+        self.assertFalse(
+            _should_enable_google_search(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=2, text="User instruction: remind me to buy milk today at 6pm", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        )
+        # Live/external fact queries DO enable googleSearch
+        self.assertTrue(
+            _should_enable_google_search(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=3, text="User instruction: what is the latest bitcoin price today?", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        )
+        self.assertTrue(
+            _should_enable_google_search(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=4, text="User instruction: what time is it in Tokyo?", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        )
+
+        # Unrelated inline prompts skip scanning & injecting 180 local file paths
+        with patch("clipagent.router.list_recent_local_files", side_effect=AssertionError("should not scan local files")):
+            general_prompt = format_router_prompt(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=5, text="User instruction: explain Python GIL", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        self.assertNotIn("Available Local Files", general_prompt)
+
+        from pathlib import Path
+
+        with patch("clipagent.router.list_recent_local_files", return_value=[Path("/tmp/Q4_invoice.pdf")]):
+            file_prompt = format_router_prompt(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=6, text="User instruction: attach Q4 invoice and email Alex", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        self.assertIn("Available Local Files", file_prompt)
+        self.assertIn("/tmp/Q4_invoice.pdf", file_prompt)
+
+    def test_vertex_backend_fails_over_from_stalled_argon_to_25_flash(self) -> None:
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        seen_calls: list[tuple[str | None, dict]] = []
+
+        def _fake_send_timeout(body_bytes: bytes, **kwargs):
+            model_ov = kwargs.get("model_override")
+            payload = json.loads(body_bytes.decode("utf-8"))
+            seen_calls.append((model_ov, payload))
+            if model_ov is None:
+                raise TimeoutError("The read operation timed out")
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "title": "Flash Failover",
+                    "body": "Handled cleanly via Vertex fallback.",
+                    "confidence": 0.95,
+                    "reasoning": "Argon timed out, failed over immediately.",
+                }
+            )
+
+        vb = VertexRouterBackend(max_retries=1, retry_delay=0.0)
+        with patch.object(vb, "_send_body_bytes", side_effect=_fake_send_timeout):
+            dec = IntentRouter(backend=vb).route(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=9, text="User instruction: explain mutex", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        self.assertEqual([m for m, _ in seen_calls], [None, "gemini-2.5-flash"])
+        self.assertEqual(seen_calls[0][1]["generationConfig"]["thinkingConfig"], {"thinkingLevel": "LOW"})
+        self.assertEqual(seen_calls[1][1]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+        self.assertEqual(dec.title, "Flash Failover")
+
+        # Instant HTTP 503 still retries argon once before failing over
+        http_calls: list[str | None] = []
+
+        def _fake_send_503(body_bytes: bytes, **kwargs):
+            model_ov = kwargs.get("model_override")
+            http_calls.append(model_ov)
+            if model_ov is None:
+                raise urllib.error.HTTPError(
+                    url="https://aiplatform.googleapis.com",
+                    code=503,
+                    msg="Service Unavailable",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=io.BytesIO(b"{}"),
+                )
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "title": "Recovered 503",
+                    "body": "OK",
+                    "confidence": 0.95,
+                }
+            )
+
+        with patch.object(vb, "_send_body_bytes", side_effect=_fake_send_503):
+            dec2 = IntentRouter(backend=vb).route(
+                EnrichedEvent(
+                    snapshot=ClipboardSnapshot(change_count=10, text="User instruction: explain mutex", frontmost_app="Tori"),
+                    trigger_mode="inline_prompt",
+                )
+            )
+        self.assertEqual(http_calls, [None, None, "gemini-2.5-flash"])
+        self.assertEqual(dec2.title, "Recovered 503")
+
 
 if __name__ == "__main__":
     unittest.main()

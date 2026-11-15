@@ -515,6 +515,27 @@ def _settings_mtime(state_dir: Path) -> float:
         return 0.0
 
 
+def _poll_clipboard_safely(
+    tracker: Any,
+    *,
+    on_demand: bool,
+    last_warn_mono: float = 0.0,
+    now_mono: float | None = None,
+    warn_cooldown_sec: float = 10.0,
+) -> tuple[tuple[ClipboardSnapshot, str] | None, float]:
+    """Poll clipboard safely so transient clipprobe/OS timeouts never crash the daemon."""
+    if on_demand:
+        return (None, last_warn_mono)
+    try:
+        return (tracker.poll(), last_warn_mono)
+    except Exception as exc:
+        ts = time.monotonic() if now_mono is None else now_mono
+        if last_warn_mono <= 0.0 or (ts - last_warn_mono >= warn_cooldown_sec):
+            print(f"[Tori Warning] Clipboard poll failed cleanly (continuing): {exc}")
+            return (None, ts)
+        return (None, last_warn_mono)
+
+
 async def _watch_loop(args: argparse.Namespace) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
@@ -584,6 +605,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         print(f"[Tori Warning] Failed to initialize MemoryClient: {exc}")
     active_watch_ids: set[str] = set()
     last_watch_poll = 0.0
+    last_poll_warn_mono = 0.0
     executor = ActionExecutor(
         state_dir=state_dir,
         on_self_write=gatekeeper.mark_self_write,
@@ -966,7 +988,12 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                         paused=False,
                     )
 
-            polled = None if on_demand else tracker.poll()
+            polled, last_poll_warn_mono = _poll_clipboard_safely(
+                tracker,
+                on_demand=on_demand,
+                last_warn_mono=last_poll_warn_mono,
+                now_mono=now_mono,
+            )
             if polled is not None:
                 dyn = _resolve_runtime_settings(state_dir, args.calendar_target)
                 gatekeeper.set_custom_ignored_apps(dyn["ignored_apps"])

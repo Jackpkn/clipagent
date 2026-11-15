@@ -979,6 +979,52 @@ class CompanionIPCTests(unittest.TestCase):
         self.assertEqual(len(mem_client.retrieve_calls), 0)
         self.assertEqual(len(mem_client.record_calls), 0)
 
+    def test_run_inline_prompt_recovers_from_probe_timeout_and_detects_jpeg_screen_mime(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        class _TimeoutProbe:
+            def read(self) -> ClipboardSnapshot:
+                raise subprocess.TimeoutExpired(cmd=["clipprobe"], timeout=3.0)
+
+        captured_bodies: list[dict[str, Any]] = []
+
+        def _fake_send(body_bytes: bytes, **_kwargs: Any) -> str:
+            captured_bodies.append(json.loads(body_bytes.decode("utf-8")))
+            return json.dumps(
+                {
+                    "intent": "answer",
+                    "title": "Screen Overview",
+                    "body": "You have Xcode and Terminal open.",
+                    "confidence": 0.96,
+                    "reasoning": "Analyzed compressed screen image.",
+                }
+            )
+
+        jpg_path = self.state_dir / "screen_look.jpg"
+        jpg_path.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64)
+
+        vertex_backend = VertexRouterBackend(project="aisre-509712", location="global")
+        router = IntentRouter(backend=vertex_backend)
+        executor = ActionExecutor(state_dir=self.state_dir, macos_integrations=False, suppress_os_notifications=True)
+
+        with patch.object(vertex_backend, "_send_body_bytes", side_effect=_fake_send):
+            res = run_inline_prompt(
+                "explain what is on my screen",
+                include_screen=True,
+                probe=_TimeoutProbe(),
+                gatekeeper=Gatekeeper(),
+                router=router,
+                executor=executor,
+                screen_capturer=lambda: str(jpg_path),
+            )
+
+        self.assertEqual(res["decision"]["intent"], "answer")
+        self.assertEqual(res["action"]["status"], "answered")
+        self.assertEqual(len(captured_bodies), 1)
+        inline_part = captured_bodies[0]["contents"][0]["parts"][0]["inlineData"]
+        self.assertEqual(inline_part["mimeType"], "image/jpeg")
+
 
 if __name__ == "__main__":
     unittest.main()

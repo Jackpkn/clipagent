@@ -466,7 +466,14 @@ def run_inline_prompt(
             "action": None,
         }
 
-    raw_snap = probe.read()
+    try:
+        raw_snap = probe.read()
+    except Exception:
+        raw_snap = ClipboardSnapshot(
+            change_count=0,
+            text="",
+            frontmost_app=source_app_override.strip() or "Tori",
+        )
     verdict = gatekeeper.evaluate(raw_snap, allow_duplicate=True)
     is_blocked = verdict.reason in {"concealed_type", "blocked_app"}
 
@@ -538,8 +545,13 @@ def run_inline_prompt(
                 f"{fetched_url_doc['content']}"
             )
         else:
+            clipped_text = (
+                safe_clip_text
+                if len(safe_clip_text) <= 3500
+                else f"{safe_clip_text[:3500]}\n...[truncated]"
+            )
             context_blocks.append(
-                f"[Available Clipboard Context — use ONLY if relevant, ignore if unrelated]:\n{safe_clip_text}"
+                f"[Available Clipboard Context — use ONLY if relevant, ignore if unrelated]:\n{clipped_text}"
             )
 
     if has_explicit_img:
@@ -566,7 +578,7 @@ def run_inline_prompt(
         screen_img = cap()
         if screen_img:
             final_image_path = screen_img
-            final_mime = "image/png"
+            final_mime = "image/jpeg" if Path(screen_img).suffix.lower() in {".jpg", ".jpeg"} else "image/png"
             final_ocr_text = ""
 
     combined_text = "\n\n".join(context_blocks)

@@ -826,7 +826,9 @@ final class CompanionViewModel: ObservableObject {
     @Published var isCheckingUpdates: Bool = false
     let voiceController = VoiceDictationController()
 
-    var sendCommand: (([String: Any]) -> Void)?
+    var sendCommand: (([String: Any]) -> Bool)?
+    var reconnectTimeoutNs: UInt64 = 6_000_000_000
+    var thinkingTimeoutNs: UInt64 = 90_000_000_000
     var onPromptEntered: (() -> Void)?
     var onPassivePromptShown: (() -> Void)?
     var onPromptExited: (() -> Void)?
@@ -844,6 +846,82 @@ final class CompanionViewModel: ObservableObject {
 
     var autoCollapseTask: Task<Void, Never>?
     private var happyPulseTask: Task<Void, Never>?
+    private var thinkingWatchdogTask: Task<Void, Never>?
+
+    @discardableResult
+    private func emitCommand(_ payload: [String: Any]) -> Bool {
+        return sendCommand?(payload) ?? true
+    }
+
+    private func dispatchThinkingCommand(
+        _ payload: [String: Any],
+        thinkingLabel: String,
+        updateCapsuleMode: Bool = true
+    ) {
+        if updateCapsuleMode {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                mode = .thinking(thinkingLabel)
+            }
+        }
+        let delivered = emitCommand(payload)
+        if delivered {
+            scheduleThinkingWatchdog(timeoutNs: thinkingTimeoutNs, offlineRecovery: false)
+        } else {
+            if updateCapsuleMode {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    mode = .thinking("Reconnecting to Tori…")
+                }
+            }
+            scheduleThinkingWatchdog(timeoutNs: reconnectTimeoutNs, offlineRecovery: true)
+        }
+    }
+
+    private func cancelThinkingWatchdog() {
+        thinkingWatchdogTask?.cancel()
+        thinkingWatchdogTask = nil
+    }
+
+    private func scheduleThinkingWatchdog(timeoutNs: UInt64, offlineRecovery: Bool) {
+        thinkingWatchdogTask?.cancel()
+        thinkingWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard !Task.isCancelled, let self = self else { return }
+            let stuckThinking: Bool
+            if case .thinking = self.mode {
+                stuckThinking = true
+            } else {
+                stuckThinking = false
+            }
+            guard stuckThinking || self.isRefiningOutput || self.isStreamingOutput else { return }
+            self.isRefiningOutput = false
+            self.isStreamingOutput = false
+            let errTitle = offlineRecovery ? "Tori helper reconnecting" : "Request timed out"
+            let errSub = offlineRecovery
+                ? "Background helper was offline — please ask again."
+                : "Tori took too long to respond — please retry."
+            let errItem = DoneResultItem(
+                title: errTitle,
+                subtitle: errSub,
+                body: "",
+                status: "error",
+                canUndo: false
+            )
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                self.mode = .done(errItem)
+            }
+            let currentID = errItem.id
+            self.autoCollapseTask?.cancel()
+            self.autoCollapseTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                guard !Task.isCancelled, let self = self else { return }
+                if case .done(let active) = self.mode, active.id == currentID {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                        self.mode = .idle
+                    }
+                }
+            }
+        }
+    }
 
     var hasMinimizedOutput: Bool {
         activeOutput != nil && !isReaderVisible
@@ -1101,17 +1179,14 @@ final class CompanionViewModel: ObservableObject {
             thinkingLabel = "Thinking…"
         }
 
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-            mode = .thinking(thinkingLabel)
-        }
-        sendCommand?([
+        dispatchThinkingCommand([
             "type": "prompt_submit",
             "instruction": finalInstruction,
             "include_screen": sentScreen,
             "image_path": sentImagePath,
             "source_app": sentApp,
             "is_voice": sentVoice,
-        ])
+        ], thinkingLabel: thinkingLabel)
     }
 
     func submitRefinement(_ instruction: String, previousOutput: String) {
@@ -1127,17 +1202,12 @@ final class CompanionViewModel: ObservableObject {
         withAnimation(.easeInOut(duration: 0.20)) {
             isRefiningOutput = true
         }
-        if !isReaderVisible {
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-                mode = .thinking("Refining response…")
-            }
-        }
-        sendCommand?([
+        dispatchThinkingCommand([
             "type": "refine_submit",
             "instruction": cleanInstr,
             "previous_output": cleanPrev,
             "source_app": selectedSourceApp,
-        ])
+        ], thinkingLabel: "Refining response…", updateCapsuleMode: !isReaderVisible)
     }
 
     func toggleRefineVoiceDictation() {
@@ -1189,7 +1259,7 @@ final class CompanionViewModel: ObservableObject {
         isReaderVisible = false
         activeOutput = nil
         onReaderVisibilityChanged?(false)
-        sendCommand?(["type": "clear_session"])
+        emitCommand(["type": "clear_session"])
     }
 
     func toggleReaderZoom() {
@@ -1259,29 +1329,29 @@ final class CompanionViewModel: ObservableObject {
 
     func togglePause() {
         isPaused.toggle()
-        sendCommand?(["type": "toggle_pause"])
+        emitCommand(["type": "toggle_pause"])
     }
 
     func toggleLaunchAtLogin() {
         launchAtLogin.toggle()
-        sendCommand?(["type": "toggle_autostart"])
+        emitCommand(["type": "toggle_autostart"])
     }
 
     func respondCommandConfirmation(approved: Bool) {
         autoCollapseTask?.cancel()
+        let payload: [String: Any] = [
+            "type": "confirm_command_response",
+            "approved": approved,
+        ]
         if approved {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                mode = .thinking("Running command…")
-            }
+            dispatchThinkingCommand(payload, thinkingLabel: "Running command…")
         } else {
+            cancelThinkingWatchdog()
             withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                 mode = .idle
             }
+            emitCommand(payload)
         }
-        sendCommand?([
-            "type": "confirm_command_response",
-            "approved": approved,
-        ])
     }
 
     func respondWatchAlert(action: String, alert explicitAlert: PendingWatchAlert? = nil) {
@@ -1297,23 +1367,22 @@ final class CompanionViewModel: ObservableObject {
         }
         guard let alert = targetAlert else { return }
 
-        if action == "draft_plan" {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                mode = .thinking("Drafting plan…")
-            }
-        } else {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                mode = .idle
-            }
-        }
-
-        sendCommand?([
+        let payload: [String: Any] = [
             "type": "watch_alert_response",
             "notification_id": alert.notificationId,
             "intent_id": alert.intentId,
             "open_loop_id": alert.openLoopId,
             "action": action,
-        ])
+        ]
+        if action == "draft_plan" {
+            dispatchThinkingCommand(payload, thinkingLabel: "Drafting plan…")
+        } else {
+            cancelThinkingWatchdog()
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                mode = .idle
+            }
+            emitCommand(payload)
+        }
     }
 
     func dismissWatchAlert() {
@@ -1338,19 +1407,19 @@ final class CompanionViewModel: ObservableObject {
         if case .prompt = mode, promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             closePrompt()
         }
-        sendCommand?(["type": "mute_app", "app": trimmed])
+        emitCommand(["type": "mute_app", "app": trimmed])
     }
 
     func unmuteApp(_ appName: String) {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         mutedApps.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-        sendCommand?(["type": "unmute_apps", "app": trimmed])
+        emitCommand(["type": "unmute_apps", "app": trimmed])
     }
 
     func unmuteAllApps() {
         mutedApps.removeAll()
-        sendCommand?(["type": "unmute_apps"])
+        emitCommand(["type": "unmute_apps"])
     }
 
     func dismissNudge() {
@@ -1359,12 +1428,13 @@ final class CompanionViewModel: ObservableObject {
 
     func triggerUndo() {
         autoCollapseTask?.cancel()
-        sendCommand?(["type": "undo"])
+        emitCommand(["type": "undo"])
     }
 
     func cancelActiveRequest() {
         autoCollapseTask?.cancel()
-        sendCommand?(["type": "cancel_request"])
+        cancelThinkingWatchdog()
+        emitCommand(["type": "cancel_request"])
         if isStreamingOutput || isRefiningOutput {
             isStreamingOutput = false
             isRefiningOutput = false
@@ -1517,7 +1587,7 @@ final class CompanionViewModel: ObservableObject {
             payload["api_key"] = cleanKey
             payload["clear_api_key"] = false
         }
-        sendCommand?(payload)
+        emitCommand(payload)
         closeAIConfig()
     }
 
@@ -1603,6 +1673,7 @@ final class CompanionViewModel: ObservableObject {
             }
         case "thinking":
             autoCollapseTask?.cancel()
+            scheduleThinkingWatchdog(timeoutNs: thinkingTimeoutNs, offlineRecovery: false)
             if (isRefiningOutput || isStreamingOutput) && isReaderVisible {
                 break
             }
@@ -1612,6 +1683,7 @@ final class CompanionViewModel: ObservableObject {
             }
         case "cancelled":
             autoCollapseTask?.cancel()
+            cancelThinkingWatchdog()
             isStreamingOutput = false
             isRefiningOutput = false
             if case .thinking = mode {
@@ -1621,6 +1693,7 @@ final class CompanionViewModel: ObservableObject {
             }
         case "stream_chunk":
             autoCollapseTask?.cancel()
+            scheduleThinkingWatchdog(timeoutNs: thinkingTimeoutNs, offlineRecovery: false)
             let chunkTitle = ((msg["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let chunkBody = (msg["body"] as? String) ?? ""
             guard !chunkBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { break }
@@ -1657,6 +1730,7 @@ final class CompanionViewModel: ObservableObject {
         case "confirm_command":
             autoCollapseTask?.cancel()
             autoCollapseTask = nil
+            cancelThinkingWatchdog()
             isStreamingOutput = false
             isRefiningOutput = false
             let req = PendingCommandPrompt(
@@ -1672,6 +1746,7 @@ final class CompanionViewModel: ObservableObject {
         case "watch_alert":
             autoCollapseTask?.cancel()
             autoCollapseTask = nil
+            cancelThinkingWatchdog()
             isStreamingOutput = false
             isRefiningOutput = false
             let notifID = ((msg["notification_id"] as? String) ?? (msg["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1703,6 +1778,7 @@ final class CompanionViewModel: ObservableObject {
             }
         case "done":
             autoCollapseTask?.cancel()
+            cancelThinkingWatchdog()
             let streamedID = isStreamingOutput ? activeOutput?.id : nil
             copiedFeedback = false
             copiedCodeBlockID = nil
@@ -1759,6 +1835,7 @@ final class CompanionViewModel: ObservableObject {
             }
         case "idle":
             autoCollapseTask?.cancel()
+            cancelThinkingWatchdog()
             isRefiningOutput = false
             isStreamingOutput = false
             withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
@@ -4406,10 +4483,19 @@ final class CompanionSocketClient: @unchecked Sendable {
     private let writeLock = NSLock()
     private var activeFD: Int32 = -1
     private var stopped: Bool = false
+    private var pendingPackets: [Data] = []
+    private static let maxPendingPackets = 8
 
     init(sockPath: String, onEvent: @escaping ([String: Any]) -> Void) {
         self.sockPath = sockPath
         self.onEvent = onEvent
+    }
+
+    var isConnected: Bool {
+        writeLock.lock()
+        let connected = !stopped && activeFD >= 0
+        writeLock.unlock()
+        return connected
     }
 
     func start() {
@@ -4421,6 +4507,7 @@ final class CompanionSocketClient: @unchecked Sendable {
     func stop() {
         writeLock.lock()
         stopped = true
+        pendingPackets.removeAll()
         let fd = activeFD
         activeFD = -1
         writeLock.unlock()
@@ -4430,25 +4517,68 @@ final class CompanionSocketClient: @unchecked Sendable {
         }
     }
 
-    func send(_ payload: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
-        var packet = data
-        packet.append(0x0A)
+    private func enqueuePacketLocked(_ packet: Data) {
+        if pendingPackets.count >= Self.maxPendingPackets {
+            pendingPackets.removeFirst()
+        }
+        pendingPackets.append(packet)
+    }
 
-        writeLock.lock()
-        let fd = activeFD
-        writeLock.unlock()
-        guard fd >= 0 else { return }
-
-        packet.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
+    private func writeAllBytes(_ packet: Data, to fd: Int32) -> Bool {
+        return packet.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return false }
             var sent = 0
             while sent < rawBuf.count {
                 let n = Darwin.write(fd, base.advanced(by: sent), rawBuf.count - sent)
-                if n <= 0 { break }
+                if n <= 0 { return false }
                 sent += n
             }
+            return true
         }
+    }
+
+    @discardableResult
+    func send(_ payload: [String: Any]) -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return false
+        }
+        var packet = data
+        packet.append(0x0A)
+        let isCancel = (payload["type"] as? String) == "cancel_request"
+
+        writeLock.lock()
+        if stopped {
+            writeLock.unlock()
+            return false
+        }
+        if isCancel {
+            pendingPackets.removeAll()
+        }
+        let fd = activeFD
+        if fd < 0 {
+            if !isCancel {
+                enqueuePacketLocked(packet)
+            }
+            writeLock.unlock()
+            return false
+        }
+        writeLock.unlock()
+
+        if writeAllBytes(packet, to: fd) {
+            return true
+        }
+
+        // Socket write failed (stale/broken watcher connection): wake reader & queue packet for reconnect.
+        writeLock.lock()
+        if activeFD == fd {
+            activeFD = -1
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
+        if !stopped && !isCancel {
+            enqueuePacketLocked(packet)
+        }
+        writeLock.unlock()
+        return false
     }
 
     private func connectOnce() -> Int32 {
@@ -4504,7 +4634,31 @@ final class CompanionSocketClient: @unchecked Sendable {
                 break
             }
             activeFD = fd
+            let queued = pendingPackets
+            pendingPackets.removeAll()
             writeLock.unlock()
+
+            var flushFailed = false
+            for (idx, pkt) in queued.enumerated() {
+                if !writeAllBytes(pkt, to: fd) {
+                    writeLock.lock()
+                    if activeFD == fd {
+                        activeFD = -1
+                    }
+                    if !stopped {
+                        let unsent = Array(queued[idx...])
+                        pendingPackets = Array((unsent + pendingPackets).suffix(Self.maxPendingPackets))
+                    }
+                    writeLock.unlock()
+                    Darwin.close(fd)
+                    flushFailed = true
+                    break
+                }
+            }
+            if flushFailed {
+                Thread.sleep(forTimeInterval: 0.25)
+                continue
+            }
 
             var lineBuffer = Data()
             var chunk = [UInt8](repeating: 0, count: 4096)
@@ -4557,6 +4711,10 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
     private var readerAnchorTopRight: NSPoint = NSPoint(x: 1420, y: 680)
     private var ipcClient: CompanionSocketClient?
     private var watcherProcess: Process?
+    private var isStoppingWatcher: Bool = false
+    private var watcherRestartTask: DispatchWorkItem?
+    private var watcherRestartAttempt: Int = 0
+    private var watcherLastLaunchAt: Date?
     private var savedPreviousApp: NSRunningApplication?
     private var hotKeyRef: EventHotKeyRef?
     private var snipHotKeyRef: EventHotKeyRef?
@@ -4591,7 +4749,11 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         client.start()
 
         viewModel.sendCommand = { [weak self] payload in
-            self?.ipcClient?.send(payload)
+            guard let self = self else { return false }
+            if self.spawnWatcher {
+                self.ensureWatcherRunning()
+            }
+            return self.ipcClient?.send(payload) ?? false
         }
         viewModel.onPromptEntered = { [weak self] in
             guard let self = self, let p = self.panel else { return }
@@ -5309,8 +5471,19 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         return nil
     }
 
+    private func ensureWatcherRunning() {
+        guard spawnWatcher, !isStoppingWatcher, watcherRestartTask == nil else { return }
+        if let proc = watcherProcess, proc.isRunning {
+            return
+        }
+        let sockURL = stateDir.appendingPathComponent("companion.sock")
+        startWatcherDaemon(sockPath: sockURL.path)
+    }
+
     private func startWatcherDaemon(sockPath: String) {
-        guard let cli = resolveClipAgentCLI() else { return }
+        guard !isStoppingWatcher, let cli = resolveClipAgentCLI() else { return }
+        watcherRestartTask?.cancel()
+        watcherRestartTask = nil
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
 
         // Terminate any lingering orphan watcher PID (including legacy ~/.clipagent) and unlink stale socket
@@ -5351,7 +5524,33 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
             proc.standardOutput = lh
             proc.standardError = lh
         }
+        proc.terminationHandler = { [weak self] terminated in
+            DispatchQueue.main.async {
+                guard let self = self,
+                      !self.isStoppingWatcher,
+                      self.spawnWatcher,
+                      self.watcherProcess === terminated else { return }
+                self.watcherProcess = nil
+                let uptime = self.watcherLastLaunchAt.map { Date().timeIntervalSince($0) } ?? 0
+                if uptime > 15.0 {
+                    self.watcherRestartAttempt = 0
+                }
+                let delays: [TimeInterval] = [0.4, 1.0, 2.0, 5.0]
+                let delay = delays[min(self.watcherRestartAttempt, delays.count - 1)]
+                self.watcherRestartAttempt += 1
+                fputs("[Tori] Watcher exited unexpectedly (status=\(terminated.terminationStatus)); restarting in \(delay)s\n", stderr)
+                self.watcherRestartTask?.cancel()
+                let restartItem = DispatchWorkItem { [weak self] in
+                    guard let self = self, !self.isStoppingWatcher, self.spawnWatcher else { return }
+                    self.watcherRestartTask = nil
+                    self.startWatcherDaemon(sockPath: sockPath)
+                }
+                self.watcherRestartTask = restartItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: restartItem)
+            }
+        }
         do {
+            watcherLastLaunchAt = Date()
             try proc.run()
             self.watcherProcess = proc
         } catch {
@@ -5360,9 +5559,14 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
     }
 
     private func stopWatcherDaemon() {
-        guard let proc = watcherProcess, proc.isRunning else { return }
-        proc.terminate()
+        isStoppingWatcher = true
+        watcherRestartTask?.cancel()
+        watcherRestartTask = nil
+        guard let proc = watcherProcess else { return }
         watcherProcess = nil
+        if proc.isRunning {
+            proc.terminate()
+        }
     }
 }
 
@@ -5691,7 +5895,11 @@ if cliOpts.selfTest {
         }
 
         var sentPayloads: [[String: Any]] = []
-        vm.sendCommand = { sentPayloads.append($0) }
+        var mockSendResult = true
+        vm.sendCommand = { payload in
+            sentPayloads.append(payload)
+            return mockSendResult
+        }
 
         vm.closeReader()
         guard !vm.isReaderVisible,
@@ -6003,8 +6211,49 @@ if cliOpts.selfTest {
         // Verify WatchAlertCapsuleView instantiation and body rendering
         let testWatchView = WatchAlertCapsuleView(alert: alert, viewModel: vm)
         _ = testWatchView.body
+
+        // Verify disconnected send + watchdog auto-recovery prevent permanent "Thinking..." hangs
+        vm.reconnectTimeoutNs = 25_000_000
+        vm.thinkingTimeoutNs = 25_000_000
+        mockSendResult = false
+        vm.promptText = "explain this error"
+        vm.submitPrompt()
+        guard case .thinking(let offlineLabel) = vm.mode,
+              offlineLabel.contains("Reconnecting") else {
+            fputs("Disconnected submitPrompt should enter Reconnecting state immediately\n", stderr)
+            exit(1)
+        }
+        let offlineDeadline = Date().addingTimeInterval(0.6)
+        while Date() < offlineDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            if case .done = vm.mode { break }
+        }
+        guard case .done(let offlineErr) = vm.mode,
+              offlineErr.status == "error",
+              offlineErr.title.contains("reconnecting") else {
+            fputs("Offline watchdog did not recover cleanly from stuck Thinking state: \(vm.mode)\n", stderr)
+            exit(1)
+        }
+
+        // Verify connected request timeout recovery
+        mockSendResult = true
+        vm.promptText = "test hung request"
+        vm.submitPrompt()
+        let timeoutDeadline = Date().addingTimeInterval(0.6)
+        while Date() < timeoutDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            if case .done = vm.mode { break }
+        }
+        guard case .done(let timeoutErr) = vm.mode,
+              timeoutErr.status == "error",
+              timeoutErr.title == "Request timed out" else {
+            fputs("Thinking watchdog did not recover cleanly after timeout: \(vm.mode)\n", stderr)
+            exit(1)
+        }
+        mockSendResult = true
+        vm.mode = .idle
     }
-    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK WATCH_ALERT_CARD_OK frames=\(count) asset=\(animURL.lastPathComponent)")
+    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK WATCH_ALERT_CARD_OK WATCHDOG_RECOVERY_OK frames=\(count) asset=\(animURL.lastPathComponent)")
     exit(0)
 }
 

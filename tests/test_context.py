@@ -127,6 +127,40 @@ class ScreenContextTests(unittest.TestCase):
             self.assertEqual(img_res["image_path"], str(img_file))
             self.assertEqual(img_res["image_mime_type"], "image/png")
 
+    def test_capture_active_screen_image_downscales_oversized_png_via_sips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            seen_cmds: list[list[str]] = []
+
+            def _runner_ok(cmd: list[str]) -> int:
+                seen_cmds.append(cmd)
+                if cmd[0].endswith("screencapture"):
+                    Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 600_000)
+                    return 0
+                if cmd[0].endswith("sips"):
+                    out_idx = cmd.index("--out") + 1
+                    Path(cmd[out_idx]).write_bytes(b"\xff\xd8\xff\xe0" + b"B" * 24_000)
+                    return 0
+                return 1
+
+            path = capture_active_screen_image(state_dir, runner=_runner_ok)
+            self.assertTrue(path.endswith("screen_look.jpg"))
+            self.assertTrue(Path(path).is_file())
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("/usr/bin/sips", seen_cmds[1][0])
+            self.assertIn("jpeg", seen_cmds[1])
+
+            # Fallback cleanly to PNG if sips fails
+            def _runner_sips_fail(cmd: list[str]) -> int:
+                if cmd[0].endswith("screencapture"):
+                    Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"A" * 600_000)
+                    return 0
+                return 1
+
+            state_dir2 = Path(tmp) / "fallback"
+            fallback_path = capture_active_screen_image(state_dir2, runner=_runner_sips_fail)
+            self.assertTrue(fallback_path.endswith("screen_look.png"))
+
 
 if __name__ == "__main__":
     unittest.main()

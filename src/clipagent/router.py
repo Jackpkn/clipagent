@@ -29,11 +29,11 @@ ROUTER_SYSTEM_PROMPT = """You are Tori, an autonomous frontier macOS AI companio
 Understand the user's intent and return ONE JSON object:
 {
   "intent": "answer" | "todo_task" | "calendar_event" | "chat_reply" | "gmail_compose" | "run_command" | "ignore",
+  "title": "short title (or email Subject line when intent is gmail_compose)",
+  "body": "clear explanation, search synthesis, or drafted message/email body",
+  "summary": "short human summary",
   "confidence": 0.0 to 1.0,
   "reasoning": "one concise sentence",
-  "title": "short title (or email Subject line when intent is gmail_compose)",
-  "summary": "short human summary",
-  "body": "clear explanation, search synthesis, or drafted message/email body",
   "due_date": "ISO date or human deadline/time phrase if applicable (e.g. 'tomorrow 5pm')",
   "recipient": "recipient email address when intent is gmail_compose, else ''",
   "attachment_path": "exact file path from Available Local Files when the user wants to attach or locate a local file, else ''",
@@ -69,6 +69,22 @@ _GMAIL_RE = re.compile(
     r"\b(gmail|send\s+(?:the\s+|an?\s+|this\s+)?(?:email|mail)|email\s+this|open\s+(?:in\s+)?gmail)\b",
     re.IGNORECASE,
 )
+_LOCAL_FILES_CUE_RE = re.compile(
+    r"\b(attach\w*|attachment\w*|file\w*|folder\w*|director\w*|download\w*|document\w*|desktop|"
+    r"pdf|docx?|xlsx?|csv|pptx?|zip|tar|dmg|pkg|resume|cv|invoice\w*|receipt\w*|report\w*|"
+    r"slide\w*|deck|spreadsheet\w*|finder|locate|open\s+[^\s]+|email\w*|mail\w*|gmail|"
+    r"send\s+(?:it|this|that|the|my|a))\b",
+    re.IGNORECASE,
+)
+_WEB_SEARCH_CUE_RE = re.compile(
+    r"\b(search|look\s+up|lookup|google|web|news|headline\w*|weather|forecast|temperature|"
+    r"latest|recent\w*|current(?:ly)?|today(?:'s)?|right\s+now|what\s+time|time\s+in|"
+    r"price\w*|stock\w*|ticker|market|crypto|bitcoin|btc|eth|exchange\s+rate|convert\s+\d|"
+    r"score\w*|standings|who\s+won|who\s+is|who\s+was|where\s+is|when\s+(?:is|was|did|does)|"
+    r"what\s+happened|release\s+date|version\s+of|ceo\s+of|population\s+of|202[5-9])\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_WEB_RE = re.compile(r"\b(search|look\s+up|lookup|google)\b", re.IGNORECASE)
 _DUE_PHRASE_RE = re.compile(
     r"\b((?:tomorrow|today|tonight)(?:\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|"
     r"in\s+\d+\s*(?:min|mins|minutes|hour|hours)|"
@@ -82,6 +98,45 @@ class RouterBackend(Protocol):
     name: str
 
     def classify(self, event: EnrichedEvent) -> RouteDecision: ...
+
+
+def _extract_instruction_line(raw_text: str) -> str:
+    first = raw_text.strip().splitlines()[0] if raw_text.strip() else ""
+    return re.sub(r"^user instruction:\s*", "", first, flags=re.IGNORECASE).strip()
+
+
+def _should_inject_local_files(event: EnrichedEvent) -> bool:
+    if event.trigger_mode not in {"inline_prompt", "voice_prompt"}:
+        return False
+    raw = event.snapshot.text or ""
+    if "[Command Execution Observation]" in raw:
+        return True
+    return bool(_LOCAL_FILES_CUE_RE.search(raw))
+
+
+def _should_enable_google_search(event: EnrichedEvent) -> bool:
+    if event.trigger_mode not in {"inline_prompt", "voice_prompt"}:
+        return False
+    if event.snapshot.has_image:
+        return False
+    raw = event.snapshot.text or ""
+    if (
+        "[Fetched Web Page Content for Copied URL:" in raw
+        or "[Copied Finder File(s) Context]:" in raw
+        or "[Command Execution Observation]" in raw
+    ):
+        return False
+    instr = _extract_instruction_line(raw)
+    if not instr:
+        return False
+    if (
+        _TODO_RE.search(instr)
+        or _CALENDAR_RE.search(instr)
+        or _GMAIL_RE.search(instr)
+        or _REPLY_RE.search(instr)
+    ) and not _EXPLICIT_WEB_RE.search(instr):
+        return False
+    return bool(_WEB_SEARCH_CUE_RE.search(instr))
 
 
 def format_router_prompt(
@@ -99,12 +154,14 @@ def format_router_prompt(
         parts.append(f"Input:\n{event.snapshot.text}")
     if event.snapshot.ocr_text.strip():
         parts.append(f"Screenshot OCR Text:\n{event.snapshot.ocr_text.strip()}")
-    if event.trigger_mode in {"inline_prompt", "voice_prompt"}:
+    if event.trigger_mode in {"inline_prompt", "voice_prompt"} and (
+        local_files is not None or _should_inject_local_files(event)
+    ):
         files = local_files if local_files is not None else list_recent_local_files(limit=180)
         if files:
             listing = "\n".join(f"- {p}" for p in files)
             parts.append(
-                "Available Local Files (~/Downloads, ~/Documents, ~/Desktop — pick exact `attachment_path` ONLY when the user asks to attach, send, or locate a local file):\n"
+                "Available Local Files (~/Downloads, ~/Documents, ~/Desktop — pick exact `attachment_path` ONLY when the user wants to attach, send, or locate a local file):\n"
                 f"{listing}"
             )
     return "\n\n".join(parts)
@@ -499,9 +556,10 @@ class VertexRouterBackend:
         project: str | None = None,
         location: str | None = None,
         thinking_level: str = "LOW",
-        timeout: float = 45.0,
-        max_retries: int = 2,
-        retry_delay: float = 1.0,
+        timeout: float = 16.0,
+        max_retries: int = 1,
+        retry_delay: float = 0.25,
+        fallback_model: str | None = None,
         transport: Callable[[str, str], str] | None = None,
     ) -> None:
         self._model = model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
@@ -512,16 +570,29 @@ class VertexRouterBackend:
         self._timeout = timeout
         self._max_retries = max_retries
         self._retry_delay = retry_delay
+        self._fallback_model = (
+            fallback_model
+            if fallback_model is not None
+            else ("gemini-2.5-flash" if self._model == DEFAULT_GEMINI_MODEL else "")
+        )
         self._transport = transport
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
 
-    def _generation_config(self, *, enable_google_search: bool = False) -> dict[str, Any]:
+    def _generation_config(
+        self,
+        *,
+        enable_google_search: bool = False,
+        model_override: str | None = None,
+    ) -> dict[str, Any]:
+        target_model = (model_override or self._model).lower()
         gen_cfg: dict[str, Any] = {"temperature": 0.1}
         if not enable_google_search:
             gen_cfg["responseMimeType"] = "application/json"
-        if "gemini-4" in self._model or "gemini-3" in self._model or "argon" in self._model:
+        if "gemini-4" in target_model or "gemini-3" in target_model or "argon" in target_model:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
+        elif "2.5" in target_model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         return gen_cfg
 
     def _build_request_body(self, prompt: str) -> bytes:
@@ -538,13 +609,17 @@ class VertexRouterBackend:
         event: EnrichedEvent,
         *,
         enable_google_search: bool = False,
+        model_override: str | None = None,
     ) -> bytes:
         prompt = format_router_prompt(event)
         user_parts = _build_gemini_user_parts(event, prompt)
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": ROUTER_SYSTEM_PROMPT}]},
             "contents": [{"role": "user", "parts": user_parts}],
-            "generationConfig": self._generation_config(enable_google_search=enable_google_search),
+            "generationConfig": self._generation_config(
+                enable_google_search=enable_google_search,
+                model_override=model_override,
+            ),
         }
         if enable_google_search:
             payload["tools"] = [{"googleSearch": {}}]
@@ -582,6 +657,8 @@ class VertexRouterBackend:
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
         cancel_event: threading.Event | None = None,
+        model_override: str | None = None,
+        request_timeout: float | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise RequestCancelledError("Stopped by user")
@@ -593,9 +670,10 @@ class VertexRouterBackend:
         )
         use_sse = on_stream_preview is not None or cancel_event is not None
         suffix = ":streamGenerateContent?alt=sse" if use_sse else ":generateContent"
+        target_model = model_override or self._model
         url = (
             f"{host}/v1beta1/projects/{self._project}/locations/{self._location}"
-            f"/publishers/google/models/{self._model}{suffix}"
+            f"/publishers/google/models/{target_model}{suffix}"
         )
         req = urllib.request.Request(
             url,
@@ -607,7 +685,8 @@ class VertexRouterBackend:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+        eff_timeout = request_timeout if request_timeout is not None else self._timeout
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             if use_sse:
                 return consume_vertex_sse_stream(
                     resp,
@@ -622,19 +701,22 @@ class VertexRouterBackend:
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
         cancel_event: threading.Event | None = None,
+        model_override: str | None = None,
+        request_timeout: float | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise RequestCancelledError("Stopped by user")
         use_sse = on_stream_preview is not None or cancel_event is not None
+        target_model = model_override or self._model
         if use_sse:
             url = (
                 f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
-                f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
+                f"{target_model}:streamGenerateContent?alt=sse&key={self._api_key}"
             )
         else:
             url = (
                 f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
-                f"{self._model}:generateContent?key={self._api_key}"
+                f"{target_model}:generateContent?key={self._api_key}"
             )
         req = urllib.request.Request(
             url,
@@ -642,7 +724,8 @@ class VertexRouterBackend:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+        eff_timeout = request_timeout if request_timeout is not None else self._timeout
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             if use_sse:
                 return consume_vertex_sse_stream(
                     resp,
@@ -657,12 +740,18 @@ class VertexRouterBackend:
         *,
         on_stream_preview: StreamPreviewCallback | None = None,
         cancel_event: threading.Event | None = None,
+        model_override: str | None = None,
+        request_timeout: float | None = None,
     ) -> str:
         extra_kwargs: dict[str, Any] = {}
         if on_stream_preview is not None:
             extra_kwargs["on_stream_preview"] = on_stream_preview
         if cancel_event is not None:
             extra_kwargs["cancel_event"] = cancel_event
+        if model_override is not None:
+            extra_kwargs["model_override"] = model_override
+        if request_timeout is not None:
+            extra_kwargs["request_timeout"] = request_timeout
 
         if has_vertex_adc_file():
             try:
@@ -680,6 +769,46 @@ class VertexRouterBackend:
             "or a valid Vertex Express GEMINI_API_KEY."
         )
 
+    def _classify_once(
+        self,
+        event: EnrichedEvent,
+        *,
+        use_search: bool,
+        on_stream_preview: StreamPreviewCallback | None,
+        cancel_event: threading.Event | None,
+        model_override: str | None = None,
+        request_timeout: float | None = None,
+    ) -> str:
+        extra: dict[str, Any] = {}
+        if model_override is not None:
+            extra["model_override"] = model_override
+        if request_timeout is not None:
+            extra["request_timeout"] = request_timeout
+        try:
+            return self._send_body_bytes(
+                self._build_event_request_body(
+                    event,
+                    enable_google_search=use_search,
+                    model_override=model_override,
+                ),
+                on_stream_preview=on_stream_preview,
+                cancel_event=cancel_event,
+                **extra,
+            )
+        except urllib.error.HTTPError as http_exc:
+            if use_search and http_exc.code == 400:
+                return self._send_body_bytes(
+                    self._build_event_request_body(
+                        event,
+                        enable_google_search=False,
+                        model_override=model_override,
+                    ),
+                    on_stream_preview=on_stream_preview,
+                    cancel_event=cancel_event,
+                    **extra,
+                )
+            raise
+
     def classify(
         self,
         event: EnrichedEvent,
@@ -690,14 +819,11 @@ class VertexRouterBackend:
         if cancel_event is not None and cancel_event.is_set():
             raise RequestCancelledError("Stopped by user")
         prompt = format_router_prompt(event)
-        has_local_doc_ctx = (
-            "[Fetched Web Page Content for Copied URL:" in event.snapshot.text
-            or "[Copied Finder File(s) Context]:" in event.snapshot.text
-        )
-        use_search = (
-            event.trigger_mode in {"inline_prompt", "voice_prompt"}
-            and not event.snapshot.has_image
-            and not has_local_doc_ctx
+        use_search = _should_enable_google_search(event)
+        eff_timeout = (
+            max(self._timeout, 20.0)
+            if (event.snapshot.has_image and self._timeout < 20.0)
+            else None
         )
         last_err: Exception | None = None
         for attempt in range(self._max_retries + 1):
@@ -707,35 +833,55 @@ class VertexRouterBackend:
                 if self._transport is not None:
                     raw = self._transport(prompt, self._model)
                 else:
-                    try:
-                        raw = self._send_body_bytes(
-                            self._build_event_request_body(event, enable_google_search=use_search),
-                            on_stream_preview=on_stream_preview,
-                            cancel_event=cancel_event,
-                        )
-                    except urllib.error.HTTPError as http_exc:
-                        if use_search and http_exc.code == 400:
-                            use_search = False
-                            raw = self._send_body_bytes(
-                                self._build_event_request_body(event, enable_google_search=False),
-                                on_stream_preview=on_stream_preview,
-                                cancel_event=cancel_event,
-                            )
-                        else:
-                            raise
+                    raw = self._classify_once(
+                        event,
+                        use_search=use_search,
+                        on_stream_preview=on_stream_preview,
+                        cancel_event=cancel_event,
+                        request_timeout=eff_timeout,
+                    )
                 return parse_route_decision(raw)
             except RequestCancelledError:
                 raise
             except urllib.error.HTTPError as exc:
                 last_err = exc
                 if exc.code not in {429, 500, 502, 503, 504} or attempt >= self._max_retries:
-                    raise
-            except (TimeoutError, urllib.error.URLError) as exc:
+                    break
+            except TimeoutError as exc:
+                last_err = exc
+                if (
+                    (self._transport is None and self._fallback_model and self._fallback_model != self._model)
+                    or attempt >= self._max_retries
+                ):
+                    break
+            except urllib.error.URLError as exc:
                 last_err = exc
                 if attempt >= self._max_retries:
-                    raise
+                    break
             if self._retry_delay > 0:
                 time.sleep(self._retry_delay * (attempt + 1))
+
+        if (
+            self._transport is None
+            and self._fallback_model
+            and self._fallback_model != self._model
+            and isinstance(last_err, (TimeoutError, urllib.error.URLError, urllib.error.HTTPError))
+            and (
+                not isinstance(last_err, urllib.error.HTTPError)
+                or last_err.code in {429, 500, 502, 503, 504}
+            )
+            and (cancel_event is None or not cancel_event.is_set())
+        ):
+            raw_fb = self._classify_once(
+                event,
+                use_search=use_search,
+                on_stream_preview=on_stream_preview,
+                cancel_event=cancel_event,
+                model_override=self._fallback_model,
+                request_timeout=eff_timeout,
+            )
+            return parse_route_decision(raw_fb)
+
         assert last_err is not None
         raise last_err
 

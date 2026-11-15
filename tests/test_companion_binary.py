@@ -130,6 +130,7 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertIn("UI_CLICK_HITTEST_OK", proc.stdout)
         self.assertIn("READER_MARKDOWN_OK", proc.stdout)
         self.assertIn("WATCH_ALERT_CARD_OK", proc.stdout)
+        self.assertIn("WATCHDOG_RECOVERY_OK", proc.stdout)
 
 
 if __name__ == "__main__":
