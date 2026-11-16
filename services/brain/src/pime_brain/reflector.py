@@ -22,7 +22,7 @@ from pime_brain.models import (
 )
 from pime_brain.scrubber import scrub_secrets
 
-
+from pathlib import Path
 # ============================================================================
 # LLM Consolidation Patch Schemas
 # ============================================================================
