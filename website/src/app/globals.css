@@ -1,0 +1,141 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: dark;
+  --radius: 0.85rem;
+
+  /* Nocturnal Owl Companion Palette */
+  --surface-canvas: #060913;
+  --surface-lifted: #090e1c;
+  --surface-card: #0c1222;
+  --surface-elevated: #121a30;
+  --surface-subtle: #182340;
+  --border-hairline: rgba(226, 232, 240, 0.1);
+  --border-strong: rgba(226, 232, 240, 0.2);
+
+  /* Warm Feather Cream Ink & Sapphire / Amber Accents */
+  --ink-primary: #f6efe4;
+  --ink-secondary: #cfd7e6;
+  --ink-muted: #8b96ad;
+  --accent-sapphire: #4f86f7;
+  --accent-amber: #f5b841;
+  --accent-emerald: #34d399;
+
+  /* Mapped shadcn/ui Dark Tokens */
+  --background: #060913;
+  --foreground: #f6efe4;
+  --card: #0c1222;
+  --card-foreground: #f6efe4;
+  --popover: #0e1528;
+  --popover-foreground: #f6efe4;
+  --primary: #f6efe4;
+  --primary-foreground: #060913;
+  --secondary: #131c33;
+  --secondary-foreground: #f6efe4;
+  --muted: #11182b;
+  --muted-foreground: #8b96ad;
+  --accent: #182340;
+  --accent-foreground: #f6efe4;
+  --destructive: #f87171;
+  --border: rgba(226, 232, 240, 0.11);
+  --input: rgba(226, 232, 240, 0.14);
+  --ring: rgba(79, 134, 247, 0.5);
+}
+
+.dark {
+  color-scheme: dark;
+}
+
+@theme inline {
+  --font-sans: var(--font-bricolage), "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-heading: var(--font-bricolage), "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: var(--font-fraunces), "Fraunces", Georgia, serif;
+  --font-mono: var(--font-jetbrains), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: var(--surface-canvas);
+  --color-lifted: var(--surface-lifted);
+  --color-elevated: var(--surface-elevated);
+  --color-subtle: var(--surface-subtle);
+  --color-hairline: var(--border-hairline);
+  --color-hairline-strong: var(--border-strong);
+  --color-ink: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-sapphire: var(--accent-sapphire);
+  --color-amber-beak: var(--accent-amber);
+  --color-safe: var(--accent-emerald);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.85);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.35);
+  --radius-2xl: calc(var(--radius) * 1.75);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+  }
+
+  body {
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: clip;
+  }
+}
+
+@keyframes tori-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+.tori-float {
+  animation: tori-float 4.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .tori-float {
+    animation: none !important;
+  }
+}
