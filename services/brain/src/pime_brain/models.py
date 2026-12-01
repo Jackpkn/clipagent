@@ -132,6 +132,7 @@ class RetrieveRequest(BaseModel):
     max_privacy_tier: PrivacyTier = "local_only"
     top_k: int = 10
     as_of: datetime | None = None
+    sources: list[str] | None = None
 
 
 class RetrieveResponse(BaseModel):

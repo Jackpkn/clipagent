@@ -372,29 +372,13 @@ class HybridRetriever:
                 pass
 
         # --------------------------------------------------------------------
-        # 8. Recent Events (Hot recall across consolidated + unconsolidated)
+        # 8. Recent Events (Language-agnostic hot recall across all events)
         # --------------------------------------------------------------------
-        browser_cue = bool(
-            re.search(
-                r"\b(?:brows\w*|history|website\w*|site\w*|tab\w*|chrome|search\w*|visited|article\w*|page\w*|url\w*)\b",
-                q_lower,
-            )
+        preferred_sources: list[str] | None = (
+            [str(s).strip() for s in req.sources if str(s).strip()]
+            if req.sources
+            else None
         )
-        chat_cue = bool(
-            re.search(
-                r"\b(?:conversation\w*|chat\w*|talk\w*|discussed|asked|said|told|earlier|previous|last\s+time|past)\b",
-                q_lower,
-            )
-        )
-        temporal_meta_query = browser_cue or chat_cue or bool(
-            re.search(r"\b(?:recent\w*|today|yesterday|lately|what\s+was\s+i|what\s+did\s+i)\b", q_lower)
-        )
-
-        preferred_sources: list[str] | None = None
-        if browser_cue and not chat_cue:
-            preferred_sources = ["browser_visit", "browser_search"]
-        elif chat_cue and not browser_cue:
-            preferred_sources = ["tori_turn", "tori_prompt", "ai_chat", "mcp"]
 
         all_recent: list[Any] = []
         try:
@@ -466,7 +450,7 @@ class HybridRetriever:
             }
             if not meaningful_tokens or overlap > 0:
                 recent_event_candidates.append(((overlap, source_boost, ev.timestamp.timestamp()), record_dict))
-            elif temporal_meta_query:
+            else:
                 fallback_recency_candidates.append(((source_boost, ev.timestamp.timestamp()), record_dict))
 
         recent_event_candidates.sort(key=lambda item: item[0], reverse=True)

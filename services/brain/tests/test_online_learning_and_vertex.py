@@ -67,12 +67,18 @@ def test_retrieval_returns_browsing_history_even_without_keyword_overlap(tmp_pat
     # Even after consolidation, recent browsing recall must still find it!
     store.mark_events_consolidated([rec.id])
 
-    resp = retriever.retrieve(
-        RetrieveRequest(query="what is my personal browsing history?", max_privacy_tier="local_only")
-    )
-    assert len(resp.recent_events) == 1
-    assert resp.recent_events[0]["source"] == "browser_visit"
-    assert "Gold price crash" in resp.recent_events[0]["title"]
+    # Must work in ANY language/script without hardcoded English intent regexes!
+    for query in (
+        "what is my personal browsing history?",
+        "मैंने आज क्या ब्राउज़ किया?",
+        "最近何を見た？",
+    ):
+        resp = retriever.retrieve(
+            RetrieveRequest(query=query, max_privacy_tier="local_only")
+        )
+        assert len(resp.recent_events) == 1
+        assert resp.recent_events[0]["source"] == "browser_visit"
+        assert "Gold price crash" in resp.recent_events[0]["title"]
 
 
 def test_direct_memory_and_recent_events_endpoints(tmp_path: Path) -> None:
