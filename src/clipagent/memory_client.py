@@ -17,8 +17,11 @@ import re
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 import urllib.parse
+
+from clipagent.chrome_history import read_chrome_history_detailed
+from clipagent.local_memory import LocalMemoryStore
 
 logger = logging.getLogger("clipagent.memory_client")
 
@@ -192,6 +195,8 @@ class MemoryClient:
         pime_dir: Path | str | None = None,
         connect_timeout: float = 0.15,
         read_timeout: float = 3.0,
+        local_store: LocalMemoryStore | None = None,
+        local_db_path: Path | str | None = None,
     ) -> None:
         parsed = urllib.parse.urlsplit(base_url)
         if parsed.scheme not in ("http", "https"):
@@ -210,6 +215,19 @@ class MemoryClient:
         self._read_timeout = float(read_timeout)
         self._auth_token = read_pime_auth_token(self._pime_dir)
         self._async_semaphore = threading.BoundedSemaphore(8)
+        self._local_store: LocalMemoryStore | None = local_store
+        self._local_db_path = local_db_path
+        self._l0_cache: tuple[float, str] | None = None
+
+    def _get_local_store(self) -> LocalMemoryStore | None:
+        if self._local_store is not None:
+            return self._local_store
+        try:
+            self._local_store = LocalMemoryStore(db_path=self._local_db_path)
+        except Exception as exc:
+            logger.debug("LocalMemoryStore unavailable: %s", exc)
+            return None
+        return self._local_store
 
     def _get_token(self) -> str | None:
         if not self._auth_token:
@@ -563,3 +581,335 @@ class MemoryClient:
 
         logger.debug("Unknown watch alert action: %s", action)
         return None
+
+    # ------------------------------------------------------------------
+    # Progressive Disclosure + Online Learning + Local SQLite / Chrome
+    # ------------------------------------------------------------------
+
+    def get_l0_core_block(self, *, max_chars: int = 1100) -> str:
+        """Fast (~2ms cached) compact L0 memory summary without bloating the prompt."""
+        now = time.monotonic()
+        if self._l0_cache is not None and (now - self._l0_cache[0]) < 10.0:
+            return self._l0_cache[1]
+
+        parts: list[str] = []
+        local = self._get_local_store()
+        if local is not None:
+            try:
+                local_l0 = local.render_l0_core_block(max_chars=max_chars)
+                if local_l0:
+                    parts.append(local_l0)
+            except Exception:
+                pass
+
+        # Best-effort merge of PIME Brain L0 brief when daemon is online (fast timeout).
+        pime_l0 = self._request_text("GET", "/v1/briefs/l0", read_timeout=0.35)
+        if pime_l0 and "None confirmed yet." not in pime_l0:
+            clean_pime = pime_l0.strip()
+            if clean_pime and clean_pime[:120] not in "\n".join(parts):
+                parts.append(clean_pime[:500])
+
+        merged = "\n".join(parts).strip()
+        if len(merged) > max_chars:
+            merged = merged[: max_chars - 4].rstrip() + "\n..."
+        self._l0_cache = (now, merged)
+        return merged
+
+    def _request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        read_timeout: float | None = None,
+    ) -> str | None:
+        token = self._get_token()
+        headers = {"Accept": "text/plain, text/markdown", "User-Agent": "Tori-MemoryClient/1.5"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        eff_read = self._read_timeout if read_timeout is None else float(read_timeout)
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = (
+                http.client.HTTPSConnection(self._host, self._port, timeout=self._connect_timeout)
+                if self._scheme == "https"
+                else http.client.HTTPConnection(self._host, self._port, timeout=self._connect_timeout)
+            )
+            conn.connect()
+            if conn.sock:
+                conn.sock.settimeout(eff_read)
+            conn.request(method, path, headers=headers)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                return None
+            return resp.read().decode("utf-8", errors="replace")
+        except Exception:
+            return None
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def save_memory(
+        self,
+        summary: str,
+        *,
+        detail: str = "",
+        plane: str = "semantic",
+        tags: Sequence[str] = (),
+        privacy_tier: str = "local_only",
+    ) -> dict[str, Any]:
+        """Immediately persist a confirmed fact or learned rule locally and sync to PIME Brain."""
+        self._l0_cache = None
+        local_res: dict[str, Any] = {"status": "skipped"}
+        local = self._get_local_store()
+        if local is not None:
+            local_res = local.save_memory(
+                summary,
+                detail=detail,
+                plane=plane,
+                tags=tags,
+                source="tori_explicit",
+            )
+
+        # Sync to PIME Brain asynchronously/best-effort so it enters pgvector + L0 briefs too.
+        pime_resp = self._request(
+            "POST",
+            "/v1/memories/direct",
+            payload={
+                "summary": _scrub_secrets(summary),
+                "detail": _scrub_secrets(detail),
+                "plane": plane,
+                "privacy_tier": privacy_tier,
+                "source": "tori_explicit",
+            },
+            read_timeout=1.5,
+        )
+        return {
+            "status": local_res.get("status", "saved"),
+            "local_id": local_res.get("id"),
+            "pime_synced": bool(isinstance(pime_resp, dict) and pime_resp.get("status") == "saved"),
+            "plane": plane,
+            "summary": local_res.get("summary", summary),
+        }
+
+    def record_feedback(
+        self,
+        correction: str,
+        *,
+        learned_rule: str = "",
+        context_query: str = "",
+    ) -> dict[str, Any]:
+        """Closed feedback loop: persist a user correction as an active procedural rule immediately."""
+        self._l0_cache = None
+        rule_text = (learned_rule or correction).strip()
+        local_res: dict[str, Any] = {"status": "learned", "learned_rule": rule_text}
+        local = self._get_local_store()
+        if local is not None:
+            local_res = local.record_feedback(
+                correction,
+                learned_rule=rule_text,
+                context_query=context_query,
+            )
+
+        pime_resp = self._request(
+            "POST",
+            "/v1/memories/direct",
+            payload={
+                "summary": _scrub_secrets(rule_text),
+                "detail": _scrub_secrets(f"Correction: {correction} | Context: {context_query}".strip()),
+                "plane": "procedural",
+                "privacy_tier": "local_only",
+                "confidence": 1.0,
+                "source": "feedback_loop",
+            },
+            read_timeout=1.5,
+        )
+        return {
+            "status": "learned",
+            "learned_rule": rule_text,
+            "memory_id": local_res.get("memory_id"),
+            "pime_synced": bool(isinstance(pime_resp, dict) and pime_resp.get("status") == "saved"),
+        }
+
+    def record_conversation_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        tools_used: Sequence[str] = (),
+        source_app: str = "Tori",
+    ) -> None:
+        """Persist BOTH user prompt and Tori's answer locally and to PIME Brain."""
+        self._l0_cache = None
+        local = self._get_local_store()
+        if local is not None:
+            try:
+                local.record_conversation_turn(
+                    user_text,
+                    assistant_text,
+                    tools_used=tools_used,
+                    source_app=source_app,
+                )
+            except Exception as exc:
+                logger.debug("Local conversation turn save failed: %s", exc)
+
+        combined = f"User: {user_text.strip()}\nTori: {assistant_text.strip()[:1200]}"
+        self.record_event_async(
+            source="tori_turn",
+            event_type="conversation_turn",
+            title=user_text.strip()[:120],
+            content_text=combined,
+            domain_or_app=source_app or "Tori",
+            raw_payload={
+                "user_text": user_text[:1000],
+                "assistant_text": assistant_text[:1500],
+                "tools_used": list(tools_used),
+            },
+            privacy_tier="local_only",
+        )
+
+    def search_memory(
+        self,
+        query: str,
+        *,
+        plane: str | None = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Fast on-demand progressive memory search across local FTS5 + PIME hybrid backend."""
+        facts: list[dict[str, Any]] = []
+        past_chats: list[dict[str, Any]] = []
+        seen_text: set[str] = set()
+
+        local = self._get_local_store()
+        if local is not None:
+            for m in local.search_memories(query, plane=plane, limit=limit):
+                key = m["summary"].lower()
+                if key not in seen_text:
+                    seen_text.add(key)
+                    facts.append(m)
+            if plane is None:
+                past_chats.extend(local.search_conversations(query, limit=min(limit, 5)))
+
+        # Merge PIME Brain hybrid retrieval when reachable.
+        pime_resp = self._request(
+            "POST",
+            "/v1/context/retrieve",
+            payload={"query": query, "max_privacy_tier": "local_only", "top_k": limit},
+            read_timeout=1.2,
+        )
+        if isinstance(pime_resp, dict):
+            for fact_str in pime_resp.get("confirmed_facts") or []:
+                s = str(fact_str).strip()
+                if s and s.lower() not in seen_text:
+                    seen_text.add(s.lower())
+                    facts.append({"plane": "pime_confirmed", "summary": s, "detail": ""})
+            for hyp in pime_resp.get("active_hypotheses") or []:
+                if isinstance(hyp, dict):
+                    s = f"{hyp.get('title', '')}: {hyp.get('latent_goal', '')}".strip(": ")
+                    if s and s.lower() not in seen_text:
+                        seen_text.add(s.lower())
+                        facts.append({"plane": "hypothesis", "summary": s, "detail": ""})
+
+        return {
+            "query": query,
+            "facts": facts[:limit],
+            "past_conversations": past_chats[: min(limit, 5)],
+        }
+
+    def get_recent_activity(
+        self,
+        *,
+        source: str = "all",
+        query: str = "",
+        hours: int = 72,
+        limit: int = 12,
+        chrome_history_paths: Sequence[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch recent personal browsing history (Chrome + PIME) and/or past Tori conversations."""
+        norm_src = (source or "all").strip().lower()
+        browser_items: list[dict[str, Any]] = []
+        browser_note = ""
+        chat_items: list[dict[str, Any]] = []
+
+        if norm_src in {"browser", "chrome", "browsing", "all"}:
+            seen_urls: set[str] = set()
+            # 1. PIME Brain captured browser visits/searches (from Chrome extension / collectors).
+            pime_ev = self._request(
+                "POST",
+                "/v1/events/recent",
+                payload={
+                    "sources": ["browser_visit", "browser_search"],
+                    "query": query,
+                    "hours": hours,
+                    "limit": limit,
+                },
+                read_timeout=1.0,
+            )
+            if isinstance(pime_ev, dict):
+                for ev in pime_ev.get("events") or []:
+                    if isinstance(ev, dict):
+                        key = str(ev.get("title") or ev.get("id") or "")
+                        seen_urls.add(key)
+                        browser_items.append(ev)
+
+            # 2. Direct read-only local Google Chrome History SQLite snapshot (privacy-filtered).
+            chrome_res = read_chrome_history_detailed(
+                query=query,
+                hours=hours,
+                limit=limit,
+                history_paths=chrome_history_paths,
+            )
+            for row in chrome_res.get("items") or []:
+                u = row.get("url", "")
+                if u not in seen_urls and row.get("title", "") not in seen_urls:
+                    seen_urls.add(u)
+                    browser_items.append(row)
+            if not browser_items and chrome_res.get("note"):
+                browser_note = str(chrome_res["note"])
+
+            browser_items.sort(key=lambda item: str(item.get("timestamp") or ""), reverse=True)
+            browser_items = browser_items[:limit]
+
+        if norm_src in {"chat", "conversation", "conversations", "tori", "all"}:
+            local = self._get_local_store()
+            if local is not None:
+                chat_items.extend(local.search_conversations(query=query, hours=hours, limit=limit))
+
+            pime_chat = self._request(
+                "POST",
+                "/v1/events/recent",
+                payload={
+                    "sources": ["tori_turn", "tori_prompt", "ai_chat"],
+                    "query": query,
+                    "hours": hours,
+                    "limit": limit,
+                },
+                read_timeout=1.0,
+            )
+            if isinstance(pime_chat, dict):
+                existing_ts = {str(c.get("timestamp", ""))[:19] for c in chat_items}
+                for ev in pime_chat.get("events") or []:
+                    if isinstance(ev, dict) and str(ev.get("timestamp", ""))[:19] not in existing_ts:
+                        chat_items.append(ev)
+
+            chat_items.sort(key=lambda item: str(item.get("timestamp") or ""), reverse=True)
+            chat_items = chat_items[:limit]
+
+        return {
+            "source": norm_src,
+            "query": query,
+            "hours": hours,
+            "browser_history": browser_items,
+            "browser_note": browser_note,
+            "past_conversations": chat_items,
+        }
+
+    def forget_memory(self, query: str) -> dict[str, Any]:
+        self._l0_cache = None
+        removed = 0
+        local = self._get_local_store()
+        if local is not None:
+            removed = local.forget_matching(query)
+        return {"status": "forgotten", "local_removed": removed, "query": query}
