@@ -12,6 +12,7 @@ from typing import Any, Callable
 import urllib.parse
 
 from clipagent.actions import ActionExecutor
+from clipagent.agent_loop import ToriAgentLoop
 from clipagent.context import (
     capture_active_screen_image,
     extract_copied_files_context,
@@ -611,19 +612,83 @@ def run_inline_prompt(
         if on_pending_command is not None:
             on_pending_command(sess)
 
-    decision, action = execute_agentic_route(
-        enriched,
-        router=router,
-        executor=executor,
-        source_app=eff_app,
-        memory_client=memory_client,
-        record_telemetry=False,
-        on_thinking=on_thinking,
-        on_stream_preview=on_stream_preview,
-        pause_on_sensitive=pause_on_sensitive,
-        on_pending_command=_wrapped_pending if on_pending_command is not None else None,
-        cancel_event=cancel_event,
+    backend_obj = getattr(router, "_backend", None)
+    use_native_agent_loop = (
+        router.backend_name in {"vertex", "gemini"}
+        and backend_obj is not None
+        and getattr(backend_obj, "_transport", None) is None
+        and isinstance(memory_client, MemoryClient)
     )
+
+    tools_used: list[str] = []
+    if use_native_agent_loop:
+        agent_context_blocks = [b for b in context_blocks[1:] if b != memory_block]
+        if final_ocr_text:
+            agent_context_blocks.append(f"[Screenshot OCR Text]:\n{final_ocr_text}")
+        agent = ToriAgentLoop(
+            memory_client=memory_client,
+            executor=executor,
+            backend_name=router.backend_name,
+            model=getattr(backend_obj, "_model", None),
+            api_key=getattr(backend_obj, "_api_key", None),
+            project=getattr(backend_obj, "_project", None),
+            location=getattr(backend_obj, "_location", None),
+            state_dir=state_dir,
+        )
+        agent_res = agent.run(
+            clean_instruction,
+            context_text="\n\n".join(agent_context_blocks),
+            image_path=final_image_path,
+            image_mime_type=final_mime or "image/png",
+            source_app=eff_app,
+            pause_on_sensitive=pause_on_sensitive,
+            on_thinking=on_thinking,
+            on_stream_preview=on_stream_preview,
+            cancel_event=cancel_event,
+        )
+        tools_used = list(agent_res.tools_used)
+        if agent_res.pending_command is not None and agent_res.pending_action is not None:
+            decision = agent_res.pending_command
+            action = agent_res.pending_action
+            if on_pending_command is not None:
+                _wrapped_pending(
+                    PendingCommandSession(
+                        enriched=enriched,
+                        pending_decision=decision,
+                        source_app=eff_app,
+                    )
+                )
+        elif agent_res.desktop_decision is not None and agent_res.desktop_action is not None:
+            decision = agent_res.desktop_decision
+            action = agent_res.desktop_action
+        else:
+            decision = RouteDecision(
+                intent=IntentType.ANSWER,
+                confidence=0.95,
+                reasoning=(
+                    f"Completed via native agent loop ({', '.join(tools_used)})"
+                    if tools_used
+                    else "Answered via native agent loop"
+                ),
+                title=agent_res.title,
+                summary=agent_res.answer_text[:140],
+                body=agent_res.answer_text,
+            )
+            action = executor.execute(decision, source_app=eff_app)
+    else:
+        decision, action = execute_agentic_route(
+            enriched,
+            router=router,
+            executor=executor,
+            source_app=eff_app,
+            memory_client=memory_client,
+            record_telemetry=False,
+            on_thinking=on_thinking,
+            on_stream_preview=on_stream_preview,
+            pause_on_sensitive=pause_on_sensitive,
+            on_pending_command=_wrapped_pending if on_pending_command is not None else None,
+            cancel_event=cancel_event,
+        )
     if on_result is not None:
         on_result(decision, action)
 
@@ -641,45 +706,54 @@ def run_inline_prompt(
     )
     if memory_client is not None and not (is_blocked or is_override_blocked or has_concealed or is_self_copy):
         try:
-            tel_payload: dict[str, Any] = {"instruction": clean_instruction}
-            tel_content_parts = [clean_instruction]
+            answer_out = (decision.body or decision.summary or action.detail or "").strip()
+            if isinstance(memory_client, MemoryClient) and answer_out:
+                memory_client.record_conversation_turn(
+                    clean_instruction,
+                    answer_out,
+                    tools_used=tools_used,
+                    source_app=eff_app,
+                )
+            else:
+                tel_payload: dict[str, Any] = {"instruction": clean_instruction}
+                tel_content_parts = [clean_instruction]
 
-            if verdict.allowed:
-                if safe_file_paths:
-                    tel_payload["file_paths"] = list(safe_file_paths)
-                    tel_content_parts.append(f"Files: {', '.join(safe_file_paths)}")
-                    if file_doc:
-                        f_content = str(file_doc.get("content") or "").strip()
-                        if f_content:
-                            tel_content_parts.append(f_content[:500])
-                        f_labels = file_doc.get("labels")
-                        if f_labels:
-                            tel_payload["file_labels"] = list(f_labels)
-                elif safe_clip_text:
-                    if copied_url:
-                        tel_payload["url"] = copied_url
-                        tel_content_parts.append(f"URL: {copied_url}")
-                        if fetched_url_doc:
-                            u_title = fetched_url_doc.get("title", "").strip()
-                            if u_title:
-                                tel_payload["url_title"] = u_title
-                                tel_content_parts.append(f"Title: {u_title}")
-                            u_content = fetched_url_doc.get("content", "").strip()
-                            if u_content:
-                                tel_content_parts.append(u_content[:500])
-                    else:
-                        tel_payload["clipboard_text"] = safe_clip_text[:500]
-                        tel_content_parts.append(f"Clipboard: {safe_clip_text[:500]}")
+                if verdict.allowed:
+                    if safe_file_paths:
+                        tel_payload["file_paths"] = list(safe_file_paths)
+                        tel_content_parts.append(f"Files: {', '.join(safe_file_paths)}")
+                        if file_doc:
+                            f_content = str(file_doc.get("content") or "").strip()
+                            if f_content:
+                                tel_content_parts.append(f_content[:500])
+                            f_labels = file_doc.get("labels")
+                            if f_labels:
+                                tel_payload["file_labels"] = list(f_labels)
+                    elif safe_clip_text:
+                        if copied_url:
+                            tel_payload["url"] = copied_url
+                            tel_content_parts.append(f"URL: {copied_url}")
+                            if fetched_url_doc:
+                                u_title = fetched_url_doc.get("title", "").strip()
+                                if u_title:
+                                    tel_payload["url_title"] = u_title
+                                    tel_content_parts.append(f"Title: {u_title}")
+                                u_content = fetched_url_doc.get("content", "").strip()
+                                if u_content:
+                                    tel_content_parts.append(u_content[:500])
+                        else:
+                            tel_payload["clipboard_text"] = safe_clip_text[:500]
+                            tel_content_parts.append(f"Clipboard: {safe_clip_text[:500]}")
 
-            memory_client.record_event_async(
-                source="tori_prompt",
-                event_type="prompt",
-                title=clean_instruction[:120],
-                content_text="\n".join(tel_content_parts),
-                domain_or_app=eff_app,
-                raw_payload=tel_payload,
-                privacy_tier="local_only",
-            )
+                memory_client.record_event_async(
+                    source="tori_prompt",
+                    event_type="prompt",
+                    title=clean_instruction[:120],
+                    content_text="\n".join(tel_content_parts),
+                    domain_or_app=eff_app,
+                    raw_payload=tel_payload,
+                    privacy_tier="local_only",
+                )
         except Exception:
             pass
 
