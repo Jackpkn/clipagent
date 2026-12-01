@@ -273,8 +273,10 @@ def read_chrome_history_detailed(
     since_chrome = _dt_to_chrome_time(since_dt)
 
     q_tokens = [
-        tok for tok in re.findall(r"[a-zA-Z0-9]+", query.lower())
-        if len(tok) >= 2 and tok not in {"my", "the", "was", "did", "what", "history", "browsing", "chrome", "recent"}
+        tok
+        for part in re.split(r"[\s\.,;:!?\"'()\[\]{}<>/\\|`~@#$%^&*+=।。！？、]+", query.lower())
+        for tok in [part.strip("-_")]
+        if tok and (len(tok) >= 2 or ord(tok[0]) > 127)
     ]
     scan_limit = max(int(limit) * 12, 200) if q_tokens else max(int(limit) * 4, 80)
 

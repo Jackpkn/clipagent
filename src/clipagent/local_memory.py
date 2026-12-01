@@ -43,19 +43,29 @@ def scrub_local_secrets(text: str) -> str:
     return out
 
 
+def _extract_search_tokens(query: str) -> list[str]:
+    """Extract Unicode-safe search tokens across any script (Latin, Devanagari, CJK, Arabic, etc.)."""
+    raw_parts = re.split(r"[\s\.,;:!?\"'()\[\]{}<>/\\|`~@#$%^&*+=।。！？、]+", query.lower())
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in raw_parts:
+        tok = part.strip("-_")
+        if not tok:
+            continue
+        if len(tok) < 2 and ord(tok[0]) <= 127:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens[:10]
+
+
 def _fts_query_from_text(query: str) -> str:
-    tokens = [
-        tok for tok in re.findall(r"[a-zA-Z0-9_]+", query.lower())
-        if len(tok) >= 2 and tok not in {
-            "the", "and", "for", "with", "that", "this", "what", "when", "where", "how",
-            "did", "does", "was", "were", "have", "has", "had", "about", "from", "into",
-            "your", "you", "our", "are", "can", "could", "would", "should", "please",
-        }
-    ]
+    tokens = _extract_search_tokens(query)
     if not tokens:
         return ""
-    # OR-join prefix terms for fast forgiving recall ranked by BM25.
-    return " OR ".join(f'"{t}"*' for t in tokens[:10])
+    # OR-join prefix terms; SQLite FTS5 unicode61 + BM25 IDF handles term weighting language-agnostically.
+    return " OR ".join(f'"{t}"*' for t in tokens)
 
 
 class LocalMemoryStore:
@@ -310,6 +320,7 @@ class LocalMemoryStore:
         plane: str | None = None,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
+        tokens = _extract_search_tokens(query)
         fts_q = _fts_query_from_text(query)
         with self._lock:
             conn = self._connect()
@@ -332,6 +343,25 @@ class LocalMemoryStore:
                         rows = conn.execute(sql, tuple(params)).fetchall()
                     except sqlite3.Error:
                         rows = []
+
+                if not rows and tokens:
+                    # Substring fallback for non-space-delimited scripts (e.g. CJK, Thai) or compound words.
+                    clauses = " OR ".join("(lower(summary) LIKE ? OR lower(detail) LIKE ?)" for _ in tokens[:6])
+                    sql = f"""
+                        SELECT id, plane, summary, detail, tags, confidence, updated_at
+                        FROM memories
+                        WHERE status = 'active' AND ({clauses})
+                    """
+                    params = []
+                    for tok in tokens[:6]:
+                        pat = f"%{tok}%"
+                        params.extend([pat, pat])
+                    if plane:
+                        sql += " AND plane = ?"
+                        params.append(plane)
+                    sql += " ORDER BY updated_at DESC LIMIT ?;"
+                    params.append(int(limit))
+                    rows = conn.execute(sql, tuple(params)).fetchall()
 
                 if not rows and not query.strip():
                     sql = """
@@ -373,6 +403,7 @@ class LocalMemoryStore:
             if hours is not None
             else None
         )
+        tokens = _extract_search_tokens(query)
         fts_q = _fts_query_from_text(query)
         with self._lock:
             conn = self._connect()
@@ -395,6 +426,20 @@ class LocalMemoryStore:
                         rows = conn.execute(sql, tuple(params)).fetchall()
                     except sqlite3.Error:
                         rows = []
+
+                if not rows and tokens:
+                    clauses = " OR ".join("(lower(user_text) LIKE ? OR lower(assistant_text) LIKE ?)" for _ in tokens[:6])
+                    sql = f"SELECT id, user_text, assistant_text, tools_used, source_app, created_at FROM conversations WHERE ({clauses})"
+                    params = []
+                    for tok in tokens[:6]:
+                        pat = f"%{tok}%"
+                        params.extend([pat, pat])
+                    if since_iso:
+                        sql += " AND created_at >= ?"
+                        params.append(since_iso)
+                    sql += " ORDER BY id DESC LIMIT ?;"
+                    params.append(int(limit))
+                    rows = conn.execute(sql, tuple(params)).fetchall()
 
                 if not rows:
                     sql = "SELECT id, user_text, assistant_text, tools_used, source_app, created_at FROM conversations"

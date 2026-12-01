@@ -86,6 +86,12 @@ class LocalMemoryAndFileToolsTests(unittest.TestCase):
             self.assertEqual(len(chats), 1)
             self.assertIn("MCX gold dropped 11%", chats[0]["assistant_text"])
 
+            # Multilingual Unicode recall (Devanagari, Japanese, Arabic) without hardcoded language rules
+            store.save_memory("मेरा पसंदीदा शहर जयपुर है")
+            store.save_memory("日経平均株価の分析メモ")
+            self.assertEqual(len(store.search_memories("जयपुर")), 1)
+            self.assertEqual(len(store.search_memories("株価")), 1)
+
     def test_file_tools_create_edit_read_and_block_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

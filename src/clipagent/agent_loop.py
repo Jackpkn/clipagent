@@ -28,9 +28,7 @@ from clipagent.actions import ActionExecutor, is_unsafe_shell_command, requires_
 from clipagent.andi_search import (
     AndiAPIError,
     AndiSearchClient,
-    is_suspicious_quote_hijack,
     merge_search_and_news_results,
-    normalize_financial_query,
 )
 from clipagent.file_tools import tool_edit_file, tool_list_files, tool_read_file, tool_write_file
 from clipagent.memory_client import MemoryClient
@@ -52,8 +50,8 @@ CRITICAL CAPABILITIES & RULES:
    - Use `write_file` / `edit_file` for files instead of shell redirections.
    - Use `run_command` for inspecting system state or running scripts.
    - Use `desktop_action` for Apple Reminders (`todo_task`), Calendar (`calendar_event`), Gmail drafts (`gmail_compose`), or copying text (`chat_reply`).
-   - Use `web_search` when live external/financial/current web facts are needed.
-6. Final Response: Give a clear, concise, well-structured Markdown answer directly grounded in tool outputs."""
+   - Use `web_search` when live external/financial/current web facts are needed. Formulate clean, unambiguous search queries yourself (handle any language, script, dialect, or typos natively, and pass `country` only when region-specific).
+6. Multilingual & Final Response: Understand any language or script naturally and reply in the user's language (unless they ask otherwise). Give a clear, concise, well-structured Markdown answer directly grounded in tool outputs."""
 
 
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
@@ -184,12 +182,12 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "web_search",
-        "description": "Search the live web for real-time news, financial data, docs, or current facts.",
+        "description": "Search the live web for real-time news, financial data, docs, or current facts in any language.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "query": {"type": "STRING", "description": "Search query."},
-                "country": {"type": "STRING", "description": "Optional ISO country bias, e.g. IN or US (default IN)."},
+                "query": {"type": "STRING", "description": "Clean search query formulated by you in the most effective language/terms."},
+                "country": {"type": "STRING", "description": "Optional ISO 3166-1 country code (e.g. IN, US, JP) only if region-specific."},
                 "date_range": {"type": "STRING", "description": "Optional recency filter: 24h, 7d, 30d, 90d, 1y."},
             },
             "required": ["query"],
@@ -568,13 +566,12 @@ class ToriAgentLoop:
             raw_q = str(args.get("query") or "").strip()
             if not raw_q:
                 return {"ok": False, "error": "query is required"}, None
-            country = str(args.get("country") or "IN").strip() or "IN"
+            country = str(args.get("country") or "").strip().upper() or None
             date_range = str(args.get("date_range") or "").strip() or None
-            norm_q = normalize_financial_query(raw_q, country=country)
             try:
                 client = AndiSearchClient(timeout=18.0)
                 resp = client.search(
-                    norm_q,
+                    raw_q,
                     country=country,
                     date_range=date_range,
                     limit=5,
@@ -582,7 +579,6 @@ class ToriAgentLoop:
                     metadata="basic",
                 )
                 items = merge_search_and_news_results(resp.data)[:6]
-                hijack = is_suspicious_quote_hijack(resp.data, query=raw_q, country=country)
                 compact = [
                     {
                         "title": str(it.get("title") or "")[:160],
@@ -593,9 +589,9 @@ class ToriAgentLoop:
                     }
                     for it in items
                 ]
-                out: dict[str, Any] = {"ok": True, "query_used": norm_q, "results": compact}
-                if hijack:
-                    out["warning"] = hijack
+                out: dict[str, Any] = {"ok": True, "query_used": raw_q, "results": compact}
+                if isinstance(resp.data, dict) and isinstance(resp.data.get("quote"), dict):
+                    out["quote"] = resp.data["quote"]
                 return out, None
             except (ValueError, AndiAPIError) as exc:
                 return {"ok": False, "error": str(exc)}, None
