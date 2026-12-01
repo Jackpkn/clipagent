@@ -125,6 +125,9 @@ class BriefCompiler:
         sem_mems = self.store.list_memories(
             plane="semantic", status="active", max_privacy_tier=max_privacy_tier, limit=15
         )
+        proc_mems = self.store.list_memories(
+            plane="learning", status="active", max_privacy_tier=max_privacy_tier, limit=10
+        )
         confirmed_intents = self.store.list_intent_hypotheses(
             statuses=["confirmed"], max_privacy_tier=max_privacy_tier
         )
@@ -160,8 +163,10 @@ class BriefCompiler:
             "## Key Preferences & Constraints",
         ])
 
-        if sem_mems:
-            for m in sem_mems[:5]:
+        if sem_mems or proc_mems:
+            for m in proc_mems[:5]:
+                lines.append(f"- [Rule] {m.summary}")
+            for m in sem_mems[:6]:
                 lines.append(f"- {m.summary}")
         else:
             lines.append("- Privacy-first local tooling.")

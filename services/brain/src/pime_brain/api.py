@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
 import logging
 import os
@@ -101,6 +101,23 @@ class SourcePermissionUpdateRequest(BaseModel):
     default_privacy_tier: PrivacyTier = "local_only"
     retention_days: int = 90
     description: str = ""
+
+
+class DirectMemoryRequest(BaseModel):
+    summary: str = Field(..., min_length=1)
+    detail: str = ""
+    plane: Literal["semantic", "learning", "cognitive", "episodic", "social", "procedural"] = "semantic"
+    privacy_tier: PrivacyTier = "local_only"
+    confidence: float = Field(default=0.98, ge=0.0, le=1.0)
+    source: str = "tori_explicit"
+
+
+class RecentEventsRequest(BaseModel):
+    sources: list[str] | None = None
+    query: str = ""
+    hours: int | None = Field(default=None, ge=1, le=24 * 365)
+    max_privacy_tier: PrivacyTier = "local_only"
+    limit: int = Field(default=15, ge=1, le=100)
 
 
 def create_app(
@@ -507,6 +524,112 @@ def create_app(
             max_privacy_tier=privacy_tier,
             limit=limit,
         )
+
+    @app.post("/v1/memories/direct", dependencies=[Depends(verify_bearer_auth)])
+    def save_direct_memory(req: DirectMemoryRequest) -> dict[str, Any]:
+        """Immediately persists a confirmed memory or learned rule and refreshes L0 briefs."""
+        from pime_brain.scrubber import scrub_secrets
+
+        clean_summary = scrub_secrets(req.summary).strip()
+        clean_detail = scrub_secrets(req.detail).strip()
+        if not clean_summary:
+            raise HTTPException(status_code=400, detail="summary cannot be empty")
+
+        now_dt = datetime.now(timezone.utc)
+        ev = EventIn(
+            source=req.source or "tori_explicit",
+            event_type="feedback_rule" if req.plane == "procedural" else "explicit_memory",
+            timestamp=now_dt,
+            domain_or_app="tori",
+            title=clean_summary[:120],
+            content_text=f"{clean_summary}\n{clean_detail}".strip(),
+            raw_payload={"plane": req.plane, "explicit": True},
+            privacy_tier=req.privacy_tier,
+        )
+        ev_rec, _ = st.ingest_event(ev)
+
+        emb: list[float] | None = None
+        try:
+            emb = gw.embed(f"{clean_summary} {clean_detail}".strip())
+        except Exception:
+            emb = None
+
+        db_plane: Literal["episodic", "semantic", "learning", "cognitive", "social"] = (
+            "learning" if req.plane == "procedural" else req.plane
+        )
+        mem = MemoryRecord(
+            plane=db_plane,
+            privacy_tier=req.privacy_tier,
+            summary=clean_summary,
+            detail=clean_detail,
+            status="active",
+            confidence=req.confidence,
+            embedding=emb,
+            embedding_model=cfg.embedding_model if emb is not None else None,
+            first_seen_at=now_dt,
+            last_seen_at=now_dt,
+        )
+        saved = st.insert_memory(mem, evidence_event_ids=[ev_rec.id])
+        st.mark_events_consolidated([ev_rec.id])
+        try:
+            bc.compile_all()
+        except Exception as exc:
+            logger.debug("Brief recompile skipped after direct memory save: %s", exc)
+        st.insert_audit_log(
+            action="memory_save_direct",
+            actor=req.source or "tori_explicit",
+            details={"memory_id": str(saved.id), "plane": saved.plane, "summary": clean_summary[:160]},
+        )
+        return {
+            "status": "saved",
+            "memory_id": str(saved.id),
+            "plane": saved.plane,
+            "summary": saved.summary,
+        }
+
+    @app.post("/v1/events/recent", dependencies=[Depends(verify_bearer_auth)])
+    def query_recent_events(req: RecentEventsRequest) -> dict[str, Any]:
+        """Fast zero-LLM recency and source-filtered event recall for progressive disclosure."""
+        from pime_brain.scrubber import scrub_secrets
+
+        since_dt = (
+            datetime.now(timezone.utc) - timedelta(hours=req.hours)
+            if req.hours is not None
+            else None
+        )
+        raw_events = st.list_recent_events(
+            max_privacy_tier=req.max_privacy_tier,
+            sources=req.sources,
+            since=since_dt,
+            limit=max(req.limit * 4, 60) if req.query.strip() else req.limit,
+        )
+        q_tokens = [tok for tok in req.query.lower().split() if len(tok) >= 2]
+        items: list[dict[str, Any]] = []
+        for ev in raw_events:
+            combined = f"{ev.domain_or_app} {ev.title} {ev.content_text}".lower()
+            if q_tokens and not any(tok in combined for tok in q_tokens):
+                continue
+            snippet = (ev.content_text or ev.title or "").strip()
+            if len(snippet) > 300:
+                snippet = snippet[:297].rstrip() + "..."
+            title = (ev.title or ev.domain_or_app or ev.source).strip()
+            if req.max_privacy_tier != "local_only":
+                snippet = scrub_secrets(snippet)
+                title = scrub_secrets(title)
+            items.append(
+                {
+                    "id": str(ev.id),
+                    "source": ev.source,
+                    "event_type": ev.event_type,
+                    "domain_or_app": ev.domain_or_app,
+                    "timestamp": ev.timestamp.isoformat(),
+                    "title": title,
+                    "snippet": snippet,
+                }
+            )
+            if len(items) >= req.limit:
+                break
+        return {"count": len(items), "events": items}
 
     @app.delete("/v1/memory/{scope_type}", dependencies=[Depends(verify_bearer_auth)])
     def forget_memory(scope_type: str, value: str) -> dict[str, Any]:
