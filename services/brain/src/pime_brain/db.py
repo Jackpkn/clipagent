@@ -304,6 +304,42 @@ class PostgresMemoryStore:
                 rows = cur.fetchall()
                 return [self._row_to_event_record(row) for row in rows]
 
+    def list_recent_events(
+        self,
+        *,
+        max_privacy_tier: PrivacyTier = "local_only",
+        sources: list[str] | None = None,
+        since: datetime | None = None,
+        limit: int = 50,
+    ) -> list[EventRecord]:
+        """Returns recent events (both consolidated and unconsolidated) ordered newest-first."""
+        allowed = sorted(allowed_tiers_for(max_privacy_tier))
+        clauses = ["privacy_tier = ANY(%s)"]
+        params: list[Any] = [allowed]
+        if sources:
+            clauses.append("source = ANY(%s)")
+            params.append([str(s) for s in sources])
+        if since is not None:
+            clauses.append("timestamp >= %s")
+            params.append(since)
+        params.append(int(limit))
+        where_sql = " AND ".join(clauses)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT id, source, event_type, timestamp, ingested_at, dedupe_hash,
+                           privacy_tier, domain_or_app, title, raw_payload, content_text, consolidated_at
+                    FROM events
+                    WHERE {where_sql}
+                    ORDER BY timestamp DESC, ingested_at DESC
+                    LIMIT %s;
+                    """,
+                    tuple(params),
+                )
+                rows = cur.fetchall()
+                return [self._row_to_event_record(row) for row in rows]
+
     def mark_events_consolidated(self, event_ids: list[str | UUID]) -> None:
         """Marks specified event IDs as consolidated."""
         if not event_ids:
@@ -2424,6 +2460,51 @@ class _InMemoryCursor:
                 if r["consolidated_at"] is None and r["privacy_tier"] == tier
             ]
             matching.sort(key=lambda x: (x["timestamp"], x["ingested_at"]))
+            sliced = matching[:limit]
+            self.results = [
+                (
+                    r["id"],
+                    r["source"],
+                    r["event_type"],
+                    r["timestamp"],
+                    r["ingested_at"],
+                    r["dedupe_hash"],
+                    r["privacy_tier"],
+                    r["domain_or_app"],
+                    r["title"],
+                    r["raw_payload"],
+                    r["content_text"],
+                    r["consolidated_at"],
+                )
+                for r in sliced
+            ]
+            self.rowcount = len(self.results)
+            return
+
+        # 7b. SELECT FROM events WHERE privacy_tier = ANY(%s) ... ORDER BY timestamp DESC
+        if "FROM events" in q and "ORDER BY timestamp DESC" in q and "privacy_tier = ANY(%s)" in q:
+            idx = 0
+            allowed = set(params[idx])
+            idx += 1
+            source_filter: set[str] | None = None
+            if "source = ANY(%s)" in q:
+                source_filter = set(params[idx])
+                idx += 1
+            since_dt = None
+            if "timestamp >= %s" in q:
+                since_dt = params[idx]
+                idx += 1
+            limit = int(params[idx])
+            matching = []
+            for r in self.state.events.values():
+                if r["privacy_tier"] not in allowed:
+                    continue
+                if source_filter is not None and r["source"] not in source_filter:
+                    continue
+                if since_dt is not None and _dt_le(r["timestamp"], since_dt) and r["timestamp"] != since_dt:
+                    continue
+                matching.append(r)
+            matching.sort(key=lambda x: (x["timestamp"], x["ingested_at"]), reverse=True)
             sliced = matching[:limit]
             self.results = [
                 (
