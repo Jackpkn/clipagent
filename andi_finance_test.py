@@ -26,9 +26,7 @@ from clipagent.andi_search import (  # noqa: E402
     AndiAPIError,
     AndiResponse,
     AndiSearchClient,
-    is_suspicious_quote_hijack,
     merge_search_and_news_results,
-    normalize_financial_query,
 )
 
 _NUMBER_RE = re.compile(
@@ -138,9 +136,12 @@ def _audit_search_response(
         if not results:
             findings.append(f"No `results` list found or 0 results returned (top-level keys: {top_keys}).")
 
-        hijack_msg = is_suspicious_quote_hijack(resp.data, query=query, country=requested_country)
-        if hijack_msg:
-            findings.append(f"Quote hijack: {hijack_msg}")
+        quote = resp.data.get("quote")
+        if isinstance(quote, dict):
+            findings.append(
+                f"Instant quote returned: {quote.get('name')} "
+                f"({quote.get('exchange')}:{quote.get('symbol')}, {quote.get('currency')} {quote.get('price')})."
+            )
 
         locale = resp.data.get("locale") or {}
         if isinstance(locale, dict) and locale.get("language") == "und":
@@ -475,34 +476,33 @@ def run_audit(
         print(f"\n[Probe 2 FAILED] {exc}")
         summary["probes"].append({"label": "Probe 2", "error": str(exc), "status_code": exc.status_code})
 
-    # Probe 3: Dynamically normalized English financial query derived from user's query
-    clean_query = (clean_query_override or "").strip() or normalize_financial_query(query, country=country)
-    if clean_query.lower() == query.strip().lower():
-        clean_query = f"{query.strip()} reasons latest market news"
-    try:
-        r3 = client.search(
-            clean_query,
-            limit=6,
-            country=country,
-            date_range=date_range,
-            search_mode=search_mode,
-            metadata="full",
-        )
-        track_cost(r3)
-        rep3 = _audit_search_response(
-            f"Probe 3: Normalized Financial Query ({country}, {date_range})",
-            clean_query,
-            r3,
-            requested_country=country,
-        )
-        summary["probes"].append(rep3)
-        _print_report(rep3)
-        candidate_3 = _pick_fetch_candidate(rep3["results"])
-        if candidate_3:
-            top_fetch_candidate = candidate_3
-    except AndiAPIError as exc:
-        print(f"\n[Probe 3 FAILED] {exc}")
-        summary["probes"].append({"label": "Probe 3", "error": str(exc), "status_code": exc.status_code})
+    # Probe 3: Optional caller-supplied comparison query (--clean-query)
+    clean_query = (clean_query_override or "").strip()
+    if clean_query:
+        try:
+            r3 = client.search(
+                clean_query,
+                limit=6,
+                country=country,
+                date_range=date_range,
+                search_mode=search_mode,
+                metadata="full",
+            )
+            track_cost(r3)
+            rep3 = _audit_search_response(
+                f"Probe 3: Comparison Query ({country}, {date_range})",
+                clean_query,
+                r3,
+                requested_country=country,
+            )
+            summary["probes"].append(rep3)
+            _print_report(rep3)
+            candidate_3 = _pick_fetch_candidate(rep3["results"])
+            if candidate_3:
+                top_fetch_candidate = candidate_3
+        except AndiAPIError as exc:
+            print(f"\n[Probe 3 FAILED] {exc}")
+            summary["probes"].append({"label": "Probe 3", "error": str(exc), "status_code": exc.status_code})
 
     # Probe 4: Agent preset (`preset=agent`, LLM-ready markdown context) on raw query with CLI filters
     try:
@@ -542,7 +542,7 @@ def run_audit(
 
     # Probe 5: /api/v1/fetch on top financial article for THIS query
     if fetch_top and top_fetch_candidate:
-        fetch_focus = f"{clean_query} reasons numbers"
+        fetch_focus = clean_query or query
         try:
             rf = client.fetch(
                 top_fetch_candidate,

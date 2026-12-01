@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
-import re
 import time
 from typing import Any
 import urllib.error
@@ -274,92 +273,6 @@ class AndiSearchClient:
         return self._request("/api/v1/fetch", params)
 
 
-_TYPO_FIXES: dict[str, str] = {
-    "stokc": "stock",
-    "stokcs": "stocks",
-    "stoks": "stocks",
-    "sahre": "share",
-    "shres": "shares",
-    "mrket": "market",
-    "maket": "market",
-    "prce": "price",
-    "goldees": "goldbees",
-}
-
-_HINGLISH_FALL_RE = re.compile(
-    r"\b(?:gira|gir\s+gaya|gir\s+gayi|gir\s+raha|gir\s+rahi|tuta|toota|toot\s+gaya|crash\s+hua|down\s+hua)\b",
-    re.IGNORECASE,
-)
-_HINGLISH_RISE_RE = re.compile(
-    r"\b(?:badha|badh\s+gaya|badh\s+raha|chadha|chadh\s+gaya|bhaga|bhag\s+gaya|up\s+hua|tezi)\b",
-    re.IGNORECASE,
-)
-_HINGLISH_WHY_RE = re.compile(r"\b(?:kyo|kyu|kyun|kyon|kya\s+wajah|reason\s+kya)\b", re.IGNORECASE)
-_HINGLISH_NOISE_RE = re.compile(r"\b(?:hai|hain|hua|hui|ho\s+gaya|raha|rahi|aaj|kal|itna|bahut|jyada)\b", re.IGNORECASE)
-_COMMODITY_TERMS_RE = re.compile(r"\b(?:gold|silver|crude|copper|bullion|mcx|goldbees|silverbees)\b", re.IGNORECASE)
-_INDIA_EQUITY_TERMS_RE = re.compile(
-    r"\b(?:nifty|sensex|bank\s*nifty|nse|bse|hdfc|icici|sbi|axis|reliance|tcs|infosys|tata|adani|goldbees|etf|stock|stocks|share|shares)\b",
-    re.IGNORECASE,
-)
-
-
-def normalize_financial_query(query: str, *, country: str = "IN") -> str:
-    """Convert raw Hinglish/typo financial queries into clean English search queries."""
-    tokens = [
-        _TYPO_FIXES.get(tok.lower(), tok)
-        for tok in query.strip().split()
-    ]
-    text = " ".join(tokens)
-
-    wants_why = bool(_HINGLISH_WHY_RE.search(text)) or text.lower().startswith("why ")
-    has_fall = bool(_HINGLISH_FALL_RE.search(text)) or bool(
-        re.search(r"\b(?:fall|fell|falling|drop|dropped|crash|plunge|slump|down)\b", text, re.IGNORECASE)
-    )
-    has_rise = bool(_HINGLISH_RISE_RE.search(text)) or bool(
-        re.search(r"\b(?:rise|rose|rising|surge|rally|jump|up)\b", text, re.IGNORECASE)
-    )
-    mentions_today = bool(re.search(r"\b(?:aaj|today)\b", text, re.IGNORECASE))
-
-    cleaned = _HINGLISH_WHY_RE.sub(" ", text)
-    cleaned = _HINGLISH_FALL_RE.sub(" ", cleaned)
-    cleaned = _HINGLISH_RISE_RE.sub(" ", cleaned)
-    cleaned = _HINGLISH_NOISE_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-
-    if not cleaned:
-        return query.strip()
-
-    # If the query already looks like clean English, avoid mangling it.
-    is_hinglish = bool(
-        _HINGLISH_WHY_RE.search(text)
-        or _HINGLISH_FALL_RE.search(text)
-        or _HINGLISH_RISE_RE.search(text)
-        or any(tok.lower() in _TYPO_FIXES for tok in query.strip().split())
-    )
-    if not is_hinglish:
-        return text
-
-    parts: list[str] = []
-    if wants_why and not cleaned.lower().startswith("why "):
-        parts.append("why did")
-    parts.append(cleaned)
-    if has_fall and not re.search(r"\b(?:fall|fell|drop|crash)\b", cleaned, re.IGNORECASE):
-        parts.append("fall")
-    elif has_rise and not re.search(r"\b(?:rise|rose|surge|rally)\b", cleaned, re.IGNORECASE):
-        parts.append("rise")
-    parts.append("today" if mentions_today else "recently")
-
-    if country.upper() == "IN":
-        if "india" not in cleaned.lower():
-            parts.append("India")
-        if _COMMODITY_TERMS_RE.search(cleaned) and "mcx" not in cleaned.lower():
-            parts.append("MCX")
-        elif _INDIA_EQUITY_TERMS_RE.search(cleaned) and "nse" not in cleaned.lower():
-            parts.append("NSE")
-
-    return re.sub(r"\s+", " ", " ".join(parts)).strip()
-
-
 def merge_search_and_news_results(data: Any) -> list[dict[str, Any]]:
     """Return deduplicated items across Andi's top-level `results` and `news` arrays."""
     if not isinstance(data, dict):
@@ -380,33 +293,4 @@ def merge_search_and_news_results(data: Any) -> list[dict[str, Any]]:
                 seen_urls.add(url)
             merged.append(item)
     return merged
-
-
-def is_suspicious_quote_hijack(data: Any, *, query: str, country: str | None = None) -> str | None:
-    """Detect false instant stock-quote matches (e.g. NYSE `GOLD` Gold.com Inc on Indian gold queries)."""
-    if not isinstance(data, dict):
-        return None
-    quote = data.get("quote")
-    if not isinstance(quote, dict):
-        return None
-
-    symbol = str(quote.get("symbol") or "").upper()
-    name = str(quote.get("name") or "")
-    exchange = str(quote.get("exchange") or "").upper()
-    currency = str(quote.get("currency") or "").upper()
-    q_low = query.lower()
-
-    if symbol == "GOLD" and "gold.com" not in q_low and "nyse:gold" not in q_low:
-        return (
-            f"Instant quote hijacked by {name} ({exchange}:{symbol}, {currency} {quote.get('price')}, "
-            f"{quote.get('changePercent')}%) instead of spot/MCX gold or Indian gold ETFs/stocks."
-        )
-
-    if country and country.upper() == "IN" and currency == "USD" and exchange in {"NYSE", "NASDAQ"}:
-        if "us " not in q_low and "nyse" not in q_low and "nasdaq" not in q_low:
-            return (
-                f"Country was set to IN, but instant quote returned US equity {name} "
-                f"({exchange}:{symbol} in {currency})."
-            )
-    return None
 

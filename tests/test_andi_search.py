@@ -14,9 +14,7 @@ from clipagent.andi_search import (
     _extract_cost,
     _extract_warnings,
     get_andi_api_key,
-    is_suspicious_quote_hijack,
     merge_search_and_news_results,
-    normalize_financial_query,
 )
 
 
@@ -109,45 +107,32 @@ class AndiSearchClientTests(unittest.TestCase):
             key = get_andi_api_key()
             self.assertTrue(len(key) > 10)
 
-    def test_quote_hijack_and_news_merge_helpers(self) -> None:
+    def test_merge_search_and_news_deduplicates_by_url(self) -> None:
         sample = {
-            "quote": {
-                "symbol": "GOLD",
-                "name": "Gold.com Inc",
-                "exchange": "NYSE",
-                "currency": "USD",
-                "price": 38.72,
-                "changePercent": 7.14,
-            },
             "results": [{"link": "https://a.example/1", "title": "A"}],
             "news": [
                 {"link": "https://a.example/1", "title": "A dup"},
                 {"link": "https://b.example/2", "title": "B news-only"},
             ],
         }
-        hijack = is_suspicious_quote_hijack(sample, query="gold stokc kyo gira", country="IN")
-        self.assertIsNotNone(hijack)
-        self.assertIn("Gold.com Inc", hijack or "")
         merged = merge_search_and_news_results(sample)
         self.assertEqual([m["link"] for m in merged], ["https://a.example/1", "https://b.example/2"])
 
-    def test_normalize_financial_query_hinglish_and_typos(self) -> None:
-        self.assertEqual(
-            normalize_financial_query("nifty bank kyo gira", country="IN"),
-            "why did nifty bank fall recently India NSE",
-        )
-        self.assertEqual(
-            normalize_financial_query("gold stokc kyo gira", country="IN"),
-            "why did gold stock fall recently India MCX",
-        )
-        self.assertEqual(
-            normalize_financial_query("hdfc share aaj kyu badha", country="IN"),
-            "why did hdfc share rise today India NSE",
-        )
-        self.assertEqual(
-            normalize_financial_query("why did goldbees and mcx gold fall", country="IN"),
-            "why did goldbees and mcx gold fall",
-        )
+    def test_multilingual_queries_sent_verbatim_without_mangling(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=30.0):
+            seen_urls.append(req.full_url)
+            return _FakeHTTPResponse(json.dumps({"results": []}))
+
+        client = AndiSearchClient(api_key="ak-test")
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            client.search("सोने का भाव आज क्यों गिरा")
+            client.search("日経平均 なぜ下がった")
+
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn("q=%E0%A4%B8%E0%A5%8B", seen_urls[0])
+        self.assertIn("q=%E6%97%A5%E7%B5%8C", seen_urls[1])
 
 
 if __name__ == "__main__":
