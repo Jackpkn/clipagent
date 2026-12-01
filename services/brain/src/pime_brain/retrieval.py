@@ -372,52 +372,115 @@ class HybridRetriever:
                 pass
 
         # --------------------------------------------------------------------
-        # 8. Recent Unconsolidated Events (Immediate hot recall before System 2)
+        # 8. Recent Events (Hot recall across consolidated + unconsolidated)
         # --------------------------------------------------------------------
-        recent_event_candidates: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
-        for tier in ("local_only", "sanitized_cloud", "public"):
-            if tier not in allowed_tiers:
-                continue
+        browser_cue = bool(
+            re.search(
+                r"\b(?:brows\w*|history|website\w*|site\w*|tab\w*|chrome|search\w*|visited|article\w*|page\w*|url\w*)\b",
+                q_lower,
+            )
+        )
+        chat_cue = bool(
+            re.search(
+                r"\b(?:conversation\w*|chat\w*|talk\w*|discussed|asked|said|told|earlier|previous|last\s+time|past)\b",
+                q_lower,
+            )
+        )
+        temporal_meta_query = browser_cue or chat_cue or bool(
+            re.search(r"\b(?:recent\w*|today|yesterday|lately|what\s+was\s+i|what\s+did\s+i)\b", q_lower)
+        )
+
+        preferred_sources: list[str] | None = None
+        if browser_cue and not chat_cue:
+            preferred_sources = ["browser_visit", "browser_search"]
+        elif chat_cue and not browser_cue:
+            preferred_sources = ["tori_turn", "tori_prompt", "ai_chat", "mcp"]
+
+        all_recent: list[Any] = []
+        try:
+            all_recent = self.store.list_recent_events(
+                max_privacy_tier=req.max_privacy_tier,
+                sources=preferred_sources,
+                limit=200,
+            )
+        except Exception:
+            all_recent = []
+
+        if not all_recent and preferred_sources is not None:
             try:
-                pending_events = self.store.list_unconsolidated_events(tier, limit=200)
-            except Exception:
-                pending_events = []
-            for ev in pending_events:
-                if req.as_of is not None and not _dt_le(ev.timestamp, req.as_of):
-                    continue
-                combined = f"{ev.domain_or_app} {ev.title} {ev.content_text}".strip()
-                if not combined:
-                    continue
-                ev_tokens = _extract_meaningful_tokens(combined)
-                overlap = len(ev_tokens & meaningful_tokens) if meaningful_tokens else 0
-                if meaningful_tokens and overlap == 0:
-                    continue
-                snippet = (ev.content_text or ev.title or ev.domain_or_app or "").strip()
-                if len(snippet) > 280:
-                    snippet = snippet[:277].rstrip() + "..."
-                title = (ev.title or ev.domain_or_app or ev.source or "").strip()
-                if req.max_privacy_tier != "local_only":
-                    snippet = scrub_secrets(snippet)
-                    title = scrub_secrets(title)
-                source_boost = 1 if ev.source in {"tori", "browser", "clipboard"} else 0
-                score_key = (overlap, source_boost, ev.timestamp.timestamp())
-                recent_event_candidates.append(
-                    (
-                        score_key,
-                        {
-                            "id": str(ev.id),
-                            "source": ev.source,
-                            "event_type": ev.event_type,
-                            "privacy_tier": ev.privacy_tier,
-                            "timestamp": ev.timestamp.isoformat(),
-                            "title": title,
-                            "snippet": snippet,
-                        },
-                    )
+                all_recent = self.store.list_recent_events(
+                    max_privacy_tier=req.max_privacy_tier,
+                    limit=200,
                 )
+            except Exception:
+                all_recent = []
+
+        if not all_recent:
+            for tier in ("local_only", "sanitized_cloud", "public"):
+                if tier not in allowed_tiers:
+                    continue
+                try:
+                    all_recent.extend(self.store.list_unconsolidated_events(tier, limit=200))
+                except Exception:
+                    pass
+
+        high_signal_sources = {
+            "tori_turn",
+            "tori_prompt",
+            "browser_visit",
+            "browser_search",
+            "ai_chat",
+            "mcp",
+            "tori",
+            "browser",
+            "clipboard",
+        }
+        recent_event_candidates: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
+        fallback_recency_candidates: list[tuple[tuple[int, float], dict[str, Any]]] = []
+
+        for ev in all_recent:
+            if req.as_of is not None and not _dt_le(ev.timestamp, req.as_of):
+                continue
+            combined = f"{ev.domain_or_app} {ev.title} {ev.content_text}".strip()
+            if not combined:
+                continue
+            ev_tokens = _extract_meaningful_tokens(combined)
+            overlap = len(ev_tokens & meaningful_tokens) if meaningful_tokens else 0
+            snippet = (ev.content_text or ev.title or ev.domain_or_app or "").strip()
+            if len(snippet) > 280:
+                snippet = snippet[:277].rstrip() + "..."
+            title = (ev.title or ev.domain_or_app or ev.source or "").strip()
+            if req.max_privacy_tier != "local_only":
+                snippet = scrub_secrets(snippet)
+                title = scrub_secrets(title)
+            source_boost = 1 if ev.source in high_signal_sources else 0
+            record_dict = {
+                "id": str(ev.id),
+                "source": ev.source,
+                "event_type": ev.event_type,
+                "domain_or_app": ev.domain_or_app,
+                "privacy_tier": ev.privacy_tier,
+                "timestamp": ev.timestamp.isoformat(),
+                "title": title,
+                "snippet": snippet,
+            }
+            if not meaningful_tokens or overlap > 0:
+                recent_event_candidates.append(((overlap, source_boost, ev.timestamp.timestamp()), record_dict))
+            elif temporal_meta_query:
+                fallback_recency_candidates.append(((source_boost, ev.timestamp.timestamp()), record_dict))
 
         recent_event_candidates.sort(key=lambda item: item[0], reverse=True)
         recent_events = [item[1] for item in recent_event_candidates[: min(req.top_k, 5)]]
+        if len(recent_events) < min(req.top_k, 5) and fallback_recency_candidates:
+            seen_ids = {item["id"] for item in recent_events}
+            fallback_recency_candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, item in fallback_recency_candidates:
+                if item["id"] in seen_ids:
+                    continue
+                recent_events.append(item)
+                seen_ids.add(item["id"])
+                if len(recent_events) >= min(req.top_k, 5):
+                    break
 
         return RetrieveResponse(
             query=req.query,
