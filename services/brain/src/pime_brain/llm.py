@@ -424,6 +424,22 @@ class ModelGateway:
         scrubbed_system = scrub_secrets(system)
 
         if self.cloud_api_key:
+            if self._should_use_vertex_express():
+                if self._has_vertex_adc():
+                    try:
+                        return self._call_vertex_adc(
+                            prompt=scrubbed_prompt,
+                            system=scrubbed_system,
+                            json_mode=json_mode,
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code not in {401, 403}:
+                            raise
+                return self._call_vertex_express(
+                    prompt=scrubbed_prompt,
+                    system=scrubbed_system,
+                    json_mode=json_mode,
+                )
             return self._call_gemini(
                 prompt=scrubbed_prompt,
                 system=scrubbed_system,
@@ -597,6 +613,41 @@ class ModelGateway:
                 if attempt == 1:
                     raise
         raise AssertionError("unreachable")
+
+    def _should_use_vertex_express(self) -> bool:
+        """Detects Vertex AI Express API keys (AQ.* prefix or GOOGLE_GENAI_USE_VERTEXAI=true)."""
+        key = (self.cloud_api_key or "").strip()
+        if not key:
+            return False
+        if key.startswith("AQ."):
+            return True
+        return os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in {"1", "true", "yes"}
+
+    def _call_vertex_express(
+        self,
+        prompt: str,
+        system: str = "",
+        json_mode: bool = False,
+    ) -> str:
+        """Dispatches generateContent via Vertex AI Express endpoint using a Vertex API key."""
+        model = urllib.parse.quote(self.cloud_model, safe="")
+        url = (
+            f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/"
+            f"{model}:generateContent"
+        )
+        body = _build_gemini_request_body(
+            prompt=prompt,
+            system=system,
+            json_mode=json_mode,
+            cloud_model=self.cloud_model,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.cloud_api_key or "",
+        }
+        resp = self._post_cloud_with_retry(url, json_body=body, headers=headers)
+        resp.raise_for_status()
+        return _extract_gemini_text(resp.json())
 
     def _call_gemini(
         self,
