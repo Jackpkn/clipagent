@@ -43,20 +43,19 @@ export function HeroSection() {
             <span>Download for Mac</span>
           </a>
           <span className="text-xs text-ink-muted">
-            Free &amp; open source · macOS 14+ · Works with Vertex, Gemini, or local Ollama
+            Free &amp; open source · macOS 14+ · Cloud or 100% local Ollama
           </span>
         </div>
 
-        {/* Framed Midnight Swirl macOS showcase (swaps cleanly to /demos/hero.mp4 once recorded) */}
+        {/* Luminous Daylight Sky Swirl Stage with Prominent 3D Owl & Frosted Glass HUD */}
         <FeatureStage
           videoSrc={DEMO_VIDEOS.hero}
           shader="midnight-swirl"
           className="mt-12 w-full sm:mt-14"
         >
-          <div className="flex min-h-[380px] flex-col items-center justify-between px-5 pt-0 pb-10 sm:min-h-[455px] sm:px-10">
-            {/* Floating macOS Notch / Dynamic Capsule */}
-            <div className="w-full max-w-md rounded-b-[26px] border-x border-b border-white/15 bg-[#080c17]/92 px-5 pt-4 pb-5 text-left text-white shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-2xl">
-              <div className="flex items-center justify-between gap-3">
+          <div className="flex min-h-[390px] flex-col items-center justify-between px-5 pt-6 pb-9 sm:min-h-[460px] sm:px-10">
+            <div className="w-full max-w-lg rounded-[26px] border border-white/80 bg-white/92 p-5 text-left text-ink shadow-[0_24px_64px_-16px_rgba(15,23,42,0.24)] backdrop-blur-2xl sm:p-6">
+              <div className="flex items-center justify-between gap-4">
                 <button
                   type="button"
                   onClick={() =>
@@ -65,44 +64,43 @@ export function HeroSection() {
                     )
                   }
                   aria-label="Interact with Tori owl"
-                  className="flex items-center gap-3 text-left cursor-pointer"
+                  className="flex items-center gap-3.5 text-left cursor-pointer"
                 >
-                  <OwlMascot mood={owlMood} size={56} className="shrink-0" />
+                  <OwlMascot mood={owlMood} size={82} className="shrink-0" />
                   <div>
-                    <div className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-amber-300">
+                    <div className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 text-[11px] font-medium text-blue-700">
                       <MousePointer2 className="size-3" />
                       <span>Pointer · Chrome</span>
                     </div>
-                    <p className="mt-0.5 text-sm font-medium text-white/95">
-                      “Can you find his LinkedIn &amp; draft an intro?”
+                    <p className="mt-1.5 text-sm font-semibold text-ink sm:text-base">
+                      “Find his LinkedIn &amp; draft an intro”
                     </p>
                   </div>
                 </button>
 
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-sky-300">
-                  <Mic className="size-3.5" />
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-blue-600/10 text-blue-700">
+                  <Mic className="size-4" />
                 </span>
               </div>
 
-              <div className="mt-4 rounded-2xl border border-white/10 bg-white/[0.06] px-3.5 py-3 text-xs leading-relaxed text-white/80">
-                <div className="mb-1 inline-flex items-center gap-1.5 font-mono text-[10px] text-emerald-300">
-                  <Sparkles className="size-3" />
-                  <span>Read cursor · Pulled saved bio · Gmail draft ready</span>
+              <div className="mt-4 rounded-2xl border border-black/[0.06] bg-lifted/90 px-4 py-3.5 text-xs leading-relaxed text-ink-secondary sm:text-sm">
+                <div className="mb-1 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
+                  <Sparkles className="size-3.5" />
+                  <span>Read cursor · Used your saved bio · Gmail draft ready</span>
                 </div>
                 <p>
-                  Found <strong className="text-white">linkedin.com/in/alexrivera</strong> and
+                  Found <strong className="text-ink">linkedin.com/in/alexrivera</strong> and
                   opened a Gmail intro tailored from your local memory.
                 </p>
               </div>
             </div>
 
-            {/* Subtle bottom desktop cue */}
-            <div className="mt-10 flex flex-wrap items-center justify-center gap-2.5 text-xs text-white/80">
-              {["Point & Ask", "Hold Fn · Voice & Dictation", "Spotlight Files", "Personal Memory"].map(
+            <div className="mt-8 flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-ink">
+              {["Point & Ask", "Hold Fn · Voice & Dictation", "Copy PDF & Snip", "Local Memory"].map(
                 (item) => (
                   <span
                     key={item}
-                    className="rounded-full border border-white/15 bg-black/35 px-3.5 py-1.5 backdrop-blur-md"
+                    className="rounded-full border border-white/75 bg-white/82 px-3.5 py-1.5 shadow-xs backdrop-blur-md"
                   >
                     {item}
                   </span>

@@ -8,8 +8,8 @@ export default function manifest(): MetadataRoute.Manifest {
       "Native macOS floating 3D owl AI companion with copy-to-ask PDF and URL Q&A, streaming Markdown, and safe shell actions.",
     start_url: "/",
     display: "standalone",
-    background_color: "#060913",
-    theme_color: "#060913",
+    background_color: "#ffffff",
+    theme_color: "#ffffff",
     icons: [
       {
         src: "/icon.svg",

@@ -32,9 +32,9 @@ export function FloatingOwl() {
   return (
     <div className="fixed right-5 bottom-5 z-40 hidden flex-col items-end gap-2.5 sm:flex">
       {open ? (
-        <div className="w-60 rounded-2xl border border-black/10 bg-[#0a0f1d]/94 p-3.5 text-white shadow-[0_24px_60px_-15px_rgba(0,0,0,0.55)] backdrop-blur-2xl">
-          <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
-            <span className="text-xs font-semibold text-white">
+        <div className="w-60 rounded-2xl border border-black/10 bg-white/95 p-3.5 text-ink shadow-[0_24px_60px_-15px_rgba(15,23,42,0.2)] backdrop-blur-2xl">
+          <div className="flex items-center justify-between border-b border-hairline pb-2.5">
+            <span className="text-xs font-semibold text-ink">
               Tori floats over any app
             </span>
             <button
@@ -43,7 +43,7 @@ export function FloatingOwl() {
                 setOpen(false);
                 setHidden(true);
               }}
-              className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-white/75 transition-colors hover:bg-white/20 hover:text-white cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-full bg-lifted px-2 py-0.5 text-[10px] font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
             >
               <EyeOff className="size-2.5" />
               <span>Hide</span>
@@ -56,9 +56,9 @@ export function FloatingOwl() {
                 key={href}
                 href={href}
                 onClick={() => setOpen(false)}
-                className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+                className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-lifted hover:text-ink"
               >
-                <Icon className="size-3.5 text-amber-300" />
+                <Icon className="size-3.5 text-blue-600" />
                 <span>{label}</span>
               </a>
             ))}

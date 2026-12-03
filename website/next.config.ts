@@ -17,6 +17,13 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
+        source: "/owl/:path*.png",
+        headers: [
+          { key: "Content-Type", value: "image/png" },
+          { key: "Cache-Control", value: "public, max-age=31536000, immutable" },
+        ],
+      },
+      {
         source: "/(.*)",
         headers: securityHeaders,
       },

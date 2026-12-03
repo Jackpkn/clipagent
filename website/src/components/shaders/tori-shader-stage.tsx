@@ -2,8 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Swirl } from "@paper-design/shaders-react";
-// Alternative Paper Shaders kept commented out for easy swapping later:
-// import { GodRays, GrainGradient, NeuroNoise } from "@paper-design/shaders-react";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { cn } from "@/lib/utils";
 
@@ -11,10 +9,6 @@ export type ToriShaderVariant =
   | "midnight-swirl"
   | "download-swirl"
   | "footer-swirl";
-// Commented-out alternative variants:
-// | "twilight-rays"
-// | "neural-night"
-// | "moonlit-grain"
 
 export interface ToriShaderStageProps {
   variant: ToriShaderVariant;
@@ -25,18 +19,18 @@ export interface ToriShaderStageProps {
 
 const FALLBACKS: Record<ToriShaderVariant, string> = {
   "midnight-swirl":
-    "radial-gradient(circle at 50% 35%, rgba(59, 130, 246, 0.36), rgba(129, 140, 248, 0.18) 50%, #060913 85%)",
+    "linear-gradient(135deg, #1d4ed8 0%, #3b82f6 42%, #93c5fd 78%, #eff6ff 100%)",
   "download-swirl":
-    "radial-gradient(ellipse 80% 70% at 50% 50%, rgba(79, 134, 247, 0.24), #090e1c 80%)",
+    "linear-gradient(135deg, #2563eb 0%, #60a5fa 48%, #c7d2fe 82%, #fef3c7 100%)",
   "footer-swirl":
-    "radial-gradient(ellipse 90% 65% at 50% 100%, rgba(59, 130, 246, 0.34), rgba(99, 102, 241, 0.18) 48%, #060913 85%)",
+    "linear-gradient(180deg, #eff6ff 0%, #dbeafe 55%, #bfdbfe 100%)",
 };
 
 const FULL_SIZE_STYLE = { width: "100%", height: "100%" } as const;
 
 /**
- * Nocturnal Midnight Swirl Paper Shaders wrapper for Tori.
- * Mount inside an `isolate` container at `z-0` with foreground content at `z-10`.
+ * Luminous Daylight Sky Paper Shaders wrapper for Tori.
+ * Renders a vibrant sky-blue / cloud-white swirl with zero dark/black fallbacks.
  */
 export function ToriShaderStage({
   variant,
@@ -51,15 +45,11 @@ export function ToriShaderStage({
   useEffect(() => {
     const node = containerRef.current;
     if (!node) return;
-
     const observer = new IntersectionObserver(
-      (entries) => {
-        setIsVisible(Boolean(entries[0]?.isIntersecting));
-      },
+      (entries) => setIsVisible(Boolean(entries[0]?.isIntersecting)),
       { rootMargin: "160px 0px", threshold: 0.01 }
     );
     observer.observe(node);
-
     return () => observer.disconnect();
   }, []);
 
@@ -77,17 +67,17 @@ export function ToriShaderStage({
     >
       {variant === "midnight-swirl" ? (
         <Swirl
-          colorBack="#060913"
-          colors={["#1d4ed8", "#4f86f7", "#6366f1", "#f5b841"]}
+          colorBack="#dbeafe"
+          colors={["#1d4ed8", "#3b82f6", "#7dd3fc", "#f8fafc"]}
           bandCount={4}
-          twist={0.55}
+          twist={0.48}
           center={0.18}
-          proportion={0.5}
-          softness={0.85}
-          noise={0.22}
-          noiseFrequency={0.35}
-          scale={1.18}
-          speed={active ? (speed ?? 0.34) : 0}
+          proportion={0.52}
+          softness={0.88}
+          noise={0.16}
+          noiseFrequency={0.32}
+          scale={1.15}
+          speed={active ? (speed ?? 0.3) : 0}
           maxPixelCount={1440 * 900}
           style={FULL_SIZE_STYLE}
         />
@@ -95,17 +85,17 @@ export function ToriShaderStage({
 
       {variant === "download-swirl" ? (
         <Swirl
-          colorBack="#080d1a"
-          colors={["#172554", "#1d4ed8", "#4f86f7", "#f5b841"]}
+          colorBack="#eff6ff"
+          colors={["#2563eb", "#60a5fa", "#a5b4fc", "#fde68a"]}
           bandCount={3}
-          twist={0.42}
-          center={0.25}
-          proportion={0.46}
+          twist={0.38}
+          center={0.22}
+          proportion={0.48}
           softness={0.9}
-          noise={0.18}
-          noiseFrequency={0.3}
-          scale={1.35}
-          speed={active ? (speed ?? 0.22) : 0}
+          noise={0.14}
+          noiseFrequency={0.28}
+          scale={1.25}
+          speed={active ? (speed ?? 0.24) : 0}
           maxPixelCount={1440 * 900}
           style={FULL_SIZE_STYLE}
         />
@@ -113,72 +103,21 @@ export function ToriShaderStage({
 
       {variant === "footer-swirl" ? (
         <Swirl
-          colorBack="#060913"
-          colors={["#1e3a8a", "#4f86f7", "#6366f1", "#f5b841"]}
-          bandCount={4}
-          twist={0.48}
-          center={0.22}
-          proportion={0.48}
-          softness={0.88}
-          noise={0.2}
-          noiseFrequency={0.32}
-          offsetY={0.45}
+          colorBack="#f8fafc"
+          colors={["#60a5fa", "#93c5fd", "#c7d2fe", "#fef3c7"]}
+          bandCount={3}
+          twist={0.35}
+          center={0.25}
+          proportion={0.5}
+          softness={0.92}
+          noise={0.12}
+          noiseFrequency={0.25}
           scale={1.3}
-          speed={active ? (speed ?? 0.24) : 0}
+          speed={active ? (speed ?? 0.2) : 0}
           maxPixelCount={1440 * 900}
           style={FULL_SIZE_STYLE}
         />
       ) : null}
-
-      {/* Commented-out alternative shader presets:
-      {variant === "twilight-rays" ? (
-        <GodRays
-          colorBack="#060913"
-          colorBloom="#4f86f7"
-          colors={["#4f86f7", "#818cf8", "#f5b841"]}
-          density={0.46}
-          spotty={0.32}
-          midSize={0.34}
-          midIntensity={0.48}
-          intensity={0.72}
-          bloom={0.5}
-          offsetY={-0.38}
-          scale={1.15}
-          speed={active ? (speed ?? 0.36) : 0}
-          maxPixelCount={1440 * 900}
-          style={FULL_SIZE_STYLE}
-        />
-      ) : null}
-
-      {variant === "neural-night" ? (
-        <NeuroNoise
-          colorFront="#f6efe4"
-          colorMid="#4f86f7"
-          colorBack="#060913"
-          brightness={0.14}
-          contrast={0.28}
-          scale={1.1}
-          speed={active ? (speed ?? 0.42) : 0}
-          maxPixelCount={1440 * 900}
-          style={FULL_SIZE_STYLE}
-        />
-      ) : null}
-
-      {variant === "moonlit-grain" ? (
-        <GrainGradient
-          colorBack="#060913"
-          colors={["#1e3a8a", "#4f86f7", "#f5b841", "#0c1222"]}
-          shape="blob"
-          softness={0.76}
-          intensity={0.48}
-          noise={0.32}
-          scale={1.15}
-          speed={active ? (speed ?? 0.32) : 0}
-          maxPixelCount={1440 * 900}
-          style={FULL_SIZE_STYLE}
-        />
-      ) : null}
-      */}
     </div>
   );
 }

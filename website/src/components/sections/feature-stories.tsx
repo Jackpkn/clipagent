@@ -216,25 +216,25 @@ export function FeatureStories() {
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-black/10 bg-[#0b1020] p-5 text-white shadow-xl md:col-span-6">
-                <div className="text-xs font-medium text-amber-300">
+              <div className="rounded-2xl border border-blue-200/70 bg-gradient-to-br from-blue-50/90 via-white to-sky-50/80 p-5 text-ink shadow-sm md:col-span-6">
+                <div className="text-xs font-semibold text-blue-700">
                   Hold Fn · Point &amp; Ask
                 </div>
-                <p className="mt-2 text-base font-medium text-white">
+                <p className="mt-2 text-base font-semibold text-ink">
                   {activePoint.ask}
                 </p>
                 <div className="mt-3.5 space-y-1.5">
                   {activePoint.steps.map((s) => (
                     <div
                       key={s}
-                      className="flex items-center gap-2 text-xs text-emerald-300"
+                      className="flex items-center gap-2 text-xs font-medium text-emerald-700"
                     >
                       <Check className="size-3.5 shrink-0" />
                       <span>{s}</span>
                     </div>
                   ))}
                 </div>
-                <div className="mt-4 rounded-xl border border-white/10 bg-white/[0.07] p-3.5 text-xs leading-relaxed text-white/85">
+                <div className="mt-4 rounded-xl border border-black/[0.06] bg-white p-3.5 text-xs leading-relaxed text-ink-secondary shadow-2xs">
                   {activePoint.reply}
                 </div>
               </div>
@@ -359,29 +359,29 @@ export function FeatureStories() {
             className="text-left"
           >
             <div className="flex min-h-[300px] items-center justify-center p-6 sm:p-12">
-              <div className="w-full max-w-xl rounded-2xl border border-white/15 bg-[#090e1c]/92 p-6 text-white shadow-2xl backdrop-blur-xl">
+              <div className="w-full max-w-xl rounded-2xl border border-white/80 bg-white/94 p-6 text-ink shadow-[0_24px_64px_-16px_rgba(15,23,42,0.22)] backdrop-blur-2xl">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-2 text-xs font-medium text-amber-300">
+                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-blue-700">
                     <ActionIcon className="size-3.5" />
                     <span>{activeAction.badge}</span>
                   </span>
                   {actionId === "email" ? (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-white/80">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-lifted px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary">
                       <Paperclip className="size-3" />
                       Launch_Deck.pdf
                     </span>
                   ) : null}
                 </div>
 
-                <p className="mt-3 text-lg font-medium text-white">
+                <p className="mt-3 text-lg font-semibold text-ink">
                   {activeAction.prompt}
                 </p>
 
-                <div className="mt-4 rounded-xl border border-white/10 bg-white/[0.07] p-4">
-                  <div className="text-xs font-semibold text-emerald-300">
+                <div className="mt-4 rounded-xl border border-black/[0.06] bg-lifted/85 p-4">
+                  <div className="text-xs font-semibold text-emerald-700">
                     {activeAction.detailTitle}
                   </div>
-                  <p className="mt-1.5 text-sm leading-relaxed text-white/80">
+                  <p className="mt-1.5 text-sm leading-relaxed text-ink-secondary">
                     {activeAction.detailBody}
                   </p>
 
@@ -392,16 +392,16 @@ export function FeatureStories() {
                           <button
                             type="button"
                             onClick={() => setShellState("allowed")}
-                            className="rounded-full bg-white px-3.5 py-1 text-xs font-semibold text-black transition-transform hover:scale-105 cursor-pointer"
+                            className="rounded-full bg-ink px-3.5 py-1 text-xs font-semibold text-white transition-transform hover:scale-105 cursor-pointer"
                           >
                             Allow
                           </button>
-                          <span className="rounded-full border border-white/15 px-3.5 py-1 text-xs text-white/65">
+                          <span className="rounded-full border border-hairline bg-white px-3.5 py-1 text-xs text-ink-secondary">
                             Cancel
                           </span>
                         </>
                       ) : (
-                        <span className="inline-flex items-center gap-1.5 text-xs text-emerald-300">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
                           <Check className="size-3.5" />
                           Port 3000 is free now.
                         </span>

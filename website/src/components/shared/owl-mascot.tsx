@@ -1,25 +1,24 @@
 "use client";
 
-import Image from "next/image";
 import { cn } from "@/lib/utils";
 
 export type OwlMood = "idle" | "typing" | "thinking" | "done";
 
 const MOOD_ASSET: Record<OwlMood, { src: string; alt: string }> = {
   idle: {
-    src: "/owl/companion.apng",
+    src: "/owl/companion.png",
     alt: "Tori 3D owl companion hovering in idle state",
   },
   typing: {
-    src: "/owl/companion_typing.apng",
+    src: "/owl/companion_typing.png",
     alt: "Tori 3D owl leaning in and tracking typed words",
   },
   thinking: {
-    src: "/owl/companion_thinking.apng",
-    alt: "Tori 3D owl thinking while streaming an answer",
+    src: "/owl/companion_thinking.png",
+    alt: "Tori 3D owl thinking while responding",
   },
   done: {
-    src: "/owl/companion_done.apng",
+    src: "/owl/companion_done.png",
     alt: "Tori 3D owl smiling after completing an action",
   },
 };
@@ -32,8 +31,8 @@ export interface OwlMascotProps {
 }
 
 /**
- * Renders Tori's real animated 3D owl APNG assets with unoptimized delivery
- * so all native APNG animation frames play smoothly across modern browsers.
+ * Renders Tori's animated 3D owl assets (.png APNG) via native <img> so every
+ * frame plays reliably across Vercel CDN and all browsers with nosniff enabled.
  */
 export function OwlMascot({
   mood = "idle",
@@ -55,21 +54,21 @@ export function OwlMascot({
       <div
         aria-hidden="true"
         className={cn(
-          "pointer-events-none absolute inset-4 rounded-full blur-2xl transition-colors duration-500",
-          mood === "thinking" && "bg-sapphire/35",
-          mood === "done" && "bg-amber-beak/30",
-          (mood === "idle" || mood === "typing") && "bg-sapphire/25"
+          "pointer-events-none absolute inset-2 rounded-full blur-xl transition-colors duration-500",
+          mood === "thinking" && "bg-sky-400/25",
+          mood === "done" && "bg-amber-400/25",
+          (mood === "idle" || mood === "typing") && "bg-blue-400/18"
         )}
       />
-      <Image
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
         key={asset.src}
         src={asset.src}
         alt={asset.alt}
         width={size}
         height={size}
-        unoptimized
-        priority={mood === "idle"}
-        className="relative z-10 h-full w-full object-contain drop-shadow-[0_18px_36px_rgba(6,9,19,0.75)]"
+        decoding="async"
+        className="relative z-10 h-full w-full object-contain drop-shadow-[0_12px_24px_rgba(30,64,175,0.18)]"
       />
     </div>
   );

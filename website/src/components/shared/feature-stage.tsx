@@ -23,21 +23,21 @@ export function FeatureStage({
   return (
     <div
       className={cn(
-        "relative isolate overflow-hidden rounded-[28px] border border-hairline shadow-[0_30px_90px_-36px_rgba(10,14,28,0.22)]",
-        shader ? "bg-[#060913]" : "bg-lifted",
+        "relative isolate overflow-hidden rounded-[28px] border border-black/[0.08] shadow-[0_30px_90px_-36px_rgba(30,64,175,0.18)]",
+        shader ? "bg-[#dbeafe]" : "bg-lifted",
         className
       )}
     >
       {shader ? (
         <div className="pointer-events-none absolute inset-0 z-0">
           <ToriShaderStage variant={shader} className="h-full w-full" />
-          <div className="absolute inset-0 bg-[radial-gradient(ellipse_78%_68%_at_50%_46%,rgba(6,9,19,0.28)_0%,rgba(6,9,19,0.58)_100%)]" />
+          <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_70%_at_50%_40%,rgba(255,255,255,0.16)_0%,rgba(255,255,255,0.04)_100%)]" />
         </div>
       ) : null}
 
       {badge ? (
-        <div className="pointer-events-none absolute top-4 left-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-3 py-1 font-mono text-[11px] text-white/90 backdrop-blur-md">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+        <div className="pointer-events-none absolute top-4 left-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/70 bg-white/85 px-3 py-1 font-mono text-[11px] text-ink backdrop-blur-md">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
           <span>{badge}</span>
         </div>
       ) : null}
