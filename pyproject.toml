@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tori"
-version = "1.4.0"
-description = "Tori — Floating macOS 3D Owl AI Companion (Copy-to-Ask, Streaming Markdown Reader, Agentic Shell & Semantic Gmail)"
+version = "1.5.0"
+description = "Tori — Floating macOS 3D Owl AI Companion (Point & Ask, Hold-Fn Voice/Dictation, Local Memory & App Actions)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

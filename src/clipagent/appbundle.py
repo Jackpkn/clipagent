@@ -7,6 +7,8 @@ import struct
 import subprocess
 import tempfile
 
+from clipagent import __version__
+
 
 def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -269,8 +271,8 @@ def build_companion_app_bundle(
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "Tori",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.4.0",
-        "CFBundleVersion": "14",
+        "CFBundleShortVersionString": __version__,
+        "CFBundleVersion": "15",
         "LSMinimumSystemVersion": "14.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
@@ -302,7 +304,7 @@ def build_companion_dmg(
 ) -> Path:
     root = project_root()
     src_app = (app_bundle or build_companion_app_bundle()).expanduser().resolve()
-    out_dmg = (dmg_path or (root / "dist" / "Tori-1.4.0.dmg")).expanduser()
+    out_dmg = (dmg_path or (root / "dist" / f"Tori-{__version__}.dmg")).expanduser()
     out_dmg.parent.mkdir(parents=True, exist_ok=True)
     out_dmg.unlink(missing_ok=True)
 

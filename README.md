@@ -1,25 +1,28 @@
 # Tori
 
-A macOS floating AI assistant built with SwiftUI, AppKit, and Python. It answers questions from copied text, screenshots, Finder files, or direct prompts using Vertex AI, a Gemini API key, or local Ollama models.
+A local-first macOS floating 3D owl AI assistant built with SwiftUI, AppKit, and Python. Point anywhere on screen, hold `Fn` to speak or dictate into any app, search local files via Spotlight, remember past conversations and browsing privately, and act across Gmail, Notes, Messages, Calendar, Reminders, and Terminal using Vertex AI, a Gemini API key, or offline local Ollama.
 
 ## Install
 
-Download [Tori-1.4.0.dmg](https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.4.0.dmg), move `Tori.app` into `Applications`, open it, and pick your backend in **AI Model & API Key…** from the menu bar icon.
+Download [Tori-1.5.0.dmg](https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.5.0.dmg), move `Tori.app` into `Applications`, open it, and pick your backend in **AI Model & API Key…** from the menu bar icon.
+
+Website: https://tori-phi.vercel.app/
 
 To build from source (macOS 14+ on Apple Silicon, Xcode Command Line Tools, Python 3.11+):
 
 ```bash
 ./bin/tori install      # build Tori.app, install to /Applications, enable launch at login
 ./bin/tori build-app    # build ./Tori.app locally
-./bin/tori package-dmg  # build dist/Tori-1.4.0.dmg
+./bin/tori package-dmg  # build dist/Tori-1.5.0.dmg
 ```
 
 ## Usage
 
-- Press `Option+Space` (or click the floating owl / menu bar icon) to ask a question, or `Option+Shift+Space` to capture a screen region.
-- Copy text, a public URL, or a file/PDF in Finder and ask about it. Credential files (`.env`, private keys) and password managers (1Password, Bitwarden, Keychain Access, Passwords) are skipped automatically.
-- Streams Markdown responses and keeps a 5-turn follow-up thread while the reader window is open.
-- Runs safe read-only shell commands and asks for confirmation before mutating commands. Supports Gmail drafts, Apple Reminders, Calendar events, and `undo`.
+- **Point & Speak (`Hold Fn`):** Hover your cursor over any name, link, chart, or error, hold `Fn`, and speak — Tori reads the element under your cursor without copying or dragging.
+- **Dictate Anywhere (`Hold Fn + Shift`):** Speak naturally and release to paste clean text straight into Slack, Mail, Docs, or VS Code without stealing focus.
+- **Ask or Snip (`Option+Space` / `Option+Shift+Space`):** Open the frosted capsule, search Mac files via Spotlight, recall Chrome history & past chats, or snip any screen region.
+- **Copy Anything (`⌘C`):** Copy text, a public URL, or a Finder PDF/file and ask about it. Password managers (1Password, Bitwarden, Keychain, Passwords) and `.env`/SSH keys are blocked automatically.
+- **Safe Actions & Online Learning:** Creates/edits local files with backups, drafts Gmail (with attachment finder), Apple Notes, Messages, Reminders, Calendar events, runs safe read-only shell commands with 1-click confirmation for mutating commands, and permanently learns rules when you say *"remember this"* or correct it.
 
 ## CLI
 

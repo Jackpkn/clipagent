@@ -11,13 +11,13 @@ export interface ModelBackendOption {
   detail: string;
 }
 
-export const TORI_VERSION = "v1.4.0";
+export const TORI_VERSION = "v1.5.0";
 
 export const TORI_LINKS = {
   github: "https://github.com/Jackpkn/clipagent",
   dmgDownload:
-    "https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.4.0.dmg",
-  releaseTag: "https://github.com/Jackpkn/clipagent/releases/tag/v1.4.0",
+    "https://github.com/Jackpkn/clipagent/releases/latest/download/Tori-1.5.0.dmg",
+  releaseTag: "https://github.com/Jackpkn/clipagent/releases/tag/v1.5.0",
   issues: "https://github.com/Jackpkn/clipagent/issues",
 } as const;
 
