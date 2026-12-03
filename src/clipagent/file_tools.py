@@ -7,10 +7,12 @@ and saves lightweight undo backups before overwriting/editing existing files.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any
+import subprocess
+from typing import Any, Callable
 
 from clipagent.settings import default_state_dir
 
@@ -255,3 +257,87 @@ def tool_edit_file(
         "replacements": occurrences,
         "backup_path": backup_path,
     }
+
+
+def tool_find_files(
+    query: str,
+    *,
+    directory: str = "",
+    limit: int = 12,
+    default_base: Path | None = None,
+    runner: Callable[[list[str]], tuple[int, str]] | None = None,
+) -> dict[str, Any]:
+    """Find local files/docs/PDFs across macOS via Spotlight (`mdfind`) with shallow filename fallback."""
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return {"ok": False, "error": "query is required"}
+    max_items = max(1, min(int(limit), 30))
+
+    if directory.strip():
+        root = resolve_user_path(directory, default_base=default_base)
+        denial = is_sensitive_or_system_path(root)
+        if denial:
+            return {"ok": False, "error": denial}
+        roots = [root] if root.is_dir() else []
+    else:
+        home = Path.home()
+        cand = [home / "Documents", home / "Downloads", home / "Desktop"]
+        if default_base is not None:
+            cand.insert(0, default_base.resolve())
+        roots = [r for r in dict.fromkeys(cand) if r.is_dir()]
+
+    found: dict[Path, float] = {}
+    only_args = [arg for r in roots for arg in ("-onlyin", str(r))]
+    if runner is not None or Path("/usr/bin/mdfind").is_file():
+        cmd = ["/usr/bin/mdfind", *only_args, clean_q]
+        try:
+            if runner is not None:
+                rc, out = runner(cmd)
+            else:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
+                rc, out = proc.returncode, proc.stdout or ""
+            if rc == 0:
+                for line in out.splitlines():
+                    p = Path(line.strip())
+                    if p.is_file() and not is_sensitive_or_system_path(p):
+                        try:
+                            found[p.resolve()] = p.stat().st_mtime
+                        except OSError:
+                            continue
+        except Exception:
+            pass
+
+    if len(found) < max_items:
+        tokens = [t for t in re.split(r"[\s\-_.,/]+", clean_q.lower()) if len(t) >= 2]
+        for r in roots:
+            r_str = str(r)
+            for dirpath, dirnames, filenames in os.walk(r_str):
+                depth = 0 if dirpath == r_str else os.path.relpath(dirpath, r_str).count(os.sep) + 1
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in _SKIP_LIST_DIRS and depth < 4]
+                for fn in filenames:
+                    if fn.startswith("."):
+                        continue
+                    low = fn.lower()
+                    if tokens and not all(t in low for t in tokens):
+                        continue
+                    p = Path(dirpath) / fn
+                    if is_sensitive_or_system_path(p):
+                        continue
+                    try:
+                        rp = p.resolve()
+                        if rp not in found:
+                            found[rp] = rp.stat().st_mtime
+                    except OSError:
+                        continue
+
+    ranked = sorted(found.items(), key=lambda kv: kv[1], reverse=True)[:max_items]
+    files = [
+        {
+            "name": p.name,
+            "path": str(p),
+            "size_bytes": p.stat().st_size if p.is_file() else 0,
+            "modified": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+        }
+        for p, mtime in ranked
+    ]
+    return {"ok": True, "query": clean_q, "count": len(files), "files": files}

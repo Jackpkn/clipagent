@@ -11,7 +11,9 @@ from unittest.mock import patch
 from clipagent.actions import ActionExecutor
 from clipagent.agent_loop import ToriAgentLoop
 from clipagent.chrome_history import _dt_to_chrome_time, read_chrome_history, sanitize_browser_url
-from clipagent.file_tools import tool_edit_file, tool_list_files, tool_read_file, tool_write_file
+from clipagent.context import format_cursor_context
+from clipagent.file_tools import tool_edit_file, tool_find_files, tool_list_files, tool_read_file, tool_write_file
+from clipagent.integrations import build_apple_note_script, build_imessage_url
 from clipagent.local_memory import LocalMemoryStore
 from clipagent.memory_client import MemoryClient
 
@@ -121,6 +123,25 @@ class LocalMemoryAndFileToolsTests(unittest.TestCase):
             self.assertFalse(blocked_env["ok"])
             blocked_etc = tool_read_file("/etc/hosts", default_base=base)
             self.assertFalse(blocked_etc["ok"])
+
+            # Spotlight find_files + secret exclusion + cursor context formatting + Notes/Messages helpers
+            (base / "2025_tax_return.pdf").write_text("tax", encoding="utf-8")
+            (base / ".env").write_text("SECRET=1", encoding="utf-8")
+            found = tool_find_files(
+                "tax return",
+                directory=str(base),
+                runner=lambda cmd: (0, f"{base / '2025_tax_return.pdf'}\n{base / '.env'}\n"),
+            )
+            self.assertTrue(found["ok"])
+            self.assertEqual([f["name"] for f in found["files"]], ["2025_tax_return.pdf"])
+
+            ctx_txt = format_cursor_context(
+                {"app": "Google Chrome", "window_title": "X", "role": "AXLink", "element_text": "Alex Rivera"}
+            )
+            self.assertIn("Alex Rivera", ctx_txt)
+            self.assertEqual(format_cursor_context({"blocked": True, "app": "1Password"}), "")
+            self.assertIn('tell application "Notes"', build_apple_note_script(title="Tax", body="Done"))
+            self.assertIn("sms:Mom", build_imessage_url(recipient="Mom", body="On my way"))
 
 
 class NativeAgentLoopTests(unittest.TestCase):

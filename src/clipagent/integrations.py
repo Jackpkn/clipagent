@@ -245,6 +245,29 @@ def extract_first_email(text: str) -> str:
     return match.group(1) if match else ""
 
 
+def build_apple_note_script(*, title: str, body: str = "") -> str:
+    """Build AppleScript to create a clean note inside Apple Notes."""
+    safe_title = escape_applescript((title or "Tori Note").strip()[:160])
+    body_html = (body or "").strip().replace("\n", "<br>")
+    safe_body = escape_applescript(f"<h1>{safe_title}</h1><p>{body_html}</p>" if body_html else f"<h1>{safe_title}</h1>")
+    return (
+        'tell application "Notes"\n'
+        f'  make new note at folder "Notes" with properties {{name:"{safe_title}", body:"{safe_body}"}}\n'
+        "end tell"
+    )
+
+
+def build_imessage_url(*, recipient: str = "", body: str = "") -> str:
+    """Build a safe macOS Messages compose URL (opens draft for review without auto-sending)."""
+    target = urllib.parse.quote((recipient or "").strip())
+    msg = urllib.parse.quote((body or "").strip())
+    if target and msg:
+        return f"sms:{target}&body={msg}"
+    if target:
+        return f"sms:{target}"
+    return f"sms:&body={msg}" if msg else "sms:"
+
+
 def build_gmail_compose_url(
     *,
     to: str = "",

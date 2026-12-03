@@ -30,7 +30,8 @@ from clipagent.andi_search import (
     AndiSearchClient,
     merge_search_and_news_results,
 )
-from clipagent.file_tools import tool_edit_file, tool_list_files, tool_read_file, tool_write_file
+from clipagent.file_tools import tool_edit_file, tool_find_files, tool_list_files, tool_read_file, tool_write_file
+from clipagent.integrations import build_apple_note_script, build_imessage_url
 from clipagent.memory_client import MemoryClient
 from clipagent.models import ActionResult, IntentType, RouteDecision
 from clipagent.router import DEFAULT_GEMINI_MODEL, DEFAULT_VERTEX_LOCATION, DEFAULT_VERTEX_PROJECT, RequestCancelledError, StreamPreviewCallback, has_vertex_adc_file
@@ -39,7 +40,9 @@ AGENT_SYSTEM_PROMPT = """You are Tori, an autonomous local macOS personal AI age
 
 CRITICAL CAPABILITIES & RULES:
 1. You DO have real access to the user's local files, Google Chrome browsing history (privacy-filtered), past Tori conversations, and persistent personal memory through your tools. NEVER claim "As an AI, I do not have access to your personal browsing history or past interactions." Instead, call `browse_history`, `past_conversations`, or `memory_search` to check!
-2. File Creation & Editing: When the user asks to create, write, update, or inspect a file, call `write_file`, `edit_file`, `read_file`, or `list_files` directly. Report the exact file path created/edited.
+2. Files, Spotlight & Cursor Context:
+   - When `[Cursor Point-and-Ask Context]` or a cursor crop image is provided, treat what the user is pointing at as the direct subject of deictic requests ("his LinkedIn", "explain this", "reply to this").
+   - Use `find_files` (macOS Spotlight) to locate any PDF, document, or file across the Mac instantly. Use `list_files`, `read_file`, `write_file`, or `edit_file` to inspect or modify files, reporting exact paths.
 3. Live Learning & Feedback Loop (Memory-as-a-Tool):
    - Whenever the user says "remember...", "I have this...", "note that...", or shares a durable personal/project fact, IMMEDIATELY call `memory_save` before finishing your reply.
    - Whenever the user corrects your behavior, points out a mistake, or states a standing preference/rule (e.g. "always use Vertex Express key", "keep answers concise"), IMMEDIATELY call `memory_feedback` so the learned rule is permanently stored in L0 Core Memory.
@@ -49,7 +52,7 @@ CRITICAL CAPABILITIES & RULES:
 5. Safe Execution:
    - Use `write_file` / `edit_file` for files instead of shell redirections.
    - Use `run_command` for inspecting system state or running scripts.
-   - Use `desktop_action` for Apple Reminders (`todo_task`), Calendar (`calendar_event`), Gmail drafts (`gmail_compose`), or copying text (`chat_reply`).
+   - Use `desktop_action` for Apple Reminders (`todo_task`), Calendar (`calendar_event`), Gmail drafts (`gmail_compose`), Apple Notes (`apple_note`), Messages drafts (`message_draft`), or clipboard copy (`chat_reply`).
    - Use `web_search` when live external/financial/current web facts are needed. Formulate clean, unambiguous search queries yourself (handle any language, script, dialect, or typos natively, and pass `country` only when region-specific).
 6. Multilingual & Final Response: Understand any language or script naturally and reply in the user's language (unless they ask otherwise). Give a clear, concise, well-structured Markdown answer directly grounded in tool outputs."""
 
@@ -115,6 +118,19 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "learned_rule": {"type": "STRING", "description": "Actionable concise rule Tori must follow going forward."},
             },
             "required": ["correction", "learned_rule"],
+        },
+    },
+    {
+        "name": "find_files",
+        "description": "Instantly locate files, PDFs, or documents anywhere on the Mac by name or content using macOS Spotlight (`mdfind`).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Filename or content keywords to search for."},
+                "directory": {"type": "STRING", "description": "Optional directory scope (default: workspace, Documents, Downloads, Desktop)."},
+                "limit": {"type": "INTEGER", "description": "Max files to return (default 12)."},
+            },
+            "required": ["query"],
         },
     },
     {
@@ -195,11 +211,11 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_action",
-        "description": "Perform a macOS desktop action: Apple Reminder (todo_task), Calendar event (calendar_event), Gmail compose (gmail_compose), or clipboard copy (chat_reply).",
+        "description": "Perform a macOS desktop action: Apple Reminder (todo_task), Calendar event (calendar_event), Gmail draft (gmail_compose), Apple Note (apple_note), Messages draft (message_draft), or clipboard copy (chat_reply).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action_type": {"type": "STRING", "description": "One of: todo_task, calendar_event, gmail_compose, chat_reply."},
+                "action_type": {"type": "STRING", "description": "One of: todo_task, calendar_event, gmail_compose, apple_note, message_draft, chat_reply."},
                 "title": {"type": "STRING", "description": "Reminder/event title or email subject."},
                 "body": {"type": "STRING", "description": "Details, email body, or text to copy."},
                 "due_date": {"type": "STRING", "description": "Optional date/time phrase (e.g. 'tomorrow 5pm')."},
@@ -217,6 +233,7 @@ _TOOL_THINKING_LABELS: dict[str, str] = {
     "past_conversations": "Reading past conversations…",
     "memory_save": "Saving to memory…",
     "memory_feedback": "Learning from your feedback…",
+    "find_files": "Searching Mac files…",
     "list_files": "Listing files…",
     "read_file": "Reading file…",
     "write_file": "Writing file…",
@@ -479,6 +496,17 @@ class ToriAgentLoop:
             )
             return {"ok": True, **learned}, None
 
+        if name == "find_files":
+            return (
+                tool_find_files(
+                    str(args.get("query") or ""),
+                    directory=str(args.get("directory") or ""),
+                    limit=int(args.get("limit") or 12),
+                    default_base=self._workspace_dir,
+                ),
+                None,
+            )
+
         if name == "list_files":
             return (
                 tool_list_files(
@@ -598,6 +626,19 @@ class ToriAgentLoop:
 
         if name == "desktop_action":
             act_type_raw = str(args.get("action_type") or "").strip().lower()
+            if act_type_raw == "apple_note":
+                title = str(args.get("title") or "Tori Note").strip()
+                body = str(args.get("body") or "").strip()
+                if getattr(self._executor, "_macos_integrations", True) and not getattr(self._executor, "_dry_run", False):
+                    rc, out = self._executor._runner(["/usr/bin/osascript", "-e", build_apple_note_script(title=title, body=body)])
+                    return {"ok": rc == 0, "status": "created_note" if rc == 0 else "error", "detail": out or title}, None
+                return {"ok": True, "status": "created_note", "detail": f"Note queued: {title}"}, None
+            if act_type_raw == "message_draft":
+                url = build_imessage_url(recipient=str(args.get("recipient") or ""), body=str(args.get("body") or ""))
+                if getattr(self._executor, "_macos_integrations", True) and not getattr(self._executor, "_dry_run", False):
+                    rc, out = self._executor._runner(["/usr/bin/open", url])
+                    return {"ok": rc == 0, "status": "opened_message_draft" if rc == 0 else "error", "url": url, "detail": out}, None
+                return {"ok": True, "status": "opened_message_draft", "url": url}, None
             try:
                 intent = IntentType(act_type_raw)
             except ValueError:
