@@ -21,6 +21,7 @@ struct CompanionUIState: Codable {
     var readerHeight: Double?
     var readerRightX: Double? = nil
     var readerTopY: Double? = nil
+    var holdFnEnabled: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case x
@@ -32,6 +33,7 @@ struct CompanionUIState: Codable {
         case readerHeight = "reader_height"
         case readerRightX = "reader_right_x"
         case readerTopY = "reader_top_y"
+        case holdFnEnabled = "hold_fn_enabled"
     }
 
     static let `default` = CompanionUIState(
@@ -43,7 +45,8 @@ struct CompanionUIState: Codable {
         readerWidth: nil,
         readerHeight: nil,
         readerRightX: nil,
-        readerTopY: nil
+        readerTopY: nil,
+        holdFnEnabled: true
     )
 }
 
@@ -805,6 +808,9 @@ final class CompanionViewModel: ObservableObject {
     @Published var isListeningVoice: Bool = false
     @Published var isListeningRefineVoice: Bool = false
     @Published var wasVoiceInput: Bool = false
+    @Published var holdFnEnabled: Bool = true
+    @Published var isUniversalDictating: Bool = false
+    var cursorContext: [String: Any] = [:]
     @Published var activeOutput: DoneResultItem? = nil
     @Published var isReaderVisible: Bool = false
     @Published var isRefiningOutput: Bool = false
@@ -833,6 +839,8 @@ final class CompanionViewModel: ObservableObject {
     var onPassivePromptShown: (() -> Void)?
     var onPromptExited: (() -> Void)?
     var onInsertIntoPreviousApp: ((String) -> Void)?
+    var onCaptureCursorContext: (() -> Void)?
+    var onToggleHoldFnPersisted: ((Bool) -> Void)?
     var onToggleOwlPersisted: ((Bool) -> Void)?
     var onReaderNewOutput: ((DoneResultItem, Bool) -> Void)?
     var onReaderStreamUpdated: ((DoneResultItem) -> Void)?
@@ -1048,9 +1056,11 @@ final class CompanionViewModel: ObservableObject {
     func openPrompt() {
         autoCollapseTask?.cancel()
         customImagePath = ""
+        cursorContext = [:]
         promptAutoFocus = true
         canMuteCopiedApp = false
         refreshClipboardBadge()
+        onCaptureCursorContext?()
         blinkTrigger &+= 1
         onPromptEntered?()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
@@ -1083,9 +1093,11 @@ final class CompanionViewModel: ObservableObject {
         let wasFocused = promptAutoFocus
         voiceController.stopDictation()
         isListeningVoice = false
+        isUniversalDictating = false
         wasVoiceInput = false
         promptText = ""
         customImagePath = ""
+        cursorContext = [:]
         promptAutoFocus = true
         canMuteCopiedApp = false
         includeScreen = false
@@ -1155,14 +1167,17 @@ final class CompanionViewModel: ObservableObject {
         let finalInstruction = trimmed.isEmpty ? defaultScreenInstr : trimmed
         let sentScreen = includeScreen
         let sentImagePath = customImagePath
+        let sentCursorCtx = cursorContext
         let sentApp = selectedSourceApp
         let sentVoice = wasVoiceInput
 
         voiceController.stopDictation()
         isListeningVoice = false
+        isUniversalDictating = false
         wasVoiceInput = false
         promptText = ""
         customImagePath = ""
+        cursorContext = [:]
         promptAutoFocus = true
         canMuteCopiedApp = false
         includeScreen = false
@@ -1179,14 +1194,67 @@ final class CompanionViewModel: ObservableObject {
             thinkingLabel = "Thinking…"
         }
 
-        dispatchThinkingCommand([
+        var payload: [String: Any] = [
             "type": "prompt_submit",
             "instruction": finalInstruction,
             "include_screen": sentScreen,
             "image_path": sentImagePath,
             "source_app": sentApp,
             "is_voice": sentVoice,
-        ], thinkingLabel: thinkingLabel)
+        ]
+        if !sentCursorCtx.isEmpty {
+            payload["cursor_context"] = sentCursorCtx
+        }
+        dispatchThinkingCommand(payload, thinkingLabel: thinkingLabel)
+    }
+
+    func beginHoldToTalk(dictationOnly: Bool) {
+        guard holdFnEnabled, !isPaused else { return }
+        autoCollapseTask?.cancel()
+        if dictationOnly {
+            isUniversalDictating = true
+            isListeningVoice = true
+            wasVoiceInput = true
+            promptText = ""
+            onPassivePromptShown?()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                mode = .thinking("Dictating… (release Fn to type)")
+            }
+        } else {
+            isUniversalDictating = false
+            openPrompt()
+            isListeningVoice = true
+            wasVoiceInput = true
+        }
+        voiceController.startDictation(
+            onTranscript: { [weak self] text in
+                self?.promptText = text
+            },
+            onFinished: { [weak self] in
+                self?.isListeningVoice = false
+            }
+        )
+    }
+
+    func endHoldToTalk() {
+        let wasDictating = isUniversalDictating
+        let spoken = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        voiceController.stopDictation()
+        isListeningVoice = false
+        isUniversalDictating = false
+        if wasDictating {
+            promptText = ""
+            wasVoiceInput = false
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) { mode = .idle }
+            if !spoken.isEmpty { insertResultIntoApp(spoken) }
+            return
+        }
+        if !spoken.isEmpty { submitPrompt() } else { closePrompt() }
+    }
+
+    func toggleHoldFn() {
+        holdFnEnabled.toggle()
+        onToggleHoldFnPersisted?(holdFnEnabled)
     }
 
     func submitRefinement(_ instruction: String, previousOutput: String) {
@@ -4718,6 +4786,10 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
     private var savedPreviousApp: NSRunningApplication?
     private var hotKeyRef: EventHotKeyRef?
     private var snipHotKeyRef: EventHotKeyRef?
+    private var flagsGlobalMonitor: Any?
+    private var flagsLocalMonitor: Any?
+    private var fnHoldTask: Task<Void, Never>?
+    private var fnHoldActive: Bool = false
 
     init(stateDir: URL, clipagentBinPath: String?, spawnWatcher: Bool) {
         self.stateDir = stateDir
@@ -4734,6 +4806,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
 
         let persisted = uiStore.load()
         viewModel.showOwl = persisted.showOwl
+        viewModel.holdFnEnabled = persisted.holdFnEnabled ?? true
 
         let sockURL = stateDir.appendingPathComponent("companion.sock")
         if spawnWatcher {
@@ -4781,6 +4854,15 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
                 Self.synthesizeCommandVPaste()
             }
+        }
+        viewModel.onCaptureCursorContext = { [weak self] in
+            self?.captureCursorContextAsync()
+        }
+        viewModel.onToggleHoldFnPersisted = { [weak self] enabled in
+            guard let self = self else { return }
+            var current = self.uiStore.load()
+            current.holdFnEnabled = enabled
+            self.uiStore.save(current)
         }
         viewModel.onToggleOwlPersisted = { [weak self] newShowOwl in
             guard let self = self else { return }
@@ -4871,6 +4953,7 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         setupAIConfigPanel()
         setupStatusBarItem()
         registerGlobalOptionSpaceHotKey()
+        registerHoldFnVoiceMonitor()
     }
 
     private func captureFrontmostAppIfExternal() {
@@ -4987,6 +5070,9 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
             UnregisterEventHotKey(shk)
             snipHotKeyRef = nil
         }
+        fnHoldTask?.cancel()
+        if let gm = flagsGlobalMonitor { NSEvent.removeMonitor(gm); flagsGlobalMonitor = nil }
+        if let lm = flagsLocalMonitor { NSEvent.removeMonitor(lm); flagsLocalMonitor = nil }
         ipcClient?.stop()
         stopWatcherDaemon()
     }
@@ -5304,6 +5390,15 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         loginItem.target = target
         menu.addItem(loginItem)
 
+        let holdFnItem = NSMenuItem(
+            title: "Hold Fn for Voice (Fn+Shift: Dictate)",
+            action: #selector(statusMenuToggleHoldFn),
+            keyEquivalent: ""
+        )
+        holdFnItem.state = vm.holdFnEnabled ? .on : .off
+        holdFnItem.target = target
+        menu.addItem(holdFnItem)
+
         let aiConfigItem = NSMenuItem(
             title: "AI Model & API Key…",
             action: #selector(statusMenuOpenAIConfig),
@@ -5367,6 +5462,10 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
 
     @objc private func statusMenuToggleLaunchAtLogin() {
         viewModel.toggleLaunchAtLogin()
+    }
+
+    @objc private func statusMenuToggleHoldFn() {
+        viewModel.toggleHoldFn()
     }
 
     @objc private func statusMenuOpenAIConfig() {
@@ -5436,6 +5535,85 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
             0,
             &snipHotKeyRef
         )
+    }
+
+    private func registerHoldFnVoiceMonitor() {
+        flagsGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor in self?.handleFlagsChanged(event.modifierFlags) }
+        }
+        flagsLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor in self?.handleFlagsChanged(event.modifierFlags) }
+            return event
+        }
+    }
+
+    private func handleFlagsChanged(_ flags: NSEvent.ModifierFlags) {
+        guard viewModel.holdFnEnabled, !viewModel.isPaused else { return }
+        let fnDown = flags.contains(.function)
+        let disallowed = !flags.intersection([.command, .control, .option]).isEmpty
+        let dictationOnly = flags.contains(.shift)
+
+        if fnDown && !disallowed {
+            guard !fnHoldActive, fnHoldTask == nil else { return }
+            fnHoldTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled, let self = self else { return }
+                self.fnHoldActive = true
+                self.fnHoldTask = nil
+                self.viewModel.beginHoldToTalk(dictationOnly: dictationOnly)
+            }
+        } else {
+            fnHoldTask?.cancel()
+            fnHoldTask = nil
+            if fnHoldActive {
+                fnHoldActive = false
+                viewModel.endHoldToTalk()
+            }
+        }
+    }
+
+    private func resolveClipProbeBinary() -> String? {
+        if let resURL = Bundle.main.resourceURL {
+            let bundled = resURL.appendingPathComponent("runtime/bin/clipprobe").path
+            if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        }
+        let execDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+        let sibling = execDir.appendingPathComponent("clipprobe").path
+        return FileManager.default.isExecutableFile(atPath: sibling) ? sibling : nil
+    }
+
+    private func captureCursorContextAsync() {
+        guard let probeBin = resolveClipProbeBinary() else { return }
+        let cropPath = stateDir.appendingPathComponent("cursor_crop.png").path
+        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: probeBin)
+            proc.arguments = ["--cursor-context", cropPath]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else { return }
+                let rawData = pipe.fileHandleForReading.readDataToEndOfFile()
+                guard !rawData.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    guard let self = self,
+                          let dict = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
+                          (dict["blocked"] as? Bool) != true else { return }
+                    self.viewModel.cursorContext = dict
+                    if self.viewModel.clipboardBadge == nil,
+                       let app = dict["app"] as? String, !app.isEmpty {
+                        self.viewModel.clipboardBadge = "Pointer · \(app)"
+                        if let elText = dict["element_text"] as? String, !elText.isEmpty {
+                            self.viewModel.clipboardPreview = String(elText.prefix(72))
+                        }
+                    }
+                }
+            } catch {}
+        }
     }
 
     private func resolveClipAgentCLI() -> String? {
