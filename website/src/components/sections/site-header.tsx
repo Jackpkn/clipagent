@@ -1,34 +1,29 @@
-import { ArrowUpRight, Download } from "lucide-react";
-import { buttonVariants } from "@/components/ui/button";
-import { NAV_LINKS, TORI_LINKS, TORI_VERSION } from "@/data/tori";
-import { cn } from "@/lib/utils";
+import { Download } from "lucide-react";
+import { NAV_LINKS, TORI_LINKS } from "@/data/tori";
 
 export function SiteHeader() {
   return (
-    <header className="fixed inset-x-0 top-0 z-50 border-b border-white/10 bg-canvas/55 backdrop-blur-xl">
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-5 sm:px-8">
+    <header className="pointer-events-none fixed inset-x-0 top-4 z-50 flex justify-center px-4">
+      <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-black/[0.08] bg-white/88 py-1.5 pr-1.5 pl-4 shadow-[0_8px_32px_-8px_rgba(10,14,28,0.12)] backdrop-blur-xl sm:gap-6">
         <a
           href="#top"
-          className="inline-flex items-center gap-2.5 text-sm font-semibold tracking-tight text-ink"
+          className="inline-flex items-center gap-2 text-sm font-semibold tracking-tight text-ink"
         >
           <span
-            className="flex h-6 w-6 items-center justify-center rounded-lg border border-white/15 bg-card"
+            className="flex h-6 w-6 items-center justify-center rounded-full bg-ink"
             aria-hidden="true"
           >
             <span className="flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-beak" />
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-beak" />
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
             </span>
           </span>
           <span>Tori</span>
-          <span className="hidden rounded-full border border-hairline bg-card/80 px-2 py-0.5 font-mono text-[10px] text-ink-muted sm:inline">
-            {TORI_VERSION}
-          </span>
         </a>
 
         <nav
           aria-label="Primary"
-          className="hidden items-center gap-7 text-[13px] text-ink-secondary/85 sm:flex"
+          className="hidden items-center gap-5 text-[13px] font-medium text-ink-secondary md:flex"
         >
           {NAV_LINKS.map((item) => (
             <a
@@ -39,30 +34,23 @@ export function SiteHeader() {
               {item.label}
             </a>
           ))}
-        </nav>
-
-        <div className="flex items-center gap-2">
           <a
             href={TORI_LINKS.github}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[13px] text-ink-secondary/85 transition-colors hover:text-ink"
+            className="transition-colors hover:text-ink"
           >
-            <span>GitHub</span>
-            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            GitHub
           </a>
+        </nav>
 
-          <a
-            href={TORI_LINKS.dmgDownload}
-            className={cn(
-              buttonVariants({ size: "sm" }),
-              "h-8 rounded-full bg-ink px-3.5 text-xs font-semibold text-canvas hover:bg-ink/90"
-            )}
-          >
-            <Download className="size-3.5" aria-hidden="true" />
-            <span>Download</span>
-          </a>
-        </div>
+        <a
+          href={TORI_LINKS.dmgDownload}
+          className="inline-flex h-8.5 items-center gap-1.5 rounded-full bg-ink px-4 text-xs font-semibold text-white transition-transform hover:scale-[1.02] hover:bg-ink/90"
+        >
+          <Download className="size-3.5" aria-hidden="true" />
+          <span>Download</span>
+        </a>
       </div>
     </header>
   );

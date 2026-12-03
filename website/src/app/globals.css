@@ -5,49 +5,45 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  color-scheme: dark;
-  --radius: 0.85rem;
+  color-scheme: light;
+  --radius: 0.9rem;
 
-  /* Nocturnal Owl Companion Palette */
-  --surface-canvas: #060913;
-  --surface-lifted: #090e1c;
-  --surface-card: #0c1222;
-  --surface-elevated: #121a30;
-  --surface-subtle: #182340;
-  --border-hairline: rgba(226, 232, 240, 0.1);
-  --border-strong: rgba(226, 232, 240, 0.2);
+  /* Crisp Daylight Editorial Palette (VoiceOS clarity + Tori Owl craft) */
+  --surface-canvas: #ffffff;
+  --surface-lifted: #f7f8fa;
+  --surface-card: #ffffff;
+  --surface-elevated: #f1f3f7;
+  --surface-subtle: #e9edf4;
+  --border-hairline: rgba(10, 10, 14, 0.08);
+  --border-strong: rgba(10, 10, 14, 0.14);
 
-  /* Warm Feather Cream Ink & Sapphire / Amber Accents */
-  --ink-primary: #f6efe4;
-  --ink-secondary: #cfd7e6;
-  --ink-muted: #8b96ad;
-  --accent-sapphire: #4f86f7;
-  --accent-amber: #f5b841;
-  --accent-emerald: #34d399;
+  /* High-Contrast Ink & Sapphire / Amber / Emerald Accents */
+  --ink-primary: #0a0a0e;
+  --ink-secondary: #464c58;
+  --ink-muted: #767e8c;
+  --accent-sapphire: #2563eb;
+  --accent-amber: #d97706;
+  --accent-emerald: #10b981;
 
-  /* Mapped shadcn/ui Dark Tokens */
-  --background: #060913;
-  --foreground: #f6efe4;
-  --card: #0c1222;
-  --card-foreground: #f6efe4;
-  --popover: #0e1528;
-  --popover-foreground: #f6efe4;
-  --primary: #f6efe4;
-  --primary-foreground: #060913;
-  --secondary: #131c33;
-  --secondary-foreground: #f6efe4;
-  --muted: #11182b;
-  --muted-foreground: #8b96ad;
-  --accent: #182340;
-  --accent-foreground: #f6efe4;
-  --destructive: #f87171;
-  --border: rgba(226, 232, 240, 0.11);
-  --input: rgba(226, 232, 240, 0.14);
-  --ring: rgba(79, 134, 247, 0.5);
-}
-
-.dark {
-  color-scheme: dark;
+  /* Mapped shadcn/ui Light Tokens */
+  --background: #ffffff;
+  --foreground: #0a0a0e;
+  --card: #ffffff;
+  --card-foreground: #0a0a0e;
+  --popover: #ffffff;
+  --popover-foreground: #0a0a0e;
+  --primary: #0a0a0e;
+  --primary-foreground: #ffffff;
+  --secondary: #f3f4f6;
+  --secondary-foreground: #0a0a0e;
+  --muted: #f5f6f8;
+  --muted-foreground: #6b7280;
+  --accent: #f3f4f6;
+  --accent-foreground: #0a0a0e;
+  --destructive: #ef4444;
+  --border: rgba(10, 10, 14, 0.09);
+  --input: rgba(10, 10, 14, 0.14);
+  --ring: rgba(37, 99, 235, 0.35);
 }
 
 @theme inline {
@@ -123,7 +119,16 @@
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-7px);
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes tori-marquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
   }
 }
 
@@ -131,11 +136,22 @@
   animation: tori-float 4.8s ease-in-out infinite;
 }
 
+.tori-marquee {
+  display: flex;
+  width: max-content;
+  animation: tori-marquee 30s linear infinite;
+}
+
+.tori-marquee:hover {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
-  .tori-float {
+  .tori-float,
+  .tori-marquee {
     animation: none !important;
   }
 }

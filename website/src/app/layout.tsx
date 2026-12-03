@@ -71,18 +71,18 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#060913",
-  colorScheme: "dark",
+  themeColor: "#ffffff",
+  colorScheme: "light",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="en"
-      className={`dark ${bricolage.variable} ${fraunces.variable} ${jetbrainsMono.variable}`}
+      className={`${bricolage.variable} ${fraunces.variable} ${jetbrainsMono.variable}`}
       suppressHydrationWarning
     >
-      <body className="min-h-dvh bg-canvas text-ink antialiased selection:bg-sapphire/30 selection:text-ink">
+      <body className="min-h-dvh bg-canvas text-ink antialiased selection:bg-sapphire/15 selection:text-ink">
         <TooltipProvider delay={150}>{children}</TooltipProvider>
       </body>
     </html>

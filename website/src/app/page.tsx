@@ -1,9 +1,10 @@
 import { DownloadSection } from "@/components/sections/download-section";
-import { FeaturesSection } from "@/components/sections/features-section";
+import { FeatureStories } from "@/components/sections/feature-stories";
 import { HeroSection } from "@/components/sections/hero-section";
-import { PlaygroundSection } from "@/components/sections/playground-section";
+import { PrivacySection } from "@/components/sections/privacy-section";
 import { SiteFooter } from "@/components/sections/site-footer";
 import { SiteHeader } from "@/components/sections/site-header";
+import { FloatingOwl } from "@/components/shared/floating-owl";
 
 export default function HomePage() {
   return (
@@ -11,11 +12,12 @@ export default function HomePage() {
       <SiteHeader />
       <main>
         <HeroSection />
-        <PlaygroundSection />
-        <FeaturesSection />
+        <FeatureStories />
+        <PrivacySection />
         <DownloadSection />
       </main>
       <SiteFooter />
+      <FloatingOwl />
     </div>
   );
 }
