@@ -932,6 +932,8 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     instruction = str(cmd.get("instruction") or "").strip()
                     include_screen = bool(cmd.get("include_screen"))
                     explicit_image_path = str(cmd.get("image_path") or "").strip()
+                    raw_cursor_ctx = cmd.get("cursor_context")
+                    cursor_ctx = raw_cursor_ctx if isinstance(raw_cursor_ctx, dict) else None
                     source_app_override = str(cmd.get("source_app") or "")
                     previous_output = str(cmd.get("previous_output") or "")
                     is_voice = bool(cmd.get("is_voice"))
@@ -960,6 +962,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                             pause_on_sensitive=(ipc is not None),
                             include_screen=include_screen,
                             explicit_image_path=explicit_image_path,
+                            cursor_context=cursor_ctx,
                             source_app_override=source_app_override,
                             previous_output=previous_output,
                             conversation_history=conv_ctx,

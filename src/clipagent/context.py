@@ -476,6 +476,53 @@ def read_pdf_text_via_clipprobe(
         return (0, "")
 
 
+def capture_cursor_context(
+    state_dir: Path | None = None,
+    *,
+    include_crop: bool = True,
+    clipprobe_bin: Path | None = None,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Capture Accessibility element + optional tight crop under the macOS mouse cursor."""
+    probe = _resolve_clipprobe_binary(clipprobe_bin)
+    if probe is None:
+        return {}
+    cmd = [str(probe), "--cursor-context"]
+    if include_crop:
+        root = (state_dir or default_state_dir()).expanduser()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            cmd.append(str(root / "cursor_crop.png"))
+        except OSError:
+            pass
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def format_cursor_context(ctx: dict[str, Any] | None) -> str:
+    """Format cursor-under-pointer metadata into a compact prompt context block."""
+    if not isinstance(ctx, dict) or ctx.get("blocked"):
+        return ""
+    fields = [
+        ("App", ctx.get("app")),
+        ("Window", ctx.get("window_title")),
+        ("Element Role", ctx.get("role")),
+        ("Pointed Text", ctx.get("element_text")),
+        ("Selected Text", ctx.get("selected_text")),
+        ("URL", ctx.get("url")),
+    ]
+    lines = [f"{label}: {str(val).strip()}" for label, val in fields if str(val or "").strip()]
+    if not lines:
+        return ""
+    return "[Cursor Point-and-Ask Context — what the user is pointing at on screen]:\n" + "\n".join(lines)
+
+
 def extract_copied_files_context(
     file_paths: Sequence[str],
     *,

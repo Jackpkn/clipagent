@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import ImageIO
 import PDFKit
@@ -59,6 +60,86 @@ func extractPDFTextJSON(path: String, maxPages: Int = 25, maxChars: Int = 12000)
         "page_count": pageCount,
         "text": joined,
     ]
+}
+
+func axString(_ elem: AXUIElement, _ attr: String) -> String {
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, attr as CFString, &val) == .success, let v = val else { return "" }
+    if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    if let url = v as? URL { return url.absoluteString }
+    return ""
+}
+
+func captureCursorContextJSON(cropPath: String?) -> [String: Any] {
+    let mouse = NSEvent.mouseLocation
+    let primaryH = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900.0
+    let cgX = mouse.x
+    let cgY = primaryH - mouse.y
+    let front = NSWorkspace.shared.frontmostApplication
+    var appName = front?.localizedName ?? ""
+    var bundleId = front?.bundleIdentifier ?? ""
+    var role = "", title = "", value = "", selected = "", urlStr = "", windowTitle = ""
+
+    if AXIsProcessTrusted() {
+        var hit: AXUIElement?
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(cgX), Float(cgY), &hit) == .success,
+           let el = hit {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(el, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) {
+                appName = app.localizedName ?? appName
+                bundleId = app.bundleIdentifier ?? bundleId
+            }
+            role = axString(el, kAXRoleAttribute)
+            title = axString(el, kAXTitleAttribute)
+            value = String((axString(el, kAXValueAttribute).isEmpty ? axString(el, kAXDescriptionAttribute) : axString(el, kAXValueAttribute)).prefix(500))
+            selected = String(axString(el, kAXSelectedTextAttribute).prefix(500))
+            urlStr = axString(el, "AXURL")
+            var cur: AXUIElement = el
+            for _ in 0..<4 {
+                if windowTitle.isEmpty { windowTitle = axString(cur, kAXTitleAttribute) }
+                if urlStr.isEmpty { urlStr = axString(cur, "AXURL") }
+                var parentRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parentRef) == .success,
+                      let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+                cur = (p as! AXUIElement)
+                if axString(cur, kAXRoleAttribute) == kAXWindowRole {
+                    windowTitle = axString(cur, kAXTitleAttribute)
+                    break
+                }
+            }
+        }
+    }
+
+    let blocked = ["1password", "bitwarden", "keychain access", "passwords", "keepassxc", "dashlane", "lastpass"]
+    if blocked.contains(where: { appName.lowercased().contains($0) || bundleId.lowercased().contains($0) }) {
+        return ["blocked": true, "app": appName, "bundle_id": bundleId]
+    }
+
+    var savedCrop = ""
+    if let out = cropPath, !out.isEmpty {
+        let rx = max(0, Int(cgX - 260)), ry = max(0, Int(cgY - 170))
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-x", "-R", "\(rx),\(ry),520,340", out]
+        try? proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus == 0, FileManager.default.fileExists(atPath: out) { savedCrop = out }
+    }
+
+    return [
+        "x": Int(cgX), "y": Int(cgY), "app": appName, "bundle_id": bundleId,
+        "window_title": String(windowTitle.prefix(200)), "role": role,
+        "element_text": String((value.isEmpty ? title : value).prefix(500)),
+        "selected_text": selected, "url": urlStr, "crop_path": savedCrop,
+    ]
+}
+
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--cursor-context" {
+    let cropArg = CommandLine.arguments.count >= 3 ? (CommandLine.arguments[2] as NSString).expandingTildeInPath : nil
+    let outData = try JSONSerialization.data(withJSONObject: captureCursorContextJSON(cropPath: cropArg), options: [])
+    FileHandle.standardOutput.write(outData)
+    FileHandle.standardOutput.write(Data("\n".utf8))
+    exit(0)
 }
 
 if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--read-pdf" {

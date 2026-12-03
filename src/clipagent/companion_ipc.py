@@ -18,6 +18,7 @@ from clipagent.context import (
     extract_copied_files_context,
     extract_single_http_url,
     fetch_url_readable_context,
+    format_cursor_context,
     should_auto_capture_screen,
     should_fetch_copied_url,
 )
@@ -427,6 +428,7 @@ def run_inline_prompt(
     pause_on_sensitive: bool = False,
     include_screen: bool = False,
     explicit_image_path: str = "",
+    cursor_context: dict[str, Any] | None = None,
     source_app_override: str = "",
     previous_output: str = "",
     conversation_history: str = "",
@@ -502,6 +504,18 @@ def run_inline_prompt(
     fetched_url_doc: dict[str, str] | None = None
 
     context_blocks: list[str] = [f"User instruction: {clean_instruction}"]
+    cursor_block = ""
+    cursor_crop_path = ""
+    if isinstance(cursor_context, dict) and not cursor_context.get("blocked"):
+        c_app = str(cursor_context.get("app") or "").strip().lower()
+        blocked_lower = {str(a).lower() for a in getattr(gatekeeper, "_blocked_apps", DEFAULT_BLOCKED_APPS)}
+        if c_app not in blocked_lower:
+            cursor_block = format_cursor_context(cursor_context)
+            raw_crop = str(cursor_context.get("crop_path") or "").strip()
+            if raw_crop and Path(raw_crop).expanduser().is_file():
+                cursor_crop_path = str(Path(raw_crop).expanduser())
+    if cursor_block:
+        context_blocks.append(cursor_block)
     if memory_block:
         context_blocks.append(memory_block)
     if clean_history:
@@ -560,10 +574,19 @@ def run_inline_prompt(
         suffix = Path(resolved_explicit_img).suffix.lower()
         final_mime = "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png"
         final_ocr_text = ""
-    else:
+    elif safe_image_path:
         final_image_path = safe_image_path
-        final_mime = safe_image_mime if final_image_path else ""
-        final_ocr_text = safe_ocr_text if final_image_path else ""
+        final_mime = safe_image_mime
+        final_ocr_text = safe_ocr_text
+    elif cursor_crop_path:
+        final_image_path = cursor_crop_path
+        suffix = Path(cursor_crop_path).suffix.lower()
+        final_mime = "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png"
+        final_ocr_text = ""
+    else:
+        final_image_path = ""
+        final_mime = ""
+        final_ocr_text = ""
 
     has_explicit_ctx = bool(
         clean_prev or clean_history or safe_clip_text or safe_file_paths or final_image_path
