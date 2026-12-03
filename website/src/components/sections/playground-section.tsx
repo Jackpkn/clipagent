@@ -27,7 +27,7 @@ type ShellDecision = "pending" | "approved" | "cancelled";
 export function PlaygroundSection() {
   const reducedMotion = useReducedMotion();
   const [scenarioId, setScenarioId] =
-    useState<PlaygroundScenario["id"]>("pdf");
+    useState<PlaygroundScenario["id"]>("point");
   const [customInput, setCustomInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [visibleChars, setVisibleChars] = useState(9999);
@@ -125,12 +125,12 @@ export function PlaygroundSection() {
         <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
           <div className="max-w-2xl space-y-2.5">
             <h2 className="text-3xl font-semibold tracking-[-0.035em] text-ink sm:text-4xl">
-              Ask with a hotkey, a copy, or a snip.
+              Your cursor is the context. Just point and ask.
             </h2>
             <p className="text-sm leading-relaxed text-ink-muted sm:text-[15px]">
-              Pick a real trigger below or type in the prompt capsule. Watch
-              Tori shift moods, stream formatted Markdown with instant Stop, or
-              pause for 1-click shell confirmation.
+              Try a live workflow below — point at anything on screen, speak
+              hands-free with Fn, find files across your Mac, or approve
+              sensitive commands in one click.
             </p>
           </div>
 
@@ -189,13 +189,13 @@ export function PlaygroundSection() {
             </div>
             <div className="mt-4 flex flex-wrap justify-center gap-1.5 font-mono text-[10px] text-ink-muted">
               <span className="rounded-md border border-hairline bg-elevated/80 px-2 py-0.5">
+                Hold Fn
+              </span>
+              <span className="rounded-md border border-hairline bg-elevated/80 px-2 py-0.5">
                 ⌥Space
               </span>
               <span className="rounded-md border border-hairline bg-elevated/80 px-2 py-0.5">
                 ⌥⇧Space
-              </span>
-              <span className="rounded-md border border-hairline bg-elevated/80 px-2 py-0.5">
-                ⌘C
               </span>
             </div>
           </div>

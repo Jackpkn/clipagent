@@ -12,7 +12,7 @@ export interface HeroShaderPreset {
 }
 
 export interface PlaygroundScenario {
-  id: "pdf" | "snip" | "shell" | "gmail";
+  id: "point" | "pdf" | "snip" | "shell" | "gmail";
   triggerBadge: string;
   label: string;
   contextChip: string;
@@ -76,6 +76,24 @@ export const HERO_SHADERS: HeroShaderPreset[] = [
 ];
 
 export const PLAYGROUND_SCENARIOS: PlaygroundScenario[] = [
+  {
+    id: "point",
+    triggerBadge: "Point + Fn",
+    label: "Point & Ask + Memory",
+    contextChip: "Pointer · Chrome (Alex Rivera) + Personal Memory",
+    prompt: "Find his LinkedIn and draft an intro note using my background",
+    streamedTitle: "LinkedIn Found · Intro Draft Ready",
+    streamedLines: [
+      "Read Alex Rivera directly under your cursor, located his LinkedIn profile, and pulled your saved bio & past notes from local memory.",
+      "Drafted a concise intro in your voice — ready to send via Gmail, Notes, or Messages.",
+    ],
+    gmailDraft: {
+      to: "alex@rivera.dev",
+      subject: "Quick intro — building local-first macOS AI agents",
+      attachment: "No attachment needed",
+      body: "Hi Alex — saw your post on agent harnesses. I built Tori, a local-first macOS AI companion with persistent personal memory and voice-to-action. Would love to swap notes.",
+    },
+  },
   {
     id: "pdf",
     triggerBadge: "Finder ⌘C",
@@ -152,32 +170,47 @@ override var canBecomeKey: Bool { isPromptOpen }`,
 
 export const DESKTOP_TRIGGERS = [
   {
+    shortcut: "Hold Fn",
+    title: "Point & Speak (Agent)",
+    detail: "Hover anywhere on screen, hold Fn and speak — your cursor is the context, no copying or explaining.",
+  },
+  {
+    shortcut: "Fn + Shift",
+    title: "Dictate Anywhere",
+    detail: "Speak naturally and release to type clean text straight into Slack, Mail, VS Code, or any focused field.",
+  },
+  {
     shortcut: "⌥Space",
-    title: "Ask Tori + Voice",
-    detail: "Opens the frosted prompt capsule with instant focus and Apple Speech dictation.",
+    title: "Ask Tori + Spotlight",
+    detail: "Search local files, PDFs, Chrome history, past chats, or run multi-step tools from one frosted capsule.",
   },
   {
     shortcut: "⌥⇧Space",
     title: "Snip Screen Region",
     detail: "Drag a crosshair over any chart, UI, or error without touching your clipboard.",
   },
-  {
-    shortcut: "⌘C",
-    title: "Copy File, Text, or URL",
-    detail: "Reads Finder PDFs via PDFKit or strips readable text from copied links safely.",
-  },
-  {
-    shortcut: "Menu Bar",
-    title: "Hide / Pause Anytime",
-    detail: "1-click hide owl for screen sharing, permissions health, and update checks.",
-  },
 ] as const;
 
 export const GATEKEEPER_RULES = [
-  { label: "1Password, Bitwarden, Keychain & Passwords", status: "Blocked" as const },
-  { label: ".env files, SSH keys & credential bundles", status: "Withheld" as const },
-  { label: "Private IPs & localhost URL fetches (SSRF)", status: "Blocked" as const },
-  { label: "Secrets stored in ~/.tori/.env (chmod 0600)", status: "Local only" as const },
+  { label: "Personal memory & transcripts saved locally on your Mac", status: "On-device" as const },
+  { label: "Password managers (1Password, Bitwarden, Keychain)", status: "Blocked" as const },
+  { label: ".env secrets, SSH keys & private tokens scrubbed", status: "Withheld" as const },
+  { label: "Zero cloud lock-in — run 100% offline with Ollama", status: "Your choice" as const },
+] as const;
+
+export const ASK_AI_LINKS = [
+  {
+    label: "Ask ChatGPT",
+    href: "https://chat.openai.com/?q=Tell+me+about+Tori+(clipagent)+—+the+open-source+local-first+macOS+AI+companion+with+cursor+context,+voice+dictation,+and+personal+memory",
+  },
+  {
+    label: "Ask Claude",
+    href: "https://claude.ai/new?q=Tell+me+about+Tori+(clipagent)+—+the+open-source+local-first+macOS+AI+companion+with+cursor+context,+voice+dictation,+and+personal+memory",
+  },
+  {
+    label: "Ask Perplexity",
+    href: "https://www.perplexity.ai/search/new?q=Tell+me+about+Tori+(clipagent)+open-source+macOS+AI+companion",
+  },
 ] as const;
 
 export const SHELL_TIERS = [

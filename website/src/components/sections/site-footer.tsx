@@ -1,6 +1,7 @@
+import { ArrowUpRight } from "lucide-react";
 import { ToriShaderStage } from "@/components/shaders/tori-shader-stage";
 import { WaveWordmark } from "@/components/shared/wave-wordmark";
-import { NAV_LINKS, TORI_LINKS, TORI_VERSION } from "@/data/tori";
+import { ASK_AI_LINKS, NAV_LINKS, TORI_LINKS, TORI_VERSION } from "@/data/tori";
 
 export function SiteFooter() {
   return (
@@ -65,6 +66,26 @@ export function SiteFooter() {
             >
               Issues
             </a>
+          </div>
+        </div>
+
+        <div className="flex flex-col items-start justify-between gap-3 rounded-2xl border border-white/10 bg-card/60 px-5 py-4 backdrop-blur-md sm:flex-row sm:items-center">
+          <span className="text-xs text-ink-secondary">
+            Still deciding? Ask your AI about Tori.
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {ASK_AI_LINKS.map((item) => (
+              <a
+                key={item.label}
+                href={item.href}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full border border-white/14 bg-canvas/65 px-3 py-1.5 font-mono text-[11px] text-ink-secondary transition-colors hover:border-sapphire/60 hover:text-ink"
+              >
+                <span>{item.label}</span>
+                <ArrowUpRight className="size-3" aria-hidden="true" />
+              </a>
+            ))}
           </div>
         </div>
 

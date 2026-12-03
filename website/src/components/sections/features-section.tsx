@@ -38,12 +38,12 @@ export function FeaturesSection() {
       <div className="mx-auto max-w-6xl space-y-12 px-5 sm:px-8">
         <div className="max-w-2xl space-y-2.5">
           <h2 className="text-3xl font-semibold tracking-[-0.035em] text-ink sm:text-4xl">
-            Built for daily macOS flow, guarded by design.
+            Voice-to-action that remembers your world — privately.
           </h2>
           <p className="text-sm leading-relaxed text-ink-muted sm:text-[15px]">
-            Native SwiftUI and AppKit panels stay out of your way until you call
-            them, while Gatekeeper and tiered shell approvals keep passwords,
-            secrets, and mutating commands strictly under your control.
+            Point at anything on screen, dictate into any app, find local files
+            instantly, and learn from every correction — while keeping passwords,
+            transcripts, and local models strictly on your Mac.
           </p>
         </div>
 
@@ -54,15 +54,15 @@ export function FeaturesSection() {
             <div className="space-y-1.5">
               <div className="inline-flex items-center gap-2 font-mono text-[11px] text-sapphire">
                 <Keyboard className="size-3.5" aria-hidden="true" />
-                <span>Desktop Triggers</span>
+                <span>Point &amp; Speak</span>
               </div>
               <h3 className="text-lg font-semibold tracking-tight text-ink">
-                Four instant ways to invoke Tori
+                No explaining — point, hold Fn, and go
               </h3>
               <p className="text-sm leading-relaxed text-ink-muted">
-                Summon the prompt capsule with a hotkey, snip any screen region,
-                copy a Finder PDF or URL, or toggle visibility from the macOS
-                Menu Bar during screen shares.
+                Hold Fn to speak with live cursor context, hold Fn+Shift to
+                dictate directly into any app, or summon Tori with ⌥Space to
+                search files, Chrome history, and past conversations.
               </p>
             </div>
 
@@ -109,15 +109,15 @@ export function FeaturesSection() {
             <div className="space-y-1.5">
               <div className="inline-flex items-center gap-2 font-mono text-[11px] text-safe">
                 <ShieldCheck className="size-3.5" aria-hidden="true" />
-                <span>Gatekeeper Privacy</span>
+                <span>Privacy First</span>
               </div>
               <h3 className="text-lg font-semibold tracking-tight text-ink">
-                Secrets never leave your Mac
+                What you say and remember stays yours
               </h3>
               <p className="text-sm leading-relaxed text-ink-muted">
-                Gatekeeper blocks password managers and concealed pasteboards,
-                withholds .env and private key files automatically, and protects
-                URL fetches against SSRF private-IP access.
+                Memories and transcripts stay in a local owner-only database on
+                your Mac, password managers are blocked automatically, and you
+                decide whether anything ever leaves your device.
               </p>
             </div>
 
@@ -148,15 +148,15 @@ export function FeaturesSection() {
             <div className="space-y-1.5">
               <div className="inline-flex items-center gap-2 font-mono text-[11px] text-amber-beak">
                 <Terminal className="size-3.5" aria-hidden="true" />
-                <span>Agentic Shell Loop</span>
+                <span>Files, Apps &amp; Safe Actions</span>
               </div>
               <h3 className="text-lg font-semibold tracking-tight text-ink">
-                Verify real output, approve mutating steps
+                Finds files, acts across apps, verifies every step
               </h3>
               <p className="text-sm leading-relaxed text-ink-muted">
-                Safe read-only commands feed stdout and exit codes back so Tori
-                reasons over real state. Sensitive commands pause for 1-click
-                confirmation, and actions support instant Undo.
+                Locate PDFs via Spotlight, edit files, draft Gmail, Notes,
+                Messages, Reminders, or run shell checks — pausing for 1-click
+                approval before any risky action.
               </p>
             </div>
 

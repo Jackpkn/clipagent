@@ -40,19 +40,19 @@ export function HeroSection() {
         </button>
 
         <h1 className="max-w-4xl text-5xl font-semibold tracking-[-0.04em] text-ink sm:text-7xl lg:text-[5rem] lg:leading-[1.03]">
-          A quiet owl that lives on your{" "}
+          Point, speak, and let your Mac{" "}
           <span className="font-serif font-normal italic tracking-[-0.015em] text-amber-beak">
-            macOS desktop.
+            remember and act.
           </span>
         </h1>
 
         <p className="mt-6 max-w-xl text-base leading-relaxed text-ink-secondary sm:text-lg">
-          Copy any text, Finder PDF, or link, snip any screen region, stream
-          rich Markdown answers in ~300ms, and approve safe shell or Gmail
-          actions without switching windows.
+          Hover over anything on screen, hold Fn to speak or dictate into any
+          app, find files in seconds, and let Tori learn your workflow privately
+          on your Mac.
         </p>
 
-        <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
+        <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
           <a
             href={TORI_LINKS.dmgDownload}
             className={cn(
@@ -61,7 +61,7 @@ export function HeroSection() {
             )}
           >
             <Download className="size-4" aria-hidden="true" />
-            <span>Download Tori {TORI_VERSION} (.dmg)</span>
+            <span>Download for Mac ({TORI_VERSION})</span>
           </a>
 
           <a
@@ -71,7 +71,7 @@ export function HeroSection() {
               "h-11 rounded-full border-white/20 bg-canvas/50 px-6 text-sm font-medium text-ink backdrop-blur-xl hover:bg-canvas/75"
             )}
           >
-            <span>Try Live Capsule</span>
+            <span>Try Interactive Demo</span>
             <ArrowDown
               className="size-4 text-ink-secondary"
               aria-hidden="true"
@@ -87,9 +87,20 @@ export function HeroSection() {
               "h-11 rounded-full px-4 text-sm text-ink-secondary hover:bg-canvas/40 hover:text-ink"
             )}
           >
-            <span>GitHub</span>
+            <span>Open Source</span>
             <ArrowUpRight className="size-4" aria-hidden="true" />
           </a>
+        </div>
+
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-2 font-mono text-[11px] text-ink-secondary">
+          {["Cursor is Context", "Hold Fn · Voice & Dictation", "Spotlight File Finder", "Local Memory + Ollama"].map((pill) => (
+            <span
+              key={pill}
+              className="rounded-full border border-white/12 bg-canvas/55 px-3 py-1 backdrop-blur-md"
+            >
+              {pill}
+            </span>
+          ))}
         </div>
       </div>
     </section>
