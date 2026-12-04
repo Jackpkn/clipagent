@@ -116,7 +116,7 @@ func captureCursorContextJSON(cropPath: String?) -> [String: Any] {
     }
 
     var savedCrop = ""
-    if let out = cropPath, !out.isEmpty {
+    if let out = cropPath, !out.isEmpty, CGPreflightScreenCaptureAccess() {
         let rx = max(0, Int(cgX - 260)), ry = max(0, Int(cgY - 170))
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")

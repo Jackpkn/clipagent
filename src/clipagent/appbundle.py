@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -195,6 +197,30 @@ def _embed_standalone_runtime(resources_dir: Path, *, root: Path) -> Path:
     return launcher_dst
 
 
+def resolve_codesign_identity() -> str:
+    """Use a stable local/Developer signing identity when available so macOS TCC survives rebuilds."""
+    explicit = (os.environ.get("TORI_CODESIGN_IDENTITY") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            names = re.findall(r'"([^"]+)"', proc.stdout or "")
+            for preferred in ("Tori Local Signing", "Developer ID Application", "Apple Development"):
+                for name in names:
+                    if preferred in name:
+                        return name
+    except Exception:
+        pass
+    return "-"
+
+
 def build_companion_app_bundle(
     app_path: Path | None = None,
     *,
@@ -289,8 +315,9 @@ def build_companion_app_bundle(
     plist_path.write_bytes(plistlib.dumps(plist_data))
 
     if companion_bin is None and Path("/usr/bin/codesign").is_file():
+        identity = resolve_codesign_identity()
         subprocess.run(
-            ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(out_app)],
+            ["/usr/bin/codesign", "--force", "--deep", "--sign", identity, str(out_app)],
             capture_output=True,
             check=False,
         )

@@ -705,6 +705,23 @@ final class VoiceDictationController: @unchecked Sendable {
             Task { @MainActor in onFinished() }
             return
         }
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micStatus == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                if granted {
+                    Task { @MainActor in
+                        self?.startDictation(onTranscript: onTranscript, onFinished: onFinished)
+                    }
+                } else {
+                    Task { @MainActor in onFinished() }
+                }
+            }
+            return
+        }
+        guard micStatus == .authorized else {
+            Task { @MainActor in onFinished() }
+            return
+        }
         let authStatus = SFSpeechRecognizer.authorizationStatus()
         if authStatus == .notDetermined {
             SFSpeechRecognizer.requestAuthorization { [weak self] newStatus in
