@@ -47,17 +47,27 @@ def ensure_clipprobe_binary(bin_path: Path | None = None) -> Path:
     return target
 
 
+COMPANION_SWIFT_SOURCES: tuple[str, ...] = (
+    "main.swift",
+    "companion.swift",
+    "autofill_engine.swift",
+)
+
+
 def ensure_companion_binary(bin_path: Path | None = None) -> Path:
     root = project_root()
     target = bin_path or (root / "bin" / "tori-companion")
-    swift_src = root / "native" / "companion.swift"
+    swift_srcs = [root / "native" / name for name in COMPANION_SWIFT_SOURCES]
+    existing_srcs = [p for p in swift_srcs if p.is_file()]
     if target.is_file():
-        if bin_path is not None or not swift_src.is_file():
+        if bin_path is not None or not existing_srcs:
             return target
-        if target.stat().st_mtime >= swift_src.stat().st_mtime:
+        newest_mtime = max(p.stat().st_mtime for p in existing_srcs)
+        if target.stat().st_mtime >= newest_mtime:
             return target
-    if not swift_src.is_file():
-        raise FileNotFoundError(f"Companion binary missing and {swift_src} not found.")
+    missing = [str(p) for p in swift_srcs if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Companion Swift source(s) missing: {', '.join(missing)}")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.unlink(missing_ok=True)
     subprocess.run(
@@ -68,7 +78,7 @@ def ensure_companion_binary(bin_path: Path | None = None) -> Path:
             "arm64-apple-macos14.0",
             "-module-cache-path",
             "/tmp/swift-module-cache",
-            str(swift_src),
+            *[str(p) for p in swift_srcs],
             "-o",
             str(target),
         ],

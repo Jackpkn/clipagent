@@ -5805,6 +5805,7 @@ struct CompanionCLIOptions {
     }
 }
 
+func runToriCompanionMain() {
 let cliOpts = CompanionCLIOptions.parse(CommandLine.arguments)
 
 if cliOpts.selfTest {
@@ -6463,4 +6464,5 @@ MainActor.assumeIsolated {
     withExtendedLifetime(controller) {
         app.run()
     }
+}
 }

@@ -126,6 +126,14 @@ class CompanionAppBundleTests(unittest.TestCase):
             self.assertTrue(removed)
             self.assertFalse(is_autostart_enabled(fake_home))
 
+    def test_companion_swift_sources_list_includes_modular_autofill_files(self) -> None:
+        from clipagent.appbundle import COMPANION_SWIFT_SOURCES
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for filename in ("main.swift", "companion.swift", "autofill_engine.swift"):
+            self.assertIn(filename, COMPANION_SWIFT_SOURCES)
+            self.assertTrue((repo_root / "native" / filename).is_file(), f"Missing native/{filename}")
+
 
 if __name__ == "__main__":
     unittest.main()
