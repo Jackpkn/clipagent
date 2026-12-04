@@ -130,7 +130,7 @@ class CompanionAppBundleTests(unittest.TestCase):
         from clipagent.appbundle import COMPANION_SWIFT_SOURCES
 
         repo_root = Path(__file__).resolve().parents[1]
-        for filename in ("main.swift", "companion.swift", "autofill_engine.swift"):
+        for filename in ("main.swift", "companion.swift", "autofill_engine.swift", "autofill_panel.swift"):
             self.assertIn(filename, COMPANION_SWIFT_SOURCES)
             self.assertTrue((repo_root / "native" / filename).is_file(), f"Missing native/{filename}")
 

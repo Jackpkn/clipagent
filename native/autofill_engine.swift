@@ -165,12 +165,19 @@ struct AutofillFieldSnapshot {
 
 // MARK: - Clipboard Snapshot & Guarded Restore
 
-struct PasteboardSnapshot {
-    private let itemsData: [[(NSPasteboard.PasteboardType, Data)]]
+protocol AutofillPasteboardLike: AnyObject {
+    var currentChangeCount: Int { get }
+    func readRawItems() -> [[(NSPasteboard.PasteboardType, Data)]]
+    @discardableResult
+    func replaceRawItems(_ items: [[(NSPasteboard.PasteboardType, Data)]]) -> Bool
+}
 
-    static func capture(from pb: NSPasteboard = .general) -> PasteboardSnapshot {
+extension NSPasteboard: AutofillPasteboardLike {
+    var currentChangeCount: Int { changeCount }
+
+    func readRawItems() -> [[(NSPasteboard.PasteboardType, Data)]] {
         var captured: [[(NSPasteboard.PasteboardType, Data)]] = []
-        if let items = pb.pasteboardItems {
+        if let items = pasteboardItems {
             for item in items {
                 var pairs: [(NSPasteboard.PasteboardType, Data)] = []
                 for type in item.types {
@@ -183,27 +190,38 @@ struct PasteboardSnapshot {
                 }
             }
         }
-        return PasteboardSnapshot(itemsData: captured)
+        return captured
     }
 
     @discardableResult
-    func restore(to pb: NSPasteboard = .general, expectedChangeCount: Int) -> Bool {
-        guard pb.changeCount == expectedChangeCount else {
-            return false
-        }
-        pb.clearContents()
-        guard !itemsData.isEmpty else {
-            return true
-        }
+    func replaceRawItems(_ items: [[(NSPasteboard.PasteboardType, Data)]]) -> Bool {
+        clearContents()
+        guard !items.isEmpty else { return true }
         var restoredItems: [NSPasteboardItem] = []
-        for pairs in itemsData {
+        for pairs in items {
             let newItem = NSPasteboardItem()
             for (type, data) in pairs {
                 newItem.setData(data, forType: type)
             }
             restoredItems.append(newItem)
         }
-        return pb.writeObjects(restoredItems)
+        return writeObjects(restoredItems)
+    }
+}
+
+struct PasteboardSnapshot {
+    private let itemsData: [[(NSPasteboard.PasteboardType, Data)]]
+
+    static func capture(from pb: AutofillPasteboardLike = NSPasteboard.general) -> PasteboardSnapshot {
+        PasteboardSnapshot(itemsData: pb.readRawItems())
+    }
+
+    @discardableResult
+    func restore(to pb: AutofillPasteboardLike = NSPasteboard.general, expectedChangeCount: Int) -> Bool {
+        guard pb.currentChangeCount == expectedChangeCount else {
+            return false
+        }
+        return pb.replaceRawItems(itemsData)
     }
 }
 

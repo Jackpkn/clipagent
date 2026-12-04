@@ -847,6 +847,9 @@ final class CompanionViewModel: ObservableObject {
     @Published var permissionItems: [PermissionStatusItem] = []
     @Published var updateStatusMessage: String = ""
     @Published var isCheckingUpdates: Bool = false
+    @Published var autofillEnabled: Bool = true
+    @Published var autofillLearnPrompts: Bool = true
+    @Published var autofillMutedApps: [String] = []
     let voiceController = VoiceDictationController()
 
     var sendCommand: (([String: Any]) -> Bool)?
@@ -867,6 +870,8 @@ final class CompanionViewModel: ObservableObject {
     var onToggleReaderZoom: (() -> Void)?
     var onRequestRegionSnip: (() -> Void)?
     var onAIConfigVisibilityChanged: ((Bool) -> Void)?
+    var onAutofillStatusUpdated: (() -> Void)?
+    var onAutofillServerEvent: (([String: Any]) -> Void)?
     var onQuitRequested: (() -> Void)?
 
     var autoCollapseTask: Task<Void, Never>?
@@ -1720,6 +1725,16 @@ final class CompanionViewModel: ObservableObject {
             if let hint = msg["api_key_hint"] as? String {
                 apiKeyHint = hint
             }
+            if let afEnabled = msg["autofill_enabled"] as? Bool {
+                autofillEnabled = afEnabled
+            }
+            if let afLearn = msg["autofill_learn_prompts"] as? Bool {
+                autofillLearnPrompts = afLearn
+            }
+            if let afMuted = msg["autofill_muted_apps"] as? [String] {
+                autofillMutedApps = afMuted
+            }
+            onAutofillStatusUpdated?()
         case "nudge":
             let srcApp = (msg["source_app"] as? String) ?? "macOS"
             let hasImage = (msg["has_image"] as? Bool) ?? false
@@ -1930,6 +1945,8 @@ final class CompanionViewModel: ObservableObject {
                     mode = .idle
                 }
             }
+        case "autofill_suggestions", "autofill_learn_prompt", "autofill_ai_result", "autofill_entries":
+            onAutofillServerEvent?(msg)
         default:
             break
         }
@@ -4803,6 +4820,9 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
     private var savedPreviousApp: NSRunningApplication?
     private var hotKeyRef: EventHotKeyRef?
     private var snipHotKeyRef: EventHotKeyRef?
+    private var autofillHotKeyRef: EventHotKeyRef?
+    private let autofillEngine = AutofillEngine()
+    private let autofillOverlay = AutofillOverlayController()
     private var flagsGlobalMonitor: Any?
     private var flagsLocalMonitor: Any?
     private var fnHoldTask: Task<Void, Never>?
@@ -4968,9 +4988,229 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         setupFloatingPanel(persisted: persisted)
         setupOutputReaderPanel(persisted: persisted)
         setupAIConfigPanel()
+        setupAutofillSubsystem()
         setupStatusBarItem()
         registerGlobalOptionSpaceHotKey()
         registerHoldFnVoiceMonitor()
+    }
+
+    private func parseFrameDict(_ raw: Any?) -> CGRect {
+        guard let d = raw as? [String: Any] else { return .zero }
+        let x = (d["x"] as? Double) ?? (d["x"] as? NSNumber)?.doubleValue ?? 0
+        let y = (d["y"] as? Double) ?? (d["y"] as? NSNumber)?.doubleValue ?? 0
+        let w = (d["width"] as? Double) ?? (d["width"] as? NSNumber)?.doubleValue ?? 0
+        let h = (d["height"] as? Double) ?? (d["height"] as? NSNumber)?.doubleValue ?? 0
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func syncAutofillConfiguration() {
+        autofillOverlay.state.autofillEnabled = viewModel.autofillEnabled
+        autofillOverlay.state.learnPromptsEnabled = viewModel.autofillLearnPrompts
+        autofillOverlay.state.autofillMutedApps = viewModel.autofillMutedApps
+        autofillEngine.updateConfiguration(
+            enabled: viewModel.autofillEnabled,
+            learnPrompts: viewModel.autofillLearnPrompts,
+            paused: viewModel.isPaused,
+            autofillMutedApps: viewModel.autofillMutedApps,
+            ignoredApps: viewModel.mutedApps
+        )
+    }
+
+    private func setupAutofillSubsystem() {
+        autofillEngine.onEmitIPC = { [weak self] payload in
+            _ = self?.viewModel.sendCommand?(payload)
+        }
+        autofillEngine.onDismissUI = { [weak self] in
+            self?.autofillOverlay.hideOverlay()
+        }
+        autofillEngine.onStatusNotice = { [weak self] msg in
+            self?.autofillOverlay.showNotice(msg)
+        }
+        autofillEngine.onCurrentRequestIDChanged = { [weak self] reqId in
+            self?.autofillOverlay.state.updateActiveRequestId(reqId)
+        }
+
+        autofillOverlay.onAcceptSuggestion = { [weak self] suggestion in
+            guard let self else { return }
+            self.autofillEngine.insertTextIntoFocusedField(suggestion.value)
+            let meta = self.autofillEngine.currentFieldMetadataForUsage()
+            _ = self.viewModel.sendCommand?([
+                "type": "autofill_record_use",
+                "entry_id": suggestion.id,
+                "url": meta.url,
+                "bundle_id": meta.bundleId,
+                "window_title": meta.windowTitle,
+            ])
+        }
+        autofillOverlay.onRequestAIFill = { [weak self] in
+            self?.autofillEngine.triggerSmartFill()
+        }
+        autofillOverlay.onSaveLearn = { [weak self] prompt in
+            guard let self else { return }
+            _ = self.viewModel.sendCommand?([
+                "type": "autofill_save",
+                "field_key": prompt.fieldKey,
+                "label": prompt.label,
+                "value": prompt.value,
+                "profile": prompt.profile,
+                "domain_hint": prompt.domainHint,
+                "source": "learned",
+            ])
+            self.autofillOverlay.showNotice("Saved \"\(prompt.label)\" to Tori Autofill")
+        }
+        autofillOverlay.onDismissLearn = { [weak self] prompt in
+            _ = self?.viewModel.sendCommand?([
+                "type": "autofill_dismiss",
+                "field_key": prompt.fieldKey,
+                "value": prompt.value,
+            ])
+        }
+        autofillOverlay.onMuteAppLearn = { [weak self] prompt in
+            guard let self, !prompt.app.isEmpty else { return }
+            _ = self.viewModel.sendCommand?([
+                "type": "autofill_mute_app",
+                "app": prompt.app,
+            ])
+            self.autofillOverlay.showNotice("Muted autofill in \(prompt.app)")
+        }
+        autofillOverlay.onApplyMulti = { [weak self] items in
+            guard let self else { return }
+            let count = self.autofillEngine.applyMultiFieldFills(items)
+            let meta = self.autofillEngine.currentFieldMetadataForUsage()
+            for item in items {
+                if let entryId = item.entryId, entryId > 0 {
+                    _ = self.viewModel.sendCommand?([
+                        "type": "autofill_record_use",
+                        "entry_id": entryId,
+                        "url": meta.url,
+                        "bundle_id": meta.bundleId,
+                        "window_title": meta.windowTitle,
+                    ])
+                }
+            }
+            if count > 0 {
+                self.autofillOverlay.showNotice("Filled \(count) field\(count == 1 ? "" : "s") · Cmd+Z to undo")
+            }
+        }
+        autofillOverlay.onEscapeSuppressField = { [weak self] in
+            self?.autofillEngine.suppressCurrentElementUntilFocusLeaves()
+        }
+        autofillOverlay.onToggleAutofill = { [weak self] in
+            guard let self else { return }
+            if !self.viewModel.autofillEnabled {
+                _ = self.autofillEngine.requestAccessibilityTrustIfNeeded(promptIfUntrusted: true)
+            }
+            _ = self.viewModel.sendCommand?(["type": "toggle_autofill"])
+        }
+        autofillOverlay.onToggleLearnPrompts = { [weak self] in
+            _ = self?.viewModel.sendCommand?(["type": "toggle_autofill_learn_prompts"])
+        }
+        autofillOverlay.onSaveEntry = { [weak self] key, label, value, profile in
+            _ = self?.viewModel.sendCommand?([
+                "type": "autofill_save",
+                "field_key": key,
+                "label": label,
+                "value": value,
+                "profile": profile,
+                "source": "manual",
+            ])
+        }
+        autofillOverlay.onDeleteEntry = { [weak self] id in
+            _ = self?.viewModel.sendCommand?([
+                "type": "autofill_delete",
+                "id": id,
+            ])
+        }
+        autofillOverlay.onUnmuteApp = { [weak self] app in
+            _ = self?.viewModel.sendCommand?([
+                "type": "autofill_unmute_app",
+                "app": app,
+            ])
+        }
+        autofillOverlay.onRequestAccessibility = { [weak self] in
+            _ = self?.autofillEngine.requestAccessibilityTrustIfNeeded(promptIfUntrusted: true)
+        }
+        autofillOverlay.onOpenProfileRequested = { [weak self] in
+            _ = self?.viewModel.sendCommand?(["type": "autofill_list"])
+        }
+
+        viewModel.onAutofillStatusUpdated = { [weak self] in
+            self?.syncAutofillConfiguration()
+        }
+        viewModel.onAutofillServerEvent = { [weak self] msg in
+            self?.handleAutofillServerEvent(msg)
+        }
+
+        syncAutofillConfiguration()
+        autofillEngine.start()
+    }
+
+    private func handleAutofillServerEvent(_ msg: [String: Any]) {
+        guard let type = msg["type"] as? String else { return }
+        switch type {
+        case "autofill_suggestions":
+            let reqId = (msg["request_id"] as? String) ?? ""
+            let rawItems = (msg["suggestions"] as? [[String: Any]]) ?? []
+            let items = rawItems.compactMap(AutofillSuggestion.fromDict)
+            let canAI = (msg["can_ai_fill"] as? Bool) ?? true
+            let frame = parseFrameDict(msg["frame"])
+            autofillOverlay.showSuggestions(
+                requestId: reqId,
+                items: items,
+                canAIFill: canAI,
+                fieldFrame: frame
+            )
+        case "autofill_learn_prompt":
+            guard let fieldKey = msg["field_key"] as? String,
+                  let label = msg["label"] as? String,
+                  let value = msg["value"] as? String,
+                  !fieldKey.isEmpty, !value.isEmpty else { return }
+            let prompt = AutofillLearnPrompt(
+                fieldKey: fieldKey,
+                label: label,
+                value: value,
+                profile: (msg["profile"] as? String) ?? "personal",
+                domainHint: (msg["domain_hint"] as? String) ?? "",
+                app: (msg["app"] as? String) ?? "",
+                bundleId: (msg["bundle_id"] as? String) ?? "",
+                frame: parseFrameDict(msg["frame"])
+            )
+            autofillOverlay.showLearnPrompt(prompt)
+        case "autofill_ai_result":
+            let reqId = (msg["request_id"] as? String) ?? ""
+            if !autofillEngine.currentRequestId.isEmpty && !reqId.isEmpty && reqId != autofillEngine.currentRequestId {
+                return
+            }
+            let rawFills = (msg["fills"] as? [[String: Any]]) ?? []
+            let fills = rawFills.compactMap(AutofillMultiFillItem.fromDict)
+            let mode = (msg["mode"] as? String) ?? "none"
+            let notice = (msg["notice"] as? String) ?? ""
+            let frame = parseFrameDict(msg["frame"])
+            if mode == "single", let first = fills.first {
+                autofillEngine.insertTextIntoFocusedField(first.value, replaceExisting: false)
+                if let entryId = first.entryId, entryId > 0 {
+                    let meta = autofillEngine.currentFieldMetadataForUsage()
+                    _ = viewModel.sendCommand?([
+                        "type": "autofill_record_use",
+                        "entry_id": entryId,
+                        "url": meta.url,
+                        "bundle_id": meta.bundleId,
+                        "window_title": meta.windowTitle,
+                    ])
+                }
+                autofillOverlay.showNotice("Filled \(first.label) · Cmd+Z to undo", fieldFrame: frame)
+            } else if mode == "multi", !fills.isEmpty {
+                autofillOverlay.showMultiPreview(requestId: reqId, items: fills, fieldFrame: frame)
+            } else if !notice.isEmpty {
+                autofillOverlay.showNotice(notice, fieldFrame: frame)
+            }
+        case "autofill_entries":
+            let rawEntries = (msg["entries"] as? [[String: Any]]) ?? []
+            autofillOverlay.state.entries = rawEntries.compactMap(AutofillEntryRecord.fromDict)
+            autofillOverlay.state.profileError = (msg["error"] as? String) ?? ""
+        default:
+            break
+        }
     }
 
     private func captureFrontmostAppIfExternal() {
@@ -5087,6 +5327,12 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
             UnregisterEventHotKey(shk)
             snipHotKeyRef = nil
         }
+        if let afhk = autofillHotKeyRef {
+            UnregisterEventHotKey(afhk)
+            autofillHotKeyRef = nil
+        }
+        autofillEngine.stop()
+        autofillOverlay.teardown()
         fnHoldTask?.cancel()
         if let gm = flagsGlobalMonitor { NSEvent.removeMonitor(gm); flagsGlobalMonitor = nil }
         if let lm = flagsLocalMonitor { NSEvent.removeMonitor(lm); flagsLocalMonitor = nil }
@@ -5100,6 +5346,10 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
 
     func triggerRegionSnipFromHotkey() {
         performInteractiveRegionSnip()
+    }
+
+    func triggerAutofillFromHotkey() {
+        autofillEngine.triggerSmartFill()
     }
 
     func performInteractiveRegionSnip() {
@@ -5362,6 +5612,15 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         snipItem.target = target
         menu.addItem(snipItem)
 
+        let smartAutofillItem = NSMenuItem(
+            title: "Smart Autofill",
+            action: #selector(statusMenuSmartAutofill),
+            keyEquivalent: "a"
+        )
+        smartAutofillItem.keyEquivalentModifierMask = [.option]
+        smartAutofillItem.target = target
+        menu.addItem(smartAutofillItem)
+
         if vm.hasMinimizedOutput {
             let reopenItem = NSMenuItem(
                 title: "Show Last Answer",
@@ -5415,6 +5674,23 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         holdFnItem.state = vm.holdFnEnabled ? .on : .off
         holdFnItem.target = target
         menu.addItem(holdFnItem)
+
+        let autofillToggleItem = NSMenuItem(
+            title: "Universal Autofill",
+            action: #selector(statusMenuToggleAutofill),
+            keyEquivalent: ""
+        )
+        autofillToggleItem.state = vm.autofillEnabled ? .on : .off
+        autofillToggleItem.target = target
+        menu.addItem(autofillToggleItem)
+
+        let autofillProfileItem = NSMenuItem(
+            title: "Autofill Profile…",
+            action: #selector(statusMenuOpenAutofillProfile),
+            keyEquivalent: ""
+        )
+        autofillProfileItem.target = target
+        menu.addItem(autofillProfileItem)
 
         let aiConfigItem = NSMenuItem(
             title: "AI Model & API Key…",
@@ -5485,6 +5761,21 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
         viewModel.toggleHoldFn()
     }
 
+    @objc private func statusMenuSmartAutofill() {
+        autofillEngine.triggerSmartFill()
+    }
+
+    @objc private func statusMenuToggleAutofill() {
+        if !viewModel.autofillEnabled {
+            _ = autofillEngine.requestAccessibilityTrustIfNeeded(promptIfUntrusted: true)
+        }
+        _ = viewModel.sendCommand?(["type": "toggle_autofill"])
+    }
+
+    @objc private func statusMenuOpenAutofillProfile() {
+        autofillOverlay.openProfileManager()
+    }
+
     @objc private func statusMenuOpenAIConfig() {
         viewModel.openAIConfig()
     }
@@ -5523,6 +5814,8 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
                 Task { @MainActor in
                     if pressedID == 2 {
                         CompanionAppController.shared?.triggerRegionSnipFromHotkey()
+                    } else if pressedID == 3 {
+                        CompanionAppController.shared?.triggerAutofillFromHotkey()
                     } else {
                         CompanionAppController.shared?.toggleInlinePromptFromHotkey()
                     }
@@ -5551,6 +5844,15 @@ final class CompanionAppController: NSObject, NSApplicationDelegate, NSMenuDeleg
             GetApplicationEventTarget(),
             0,
             &snipHotKeyRef
+        )
+        let autofillHotKeyID = EventHotKeyID(signature: OSType(0x434C_4147), id: 3)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_A),
+            UInt32(optionKey),
+            autofillHotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &autofillHotKeyRef
         )
     }
 
@@ -6448,8 +6750,13 @@ if cliOpts.selfTest {
         }
         mockSendResult = true
         vm.mode = .idle
+
+        guard runAutofillSelfTests() else {
+            fputs("Autofill self-test failed\n", stderr)
+            exit(1)
+        }
     }
-    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK WATCH_ALERT_CARD_OK WATCHDOG_RECOVERY_OK frames=\(count) asset=\(animURL.lastPathComponent)")
+    print("COMPANION_SELF_TEST_OK UI_CLICK_HITTEST_OK READER_MARKDOWN_OK WATCH_ALERT_CARD_OK WATCHDOG_RECOVERY_OK AUTOFILL_ENGINE_OK frames=\(count) asset=\(animURL.lastPathComponent)")
     exit(0)
 }
 

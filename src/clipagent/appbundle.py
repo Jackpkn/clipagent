@@ -51,6 +51,7 @@ COMPANION_SWIFT_SOURCES: tuple[str, ...] = (
     "main.swift",
     "companion.swift",
     "autofill_engine.swift",
+    "autofill_panel.swift",
 )
 
 

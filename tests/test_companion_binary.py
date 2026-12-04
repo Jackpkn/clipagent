@@ -112,6 +112,8 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertIn("ocr_text", probe_src)
         self.assertIn("file_paths", probe_src)
         self.assertIn("PDFDocument", probe_src)
+        self.assertTrue((self.repo_root / "native" / "autofill_engine.swift").is_file())
+        self.assertTrue((self.repo_root / "native" / "autofill_panel.swift").is_file())
 
     def test_companion_binary_executable_and_self_test(self) -> None:
         self.assertTrue(self.bin_path.exists(), "bin/tori-companion should be compiled")
@@ -131,6 +133,7 @@ class CompanionBinaryTests(unittest.TestCase):
         self.assertIn("READER_MARKDOWN_OK", proc.stdout)
         self.assertIn("WATCH_ALERT_CARD_OK", proc.stdout)
         self.assertIn("WATCHDOG_RECOVERY_OK", proc.stdout)
+        self.assertIn("AUTOFILL_ENGINE_OK", proc.stdout)
 
 
 if __name__ == "__main__":
