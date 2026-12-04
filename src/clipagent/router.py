@@ -885,6 +885,34 @@ class VertexRouterBackend:
         assert last_err is not None
         raise last_err
 
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        if self._transport is not None:
+            return self._transport(user_prompt)
+        gen_cfg: dict[str, Any] = {"temperature": 0.15}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        body = json.dumps(
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+        ).encode("utf-8")
+        return self._send_body_bytes(
+            body,
+            cancel_event=cancel_event,
+            request_timeout=min(self._timeout, 15.0),
+        )
+
 
 class OllamaRouterBackend:
     name = "ollama"
@@ -1016,6 +1044,39 @@ class OllamaRouterBackend:
             )
         )
 
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        if self._transport is not None:
+            return self._transport(user_prompt)
+        body_dict: dict[str, Any] = {
+            "model": self._model,
+            "temperature": 0.15,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if json_mode:
+            body_dict["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/chat/completions",
+            data=json.dumps(body_dict).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=min(self._timeout, 18.0)) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return str(body["choices"][0]["message"]["content"] or "")
+
 
 class GeminiRouterBackend:
     name = "gemini"
@@ -1111,11 +1172,67 @@ class GeminiRouterBackend:
             )
         )
 
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        if self._transport is not None:
+            return self._transport(user_prompt)
+        if not self._api_key:
+            raise RuntimeError("GEMINI_API_KEY is not set")
+        if self._api_key.startswith("AQ."):
+            vb = VertexRouterBackend(model=self._model, api_key=self._api_key)
+            return vb.generate_text(
+                system_prompt,
+                user_prompt,
+                json_mode=json_mode,
+                cancel_event=cancel_event,
+            )
+        gen_cfg: dict[str, Any] = {"temperature": 0.15}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._model}:generateContent?key={self._api_key}"
+        )
+        payload = json.dumps(
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": gen_cfg,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=min(self._timeout, 15.0)) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        return extract_candidate_json_text(body)
+
 
 class RuleBasedRouterBackend:
     """Fast local heuristic router for offline fallback & unit tests."""
 
     name = "rules"
+
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        return ""
 
     def classify(self, event: EnrichedEvent) -> RouteDecision:
         raw_text = event.snapshot.text.strip()
@@ -1327,3 +1444,26 @@ class IntentRouter:
                 ),
             )
         return decision
+
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("Stopped by user")
+        fn = getattr(self._backend, "generate_text", None)
+        if not callable(fn):
+            return ""
+        return str(
+            fn(
+                system_prompt,
+                user_prompt,
+                json_mode=json_mode,
+                cancel_event=cancel_event,
+            )
+            or ""
+        )

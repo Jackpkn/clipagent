@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
+from clipagent.local_memory import LocalMemoryStore
+from clipagent.router import IntentRouter, RuleBasedRouterBackend
 from clipagent.settings import load_user_settings, save_user_settings
 from clipagent.autofill import (
     AutofillStore,
@@ -11,6 +14,7 @@ from clipagent.autofill import (
     is_sensitive_field,
     is_sensitive_value,
     resolve_canonical_field_key,
+    run_smart_autofill,
 )
 
 
@@ -243,6 +247,139 @@ class AutofillSettingsAndVaultTests(unittest.TestCase):
             self.assertIsNone(
                 store.evaluate_blur_learning({"placeholder": "Work Email"}, "pawan@personal.dev")
             )
+
+
+class _StubLLMBackend:
+    name = "gemini"
+
+    def __init__(self, response_text: str) -> None:
+        self.response_text = response_text
+        self.calls: list[tuple[str, str]] = []
+
+    def classify(self, event):  # pragma: no cover - unused in smart autofill tests
+        raise NotImplementedError
+
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        self.calls.append((system_prompt, user_prompt))
+        return self.response_text
+
+
+class SmartAutofillTests(unittest.TestCase):
+    def test_smart_autofill_offline_rules_backend_runs_local_first_single_and_multi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AutofillStore(db_path=Path(tmp) / "memory.db")
+            store.add_or_update("email", "pawan@personal.dev", label="Email")
+            store.add_or_update("github_url", "https://github.com/Jackpkn", label="GitHub")
+            router = IntentRouter(backend=RuleBasedRouterBackend())
+
+            res = run_smart_autofill(
+                store,
+                {
+                    "request_id": "req-1",
+                    "app": "Safari",
+                    "url": "https://apply.example.com/form",
+                    "placeholder": "Email Address",
+                    "is_empty": True,
+                    "surrounding_fields": [
+                        {"field_index": 1, "placeholder": "GitHub URL", "is_empty": True},
+                        {"field_index": 2, "placeholder": "Why do you want to join?", "is_empty": True, "is_multiline": True},
+                    ],
+                },
+                router=router,
+            )
+            self.assertEqual(res["request_id"], "req-1")
+            self.assertEqual(res["mode"], "multi")
+            self.assertEqual(len(res["fills"]), 2)
+            self.assertEqual(res["fills"][0]["field_index"], 0)
+            self.assertEqual(res["fills"][0]["value"], "pawan@personal.dev")
+            self.assertEqual(res["fills"][0]["source"], "local")
+            self.assertEqual(res["fills"][1]["field_index"], 1)
+            self.assertEqual(res["fills"][1]["value"], "https://github.com/Jackpkn")
+            self.assertEqual(res["fills"][1]["source"], "local")
+
+            # Unmatched field on offline rules backend returns graceful notice.
+            empty_res = run_smart_autofill(
+                store,
+                {
+                    "request_id": "req-2",
+                    "app": "Safari",
+                    "placeholder": "Tell us your story",
+                    "is_empty": True,
+                    "is_multiline": True,
+                },
+                router=router,
+            )
+            self.assertEqual(empty_res["mode"], "none")
+            self.assertEqual(empty_res["fills"], [])
+            self.assertTrue(empty_res["notice"])
+
+    def test_smart_autofill_llm_fills_unmatched_and_scrubs_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "memory.db"
+            store = AutofillStore(db_path=db_path)
+            mem = LocalMemoryStore(db_path=db_path)
+            store.add_or_update("email", "pawan@personal.dev", label="Email")
+            mem.save_memory("Pawan built Tori, a local-first macOS AI assistant.", tags=["project"])
+
+            stub = _StubLLMBackend(
+                '```json\n{"fills": ['
+                '{"field_index": 1, "label": "Short Pitch", "value": "Built Tori, a local-first macOS AI assistant.", "confidence": 0.91},'
+                '{"field_index": 2, "label": "Secret Field", "value": "sk-proj-abcdefghijklmnopqrstuvwxyz123456", "confidence": 0.95},'
+                '{"field_index": 3, "label": "Password", "value": "hunter2", "confidence": 0.99}'
+                ']}\n```'
+            )
+            router = IntentRouter(backend=stub)
+            res = run_smart_autofill(
+                store,
+                {
+                    "request_id": "req-3",
+                    "app": "Google Chrome",
+                    "url": "https://apply.yc.com/form?secret=dropme",
+                    "placeholder": "Email",
+                    "is_empty": True,
+                    "surrounding_fields": [
+                        {"field_index": 1, "placeholder": "Describe what you are building", "is_empty": True, "is_multiline": True},
+                        {"field_index": 2, "placeholder": "Notes", "is_empty": True},
+                        {"field_index": 3, "placeholder": "Password", "role": "AXSecureTextField", "is_empty": True},
+                    ],
+                },
+                router=router,
+                memory_store=mem,
+            )
+            self.assertEqual(len(stub.calls), 1)
+            # URL query string and password field must never be sent to LLM prompt; memory must be included.
+            self.assertNotIn("dropme", stub.calls[0][1])
+            self.assertNotIn("Password", stub.calls[0][1])
+            self.assertIn("Pawan built Tori", stub.calls[0][1])
+
+            self.assertEqual(res["mode"], "multi")
+            self.assertEqual([f["field_index"] for f in res["fills"]], [0, 1])
+            self.assertEqual(res["fills"][0]["source"], "local")
+            self.assertEqual(res["fills"][1]["source"], "ai")
+            self.assertEqual(res["fills"][1]["value"], "Built Tori, a local-first macOS AI assistant.")
+
+    def test_smart_autofill_respects_cancel_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AutofillStore(db_path=Path(tmp) / "memory.db")
+            stub = _StubLLMBackend('{"fills": [{"field_index": 0, "label": "Pitch", "value": "Hi", "confidence": 0.9}]}')
+            router = IntentRouter(backend=stub)
+            cancel = threading.Event()
+            cancel.set()
+            res = run_smart_autofill(
+                store,
+                {"request_id": "req-4", "app": "Safari", "placeholder": "Tell us more", "is_empty": True},
+                router=router,
+                cancel_event=cancel,
+            )
+            self.assertEqual(stub.calls, [])
+            self.assertEqual(res["fills"], [])
 
 
 if __name__ == "__main__":

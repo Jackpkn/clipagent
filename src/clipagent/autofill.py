@@ -788,3 +788,234 @@ class AutofillStore:
             "app": str(field_ctx.get("app") or ""),
             "bundle_id": str(field_ctx.get("bundle_id") or ""),
         }
+
+
+_SMART_AUTOFILL_SYSTEM_PROMPT = (
+    "You are Tori's macOS Smart Autofill engine. Given target form fields, the user's saved "
+    "autofill profile entries, and concise personal memory, return ONLY accurate, concise values "
+    "to fill the requested fields. Never invent facts you do not know, never output secrets, "
+    "passwords, OTPs, payment cards, or placeholders. Reply strictly as JSON: "
+    '{"fills": [{"field_index": 0, "label": "...", "value": "...", "confidence": 0.9}]}. '
+    "Omit any field you cannot fill reliably."
+)
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    text = str(raw_text or "").strip()
+    if not text:
+        return {}
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _field_display_label(field_ctx: dict[str, Any], fallback_idx: int) -> str:
+    for key in ("linked_label", "placeholder", "title", "description", "dom_id", "label"):
+        val = str(field_ctx.get(key) or "").strip()
+        if val:
+            return val[:60]
+    return f"Field {fallback_idx + 1}"
+
+
+def run_smart_autofill(
+    store: AutofillStore,
+    field_ctx: dict[str, Any],
+    *,
+    router: Any | None = None,
+    memory_store: Any | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    request_id = str(field_ctx.get("request_id") or "")
+    if cancel_event is not None and cancel_event.is_set():
+        return {"request_id": request_id, "fills": [], "mode": "none", "notice": ""}
+    if is_sensitive_field(field_ctx):
+        return {
+            "request_id": request_id,
+            "fills": [],
+            "mode": "none",
+            "notice": "Skipped sensitive field",
+        }
+
+    app_name = str(field_ctx.get("app") or "")
+    bundle_id = str(field_ctx.get("bundle_id") or "")
+    window_title = str(field_ctx.get("window_title") or "")
+    url_host = extract_url_host(str(field_ctx.get("url") or ""))
+
+    # Build indexed candidate list: 0 = focused field, 1..N = empty surrounding fields.
+    indexed_fields: list[tuple[int, dict[str, Any]]] = [(0, dict(field_ctx))]
+    raw_surrounding = field_ctx.get("surrounding_fields")
+    if isinstance(raw_surrounding, list):
+        for pos, item in enumerate(raw_surrounding[:12], start=1):
+            if not isinstance(item, dict):
+                continue
+            f_idx = int(item.get("field_index", pos))
+            if f_idx == 0:
+                continue
+            merged = dict(item)
+            merged.setdefault("app", app_name)
+            merged.setdefault("bundle_id", bundle_id)
+            merged.setdefault("window_title", window_title)
+            merged.setdefault("url", field_ctx.get("url") or "")
+            if is_sensitive_field(merged):
+                continue
+            indexed_fields.append((f_idx, merged))
+
+    fills_by_index: dict[int, dict[str, Any]] = {}
+    unmatched: list[tuple[int, dict[str, Any]]] = []
+
+    # Phase 1: Instant local deterministic pass across all eligible fields.
+    for f_idx, f_ctx in indexed_fields:
+        if is_sensitive_field(f_ctx):
+            continue
+        matches = store.match_field(f_ctx, limit=1, min_score=0.58)
+        if matches:
+            top = matches[0]
+            fills_by_index[f_idx] = {
+                "field_index": f_idx,
+                "label": str(top["label"]),
+                "value": str(top["value"]),
+                "source": "local",
+                "confidence": float(top["score"]),
+                "entry_id": int(top["id"]),
+                "profile": str(top["profile"]),
+            }
+        else:
+            unmatched.append((f_idx, f_ctx))
+
+    # Phase 2: LLM fill for remaining unmatched/open-ended fields when configured.
+    backend_name = str(getattr(router, "backend_name", "rules") or "rules")
+    if (
+        unmatched
+        and router is not None
+        and backend_name != "rules"
+        and (cancel_event is None or not cancel_event.is_set())
+    ):
+        allowed_indices = {f_idx for f_idx, _ in unmatched}
+        unmatched_by_index = {f_idx: f_ctx for f_idx, f_ctx in unmatched}
+        safe_fields_payload = [
+            {
+                "field_index": f_idx,
+                "label": _field_display_label(f_ctx, f_idx),
+                "placeholder": str(f_ctx.get("placeholder") or "")[:120],
+                "dom_id": str(f_ctx.get("dom_id") or "")[:80],
+                "is_multiline": bool(f_ctx.get("is_multiline")),
+            }
+            for f_idx, f_ctx in unmatched
+        ]
+        entries_payload = [
+            {
+                "key": e["field_key"],
+                "label": e["label"],
+                "profile": e["profile"],
+                "value": e["value"],
+            }
+            for e in store.list_entries()[:40]
+            if not is_sensitive_value(e["value"])
+        ]
+
+        memory_context = ""
+        if memory_store is not None:
+            query_hint = " ".join(
+                f["label"] + " " + f["placeholder"] for f in safe_fields_payload
+            ).strip()
+            try:
+                if hasattr(memory_store, "recall_context"):
+                    memory_context = str(
+                        memory_store.recall_context(query_hint or window_title or app_name) or ""
+                    )[:1800]
+                else:
+                    blocks: list[str] = []
+                    if hasattr(memory_store, "render_l0_core_block"):
+                        core = str(memory_store.render_l0_core_block(max_chars=900) or "").strip()
+                        if core:
+                            blocks.append(core)
+                    if hasattr(memory_store, "search_memories"):
+                        hits = memory_store.search_memories(query_hint or window_title or app_name, limit=5)
+                        for hit in hits or []:
+                            summary = str(hit.get("summary") or "").strip()
+                            if summary and summary not in "\n".join(blocks):
+                                blocks.append(f"- {summary}")
+                    memory_context = "\n".join(blocks)[:1800]
+            except Exception:
+                memory_context = ""
+
+        prompt_obj = {
+            "app": app_name,
+            "host": url_host,
+            "window_title": scrub_local_secrets(window_title)[:160],
+            "fields_to_fill": safe_fields_payload,
+            "saved_profile": entries_payload,
+            "personal_memory": scrub_local_secrets(memory_context),
+        }
+        try:
+            raw_reply = router.generate_text(
+                _SMART_AUTOFILL_SYSTEM_PROMPT,
+                json.dumps(prompt_obj, ensure_ascii=False),
+                json_mode=True,
+                cancel_event=cancel_event,
+            )
+            parsed = _extract_json_object(raw_reply)
+            raw_fills = parsed.get("fills")
+            if isinstance(raw_fills, list):
+                for item in raw_fills:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        f_idx = int(item.get("field_index"))
+                    except (TypeError, ValueError):
+                        continue
+                    if f_idx not in allowed_indices or f_idx in fills_by_index:
+                        continue
+                    val = str(item.get("value") or "").strip()
+                    if not val or is_sensitive_value(val):
+                        continue
+                    conf = float(item.get("confidence", 0.75) or 0.75)
+                    if conf < 0.5:
+                        continue
+                    fills_by_index[f_idx] = {
+                        "field_index": f_idx,
+                        "label": str(item.get("label") or "").strip()
+                        or _field_display_label(unmatched_by_index[f_idx], f_idx),
+                        "value": val,
+                        "source": "ai",
+                        "confidence": round(min(1.0, max(0.0, conf)), 3),
+                        "entry_id": None,
+                        "profile": "ai",
+                    }
+        except Exception:
+            pass
+
+    ordered_fills = [fills_by_index[idx] for idx in sorted(fills_by_index.keys())]
+    if len(ordered_fills) > 1:
+        mode = "multi"
+        notice = f"Ready to fill {len(ordered_fills)} fields"
+    elif len(ordered_fills) == 1:
+        mode = "single"
+        notice = ""
+    else:
+        mode = "none"
+        if backend_name == "rules":
+            notice = "No local match — configure AI in Tori to smart-fill custom fields"
+        else:
+            notice = "No matching autofill info found for this field"
+
+    return {
+        "request_id": request_id,
+        "fills": ordered_fills,
+        "mode": mode,
+        "notice": notice,
+    }
