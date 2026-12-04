@@ -15,6 +15,9 @@ DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "ignored_apps": [],
     "preferred_backend": "auto",
     "preferred_model": "",
+    "autofill_enabled": True,
+    "autofill_learn_prompts": True,
+    "autofill_muted_apps": [],
 }
 
 
@@ -53,6 +56,7 @@ def settings_file_path(state_dir: Path) -> Path:
 def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
     base = dict(DEFAULT_USER_SETTINGS)
     base["ignored_apps"] = []
+    base["autofill_muted_apps"] = []
     root = (state_dir or default_state_dir()).expanduser()
     migrate_legacy_state_dir_if_needed(root)
     path = settings_file_path(root)
@@ -77,6 +81,15 @@ def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
             pref_m = str(raw.get("preferred_model") or "").strip()
             if pref_m:
                 base["preferred_model"] = pref_m
+            if "autofill_enabled" in raw:
+                base["autofill_enabled"] = bool(raw["autofill_enabled"])
+            if "autofill_learn_prompts" in raw:
+                base["autofill_learn_prompts"] = bool(raw["autofill_learn_prompts"])
+            raw_af_muted = raw.get("autofill_muted_apps")
+            if isinstance(raw_af_muted, list):
+                base["autofill_muted_apps"] = sorted(
+                    {str(a).strip() for a in raw_af_muted if str(a).strip()}
+                )
     except Exception:
         pass
     return base
@@ -93,6 +106,12 @@ def save_user_settings(
     clear_ignored_apps: bool = False,
     preferred_backend: str | None = None,
     preferred_model: str | None = None,
+    autofill_enabled: bool | None = None,
+    autofill_learn_prompts: bool | None = None,
+    autofill_muted_apps: list[str] | None = None,
+    mute_autofill_app: str | None = None,
+    unmute_autofill_app: str | None = None,
+    clear_autofill_muted_apps: bool = False,
 ) -> dict[str, Any]:
     root = (state_dir or default_state_dir()).expanduser()
     migrate_legacy_state_dir_if_needed(root)
@@ -106,6 +125,10 @@ def save_user_settings(
         current["preferred_backend"] = cand if cand in VALID_BACKENDS else "auto"
     if preferred_model is not None:
         current["preferred_model"] = preferred_model.strip()
+    if autofill_enabled is not None:
+        current["autofill_enabled"] = bool(autofill_enabled)
+    if autofill_learn_prompts is not None:
+        current["autofill_learn_prompts"] = bool(autofill_learn_prompts)
 
     apps_set = {str(a).strip() for a in current.get("ignored_apps", []) if str(a).strip()}
     if clear_ignored_apps:
@@ -118,6 +141,20 @@ def save_user_settings(
         target_lower = unignore_app.strip().lower()
         apps_set = {a for a in apps_set if a.lower() != target_lower}
     current["ignored_apps"] = sorted(apps_set)
+
+    af_muted_set = {
+        str(a).strip() for a in current.get("autofill_muted_apps", []) if str(a).strip()
+    }
+    if clear_autofill_muted_apps:
+        af_muted_set.clear()
+    if autofill_muted_apps is not None:
+        af_muted_set = {str(a).strip() for a in autofill_muted_apps if str(a).strip()}
+    if mute_autofill_app and mute_autofill_app.strip():
+        af_muted_set.add(mute_autofill_app.strip())
+    if unmute_autofill_app and unmute_autofill_app.strip():
+        target_lower = unmute_autofill_app.strip().lower()
+        af_muted_set = {a for a in af_muted_set if a.lower() != target_lower}
+    current["autofill_muted_apps"] = sorted(af_muted_set)
 
     root.mkdir(parents=True, exist_ok=True)
     settings_file_path(root).write_text(
