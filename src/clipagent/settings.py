@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
+import tempfile
+import threading
 from typing import Any
 
 DEFAULT_STATE_DIR_STR = "~/.tori"
+_SETTINGS_LOCK = threading.RLock()
 VALID_CALENDAR_TARGETS = frozenset({"apple-calendar", "gcal", "both"})
 VALID_BACKENDS = frozenset({"auto", "vertex", "gemini", "ollama", "rules"})
 
@@ -54,6 +58,11 @@ def settings_file_path(state_dir: Path) -> Path:
 
 
 def load_user_settings(state_dir: Path | None = None) -> dict[str, Any]:
+    with _SETTINGS_LOCK:
+        return _load_user_settings_unlocked(state_dir)
+
+
+def _load_user_settings_unlocked(state_dir: Path | None = None) -> dict[str, Any]:
     base = dict(DEFAULT_USER_SETTINGS)
     base["ignored_apps"] = []
     base["autofill_muted_apps"] = []
@@ -113,52 +122,71 @@ def save_user_settings(
     unmute_autofill_app: str | None = None,
     clear_autofill_muted_apps: bool = False,
 ) -> dict[str, Any]:
-    root = (state_dir or default_state_dir()).expanduser()
-    migrate_legacy_state_dir_if_needed(root)
-    current = load_user_settings(root)
-    if paused is not None:
-        current["paused"] = bool(paused)
-    if calendar_target and calendar_target.lower() in VALID_CALENDAR_TARGETS:
-        current["calendar_target"] = calendar_target.lower()
-    if preferred_backend is not None:
-        cand = preferred_backend.strip().lower()
-        current["preferred_backend"] = cand if cand in VALID_BACKENDS else "auto"
-    if preferred_model is not None:
-        current["preferred_model"] = preferred_model.strip()
-    if autofill_enabled is not None:
-        current["autofill_enabled"] = bool(autofill_enabled)
-    if autofill_learn_prompts is not None:
-        current["autofill_learn_prompts"] = bool(autofill_learn_prompts)
+    with _SETTINGS_LOCK:
+        root = (state_dir or default_state_dir()).expanduser()
+        migrate_legacy_state_dir_if_needed(root)
+        current = _load_user_settings_unlocked(root)
+        if paused is not None:
+            current["paused"] = bool(paused)
+        if calendar_target and calendar_target.lower() in VALID_CALENDAR_TARGETS:
+            current["calendar_target"] = calendar_target.lower()
+        if preferred_backend is not None:
+            cand = preferred_backend.strip().lower()
+            current["preferred_backend"] = cand if cand in VALID_BACKENDS else "auto"
+        if preferred_model is not None:
+            current["preferred_model"] = preferred_model.strip()
+        if autofill_enabled is not None:
+            current["autofill_enabled"] = bool(autofill_enabled)
+        if autofill_learn_prompts is not None:
+            current["autofill_learn_prompts"] = bool(autofill_learn_prompts)
 
-    apps_set = {str(a).strip() for a in current.get("ignored_apps", []) if str(a).strip()}
-    if clear_ignored_apps:
-        apps_set.clear()
-    if ignored_apps is not None:
-        apps_set = {str(a).strip() for a in ignored_apps if str(a).strip()}
-    if ignore_app and ignore_app.strip():
-        apps_set.add(ignore_app.strip())
-    if unignore_app and unignore_app.strip():
-        target_lower = unignore_app.strip().lower()
-        apps_set = {a for a in apps_set if a.lower() != target_lower}
-    current["ignored_apps"] = sorted(apps_set)
+        apps_set = {str(a).strip() for a in current.get("ignored_apps", []) if str(a).strip()}
+        if clear_ignored_apps:
+            apps_set.clear()
+        if ignored_apps is not None:
+            apps_set = {str(a).strip() for a in ignored_apps if str(a).strip()}
+        if ignore_app and ignore_app.strip():
+            apps_set.add(ignore_app.strip())
+        if unignore_app and unignore_app.strip():
+            target_lower = unignore_app.strip().lower()
+            apps_set = {a for a in apps_set if a.lower() != target_lower}
+        current["ignored_apps"] = sorted(apps_set)
 
-    af_muted_set = {
-        str(a).strip() for a in current.get("autofill_muted_apps", []) if str(a).strip()
-    }
-    if clear_autofill_muted_apps:
-        af_muted_set.clear()
-    if autofill_muted_apps is not None:
-        af_muted_set = {str(a).strip() for a in autofill_muted_apps if str(a).strip()}
-    if mute_autofill_app and mute_autofill_app.strip():
-        af_muted_set.add(mute_autofill_app.strip())
-    if unmute_autofill_app and unmute_autofill_app.strip():
-        target_lower = unmute_autofill_app.strip().lower()
-        af_muted_set = {a for a in af_muted_set if a.lower() != target_lower}
-    current["autofill_muted_apps"] = sorted(af_muted_set)
+        af_muted_set = {
+            str(a).strip() for a in current.get("autofill_muted_apps", []) if str(a).strip()
+        }
+        if clear_autofill_muted_apps:
+            af_muted_set.clear()
+        if autofill_muted_apps is not None:
+            af_muted_set = {str(a).strip() for a in autofill_muted_apps if str(a).strip()}
+        if mute_autofill_app and mute_autofill_app.strip():
+            af_muted_set.add(mute_autofill_app.strip())
+        if unmute_autofill_app and unmute_autofill_app.strip():
+            target_lower = unmute_autofill_app.strip().lower()
+            af_muted_set = {a for a in af_muted_set if a.lower() != target_lower}
+        current["autofill_muted_apps"] = sorted(af_muted_set)
 
-    root.mkdir(parents=True, exist_ok=True)
-    settings_file_path(root).write_text(
-        json.dumps(current, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    return current
+        root.mkdir(parents=True, exist_ok=True)
+        target = settings_file_path(root)
+        payload = json.dumps(current, indent=2, sort_keys=True) + "\n"
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(root),
+                prefix=".settings.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                fh.write(payload)
+                tmp_path = fh.name
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        return current

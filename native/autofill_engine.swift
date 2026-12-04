@@ -293,14 +293,26 @@ enum AutofillSafetyFilter {
 
     static let omniboxMarkers: [String] = [
         "address and search bar",
+        "address and search",
         "smart search field",
         "search or enter website name",
+        "search or enter url",
+        "search with google or enter address",
+        "enter address",
         "location bar",
+        "open location",
+        "url bar",
+        "search bar",
         "spotlight",
     ]
 
+    private static let camelBoundaryRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"([a-z])([A-Z])"#,
+        options: []
+    )
+
     private static let sensitiveRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?i)(?:\b(?:password|passwd|passcode|passphrase|otp|totp|2fa|mfa|cvv|cvc|csc|ssn|iban|swift|bic|secret|token|apikey|bearer|pwd)\b|cc[-_ ]?(?:number|csc|exp)|card[-_ ]?number|credit[-_ ]?card|debit[-_ ]?card|verification[-_ ]?code|security[-_ ]?code|one[-_ ]?time[-_ ]?(?:code|passcode|password)|social[-_ ]?security|routing[-_ ]?number|account[-_ ]?number|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|secret[-_ ]?key|\batm[-_ ]?pin\b|\bsecurity[-_ ]?pin\b|(?<!pin)(?<!postal)(?<!zip)\bpin\b(?!\s*code))"#,
+        pattern: #"(?i)(?:\b(?:password|passwd|passcode|passphrase|otp|totp|2fa|mfa|cvv|cvc|csc|ssn|iban|swift|bic|secret|token|apikey|bearer|pwd)\b|cc[-_ ]?(?:number|csc|exp)|card[-_ ]?number|credit[-_ ]?card|debit[-_ ]?card|verification[-_ ]?code|security[-_ ]?code|one[-_ ]?time[-_ ]?(?:code|passcode|password)|social[-_ ]?security|routing[-_ ]?number|account[-_ ]?number|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|secret[-_ ]?key|\batm[-_ ]?pin\b|\bsecurity[-_ ]?pin\b|(?<!postal\s)(?<!zip\s)(?<!india\s)\bpin\b)"#,
         options: []
     )
 
@@ -352,6 +364,20 @@ enum AutofillSafetyFilter {
         return true
     }
 
+    private static func expandIdentifierTokens(_ text: String) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let camelSplit = camelBoundaryRegex?.stringByReplacingMatches(
+            in: text,
+            options: [],
+            range: range,
+            withTemplate: "$1 $2"
+        ) ?? text
+        let spaced = camelSplit
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+        return spaced.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
     static func isSensitiveElement(role: String, subrole: String, signals: String) -> Bool {
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
             return true
@@ -360,8 +386,13 @@ enum AutofillSafetyFilter {
         guard !trimmed.isEmpty, let regex = sensitiveRegex else {
             return false
         }
-        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-        return regex.firstMatch(in: trimmed, options: [], range: range) != nil
+        let rawRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if regex.firstMatch(in: trimmed, options: [], range: rawRange) != nil {
+            return true
+        }
+        let expanded = expandIdentifierTokens(trimmed)
+        let expRange = NSRange(expanded.startIndex..<expanded.endIndex, in: expanded)
+        return regex.firstMatch(in: expanded, options: [], range: expRange) != nil
     }
 }
 
@@ -568,10 +599,18 @@ final class AutofillEngine {
         self.autofillMutedApps = autofillMutedApps
         self.ignoredApps = ignoredApps
         if !enabled || paused {
+            invalidatePendingRequests(cancelRemoteAI: true)
             onDismissUI?()
         }
         if isRunning {
             refreshTrustAndAttachIfReady()
+        }
+    }
+
+    func invalidatePendingRequests(cancelRemoteAI: Bool = false) {
+        _ = nextRequestId()
+        if cancelRemoteAI {
+            onEmitIPC?(["type": "autofill_cancel_ai"])
         }
     }
 
@@ -657,6 +696,7 @@ final class AutofillEngine {
 
     private func handleFrontmostAppChanged() {
         checkTrackedBlurTransition(newElement: nil)
+        invalidatePendingRequests(cancelRemoteAI: true)
         onDismissUI?()
         suppressedElement = nil
         activeFocusedElement = nil
@@ -850,17 +890,22 @@ final class AutofillEngine {
         activeFocusedElement = element
 
         if let supp = suppressedElement, CFEqual(supp, element) {
+            invalidatePendingRequests(cancelRemoteAI: false)
             return
         }
         suppressedElement = nil
 
-        guard autofillEnabled, !isPaused else { return }
+        guard autofillEnabled, !isPaused else {
+            invalidatePendingRequests(cancelRemoteAI: true)
+            return
+        }
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
         let appName = front.localizedName ?? ""
         let bundleId = front.bundleIdentifier ?? ""
 
         // Quiet developer apps skip focus auto-popups and passive blur learning (still allow explicit Option+A).
         if AutofillSafetyFilter.isQuietApp(appName: appName, bundleId: bundleId, ignoredApps: ignoredApps) {
+            invalidatePendingRequests(cancelRemoteAI: true)
             activeFieldSnapshot = nil
             return
         }
@@ -1049,12 +1094,36 @@ final class AutofillEngine {
         }
     }
 
+    private func canSafelyInsertIntoFrontmostApp() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let appName = front.localizedName ?? ""
+        let bundleId = front.bundleIdentifier ?? ""
+        if AutofillSafetyFilter.isHardBlockedApp(
+            appName: appName,
+            bundleId: bundleId,
+            autofillMutedApps: autofillMutedApps
+        ) {
+            return false
+        }
+        if let el = activeFocusedElement {
+            let role = afAXString(el, kAXRoleAttribute)
+            let subrole = afAXString(el, kAXSubroleAttribute)
+            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+                return false
+            }
+        }
+        return true
+    }
+
     func insertTextIntoFocusedField(_ text: String, replaceExisting: Bool = false) {
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, canSafelyInsertIntoFrontmostApp() else { return }
         suppressObserverUntil = Date().addingTimeInterval(0.35)
         trackedBlurElement = nil
         trackedBlurSnapshot = nil
         trackedBlurInitialEmpty = false
+
+        // Suppress Tori's clipboard watcher across both our self-copy AND the 180ms restore.
+        onEmitIPC?(["type": "autofill_suppress_clipboard", "duration_sec": 1.0])
 
         let targetEl = activeFocusedElement
         let pb = NSPasteboard.general
@@ -1082,11 +1151,14 @@ final class AutofillEngine {
     }
 
     func applyMultiFieldFills(_ items: [AutofillMultiFillItem]) -> Int {
-        guard !items.isEmpty else { return 0 }
+        guard !items.isEmpty, canSafelyInsertIntoFrontmostApp() else { return 0 }
+        let suppressSec = 1.2 + Double(items.count) * 0.14
         suppressObserverUntil = Date().addingTimeInterval(0.45 + Double(items.count) * 0.1)
         trackedBlurElement = nil
         trackedBlurSnapshot = nil
         trackedBlurInitialEmpty = false
+
+        onEmitIPC?(["type": "autofill_suppress_clipboard", "duration_sec": suppressSec])
 
         let pb = NSPasteboard.general
         let snapshot = PasteboardSnapshot.capture(from: pb)
@@ -1095,6 +1167,9 @@ final class AutofillEngine {
 
         for item in items {
             guard let el = capturedFormElements[item.fieldIndex] else { continue }
+            let role = afAXString(el, kAXRoleAttribute)
+            let subrole = afAXString(el, kAXSubroleAttribute)
+            if role == "AXSecureTextField" || subrole == "AXSecureTextField" { continue }
             _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             usleep(45_000)
             lastChangeCount = writeSelfMarkedPasteboard(item.value, pb: pb)

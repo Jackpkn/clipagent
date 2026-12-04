@@ -30,18 +30,18 @@ const FOOTER_COLUMNS: FooterColumn[] = [
     heading: "Install",
     links: [
       { label: "Download macOS .dmg", href: TORI_LINKS.dmgDownload, external: true },
-      { label: "Build from Source", href: "#install" },
+      { label: "Build from Source", href: "#download" },
       { label: `Releases (${TORI_VERSION})`, href: TORI_LINKS.releaseTag, external: true },
-      { label: "CLI Reference", href: "#install" },
+      { label: "CLI Reference", href: "#download" },
     ],
   },
   {
     heading: "Backends",
     links: [
-      { label: "Vertex AI", href: "#models" },
-      { label: "Gemini API Key", href: "#models" },
-      { label: "Local Ollama", href: "#models" },
-      { label: "Offline Mode", href: "#models" },
+      { label: "Vertex AI", href: "#privacy" },
+      { label: "Gemini API Key", href: "#privacy" },
+      { label: "Local Ollama", href: "#privacy" },
+      { label: "Offline Mode", href: "#privacy" },
     ],
   },
   {

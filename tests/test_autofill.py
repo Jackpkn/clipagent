@@ -11,8 +11,11 @@ import unittest
 from contextlib import redirect_stdout
 
 from clipagent.cli import main as cli_main
-from clipagent.companion_ipc import CompanionIPCServer
+from clipagent.companion_ipc import CompanionIPCServer, build_copy_nudge_event
+from clipagent.gatekeeper import Gatekeeper
 from clipagent.local_memory import LocalMemoryStore
+from clipagent.memory_client import MemoryClient
+from clipagent.models import ClipboardSnapshot
 from clipagent.router import IntentRouter, RuleBasedRouterBackend
 from clipagent.settings import load_user_settings, save_user_settings
 from clipagent.autofill import (
@@ -627,6 +630,207 @@ class AutofillIPCAndCLITests(unittest.TestCase):
             with redirect_stdout(buf5):
                 cli_main(["autofill", "list", "--state-dir", tmp, "--json"])
             self.assertEqual(json.loads(buf5.getvalue()), [])
+
+
+class FinalReviewRegressionTests(unittest.TestCase):
+    def test_c1_clipboard_restore_suppression_blocks_copy_nudge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            store = AutofillStore(db_path=state_dir / "memory.db")
+            gk = Gatekeeper()
+
+            # 1. Self-marked pasteboard must be blocked by Gatekeeper directly.
+            self_snap = ClipboardSnapshot(
+                change_count=10,
+                text="pawan@personal.dev",
+                types=("public.utf8-plain-text", "app.tori.self-copy"),
+                frontmost_app="Safari",
+            )
+            self.assertFalse(gk.evaluate(self_snap).allowed)
+
+            # 2. IPC autofill_suppress_clipboard activates cooldown so restored clipboard
+            #    (without self-copy marker) never fires a false copy-nudge popup.
+            ipc = CompanionIPCServer(state_dir / "companion.sock")
+            dispatcher = AutofillIPCDispatcher(
+                store=store,
+                state_dir=state_dir,
+                ipc=ipc,
+                get_router=lambda: None,
+                get_memory_store=lambda: None,
+                on_suppress_clipboard=gk.suppress_for,
+            )
+            self.assertTrue(
+                dispatcher.handle_message({"type": "autofill_suppress_clipboard", "duration_sec": 0.5})
+            )
+            restored_snap = ClipboardSnapshot(
+                change_count=11,
+                text="User's prior clipboard text",
+                types=("public.utf8-plain-text",),
+                frontmost_app="Safari",
+            )
+            self.assertFalse(gk.evaluate(restored_snap, allow_duplicate=True).allowed)
+            self.assertIsNone(build_copy_nudge_event(restored_snap, gatekeeper=gk))
+
+    def test_c3_smart_autofill_reads_real_memory_client(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "memory.db"
+            LocalMemoryStore(db_path=db_path).save_memory(
+                "Pawan built Tori, a local-first macOS AI assistant.",
+                tags=["project"],
+            )
+            mem_client = MemoryClient(
+                base_url="http://127.0.0.1:1",
+                connect_timeout=0.05,
+                read_timeout=0.05,
+                local_db_path=db_path,
+            )
+            store = AutofillStore(db_path=db_path)
+            stub = _StubLLMBackend(
+                '{"fills": [{"field_index": 0, "label": "Pitch", "value": "Tori macOS AI", "confidence": 0.9}]}'
+            )
+            router = IntentRouter(backend=stub)
+            res = run_smart_autofill(
+                store,
+                {"request_id": "mc-1", "app": "Safari", "placeholder": "What are you building?", "is_empty": True},
+                router=router,
+                memory_store=mem_client,
+            )
+            self.assertEqual(len(stub.calls), 1)
+            self.assertIn("Pawan built Tori", stub.calls[0][1])
+            self.assertEqual(res["fills"][0]["value"], "Tori macOS AI")
+
+    def test_i4_sensitive_regex_handles_underscore_camelcase_and_pin_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AutofillStore(db_path=Path(tmp) / "memory.db")
+            for ctx in (
+                {"dom_id": "user_password"},
+                {"dom_id": "email_otp"},
+                {"dom_id": "card_cvv"},
+                {"dom_id": "auth_token"},
+                {"dom_id": "confirmPassword"},
+                {"placeholder": "Enter your PIN code"},
+                {"linked_label": "Bank PIN code"},
+            ):
+                self.assertTrue(is_sensitive_field(ctx), f"Expected sensitive: {ctx}")
+                self.assertEqual(resolve_canonical_field_key(ctx), "")
+
+            # Postal PIN code / Pincode remains eligible as postal_code.
+            self.assertFalse(is_sensitive_field({"placeholder": "Postal PIN Code"}))
+            self.assertEqual(resolve_canonical_field_key({"placeholder": "Postal PIN Code"}), "postal_code")
+            self.assertFalse(is_sensitive_field({"placeholder": "Pincode"}))
+            self.assertEqual(resolve_canonical_field_key({"placeholder": "Pincode"}), "postal_code")
+
+            with self.assertRaises(ValueError):
+                store.add_or_update("user_password", "not-a-secret-value")
+
+    def test_i5_autofill_cancel_ai_cancels_inflight_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            store = AutofillStore(db_path=state_dir / "memory.db")
+            router = IntentRouter(backend=_DelayedLLMBackend(0.15, "Should Not Arrive"))
+            broadcasted: list[dict] = []
+
+            class _FakeIPC:
+                def broadcast(self, ev: dict) -> None:
+                    broadcasted.append(ev)
+
+            dispatcher = AutofillIPCDispatcher(
+                store=store,
+                state_dir=state_dir,
+                ipc=_FakeIPC(),
+                get_router=lambda: router,
+                get_memory_store=lambda: None,
+            )
+            dispatcher.handle_message(
+                {
+                    "type": "autofill_ai_fill",
+                    "request_id": "ai-cancel-me",
+                    "placeholder": "Tell us about yourself",
+                    "app": "Safari",
+                }
+            )
+            time.sleep(0.02)
+            self.assertTrue(dispatcher.handle_message({"type": "autofill_cancel_ai"}))
+            time.sleep(0.22)
+            self.assertEqual(broadcasted, [])
+
+    def test_i6_matcher_does_not_spam_unrelated_single_token_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AutofillStore(db_path=Path(tmp) / "memory.db")
+            store.add_or_update("full_name", "Pawan Kumar", label="Full Name")
+            store.add_or_update("email", "pawan@personal.dev", label="Email")
+            store.add_or_update("street_address", "221B Baker Street", label="Street Address")
+
+            for unrelated in (
+                {"placeholder": "Repository name", "app": "Safari"},
+                {"placeholder": "Email Subject", "app": "Mail"},
+                {"placeholder": "IP Address", "app": "Terminal"},
+                {"placeholder": "Search with Google or enter address", "app": "Firefox"},
+            ):
+                self.assertEqual(store.match_field(unrelated), [], f"Unexpected spam match for {unrelated}")
+
+            # Genuine profile fields still match strongly.
+            self.assertEqual(store.match_field({"placeholder": "Your Full Name"})[0]["value"], "Pawan Kumar")
+            self.assertEqual(store.match_field({"placeholder": "Email Address"})[0]["value"], "pawan@personal.dev")
+            self.assertEqual(store.match_field({"placeholder": "Street Address"})[0]["value"], "221B Baker Street")
+
+    def test_i7_site_footer_anchors_exist_on_page(self) -> None:
+        import re
+
+        repo_root = Path(__file__).resolve().parents[1]
+        sections_dir = repo_root / "website" / "src" / "components" / "sections"
+        footer_src = (sections_dir / "site-footer.tsx").read_text(encoding="utf-8")
+        footer_anchors = set(re.findall(r'href:\s*"#([a-z0-9\-]+)"', footer_src))
+        self.assertTrue(footer_anchors)
+
+        defined_ids: set[str] = set()
+        for tsx in sections_dir.glob("*.tsx"):
+            defined_ids.update(re.findall(r'id="([a-z0-9\-]+)"', tsx.read_text(encoding="utf-8")))
+        missing = footer_anchors - defined_ids
+        self.assertEqual(missing, set(), f"Dead footer anchors: {missing}")
+
+    def test_i8_settings_concurrent_save_and_load_is_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            errors: list[Exception] = []
+
+            def writer_ignored() -> None:
+                try:
+                    for i in range(25):
+                        save_user_settings(state_dir, ignore_app=f"IgnoredApp{i}")
+                except Exception as exc:
+                    errors.append(exc)
+
+            def writer_autofill() -> None:
+                try:
+                    for i in range(25):
+                        save_user_settings(state_dir, mute_autofill_app=f"MutedApp{i}")
+                except Exception as exc:
+                    errors.append(exc)
+
+            def reader() -> None:
+                try:
+                    for _ in range(50):
+                        cfg = load_user_settings(state_dir)
+                        self.assertIsInstance(cfg["ignored_apps"], list)
+                        self.assertIsInstance(cfg["autofill_muted_apps"], list)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=writer_ignored),
+                threading.Thread(target=writer_autofill),
+                threading.Thread(target=reader),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            final = load_user_settings(state_dir)
+            self.assertEqual(len(final["ignored_apps"]), 25)
+            self.assertEqual(len(final["autofill_muted_apps"]), 25)
 
 
 if __name__ == "__main__":

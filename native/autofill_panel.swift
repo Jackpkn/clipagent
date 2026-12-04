@@ -990,6 +990,16 @@ final class AutofillOverlayController {
         canAIFill: Bool,
         fieldFrame: CGRect
     ) {
+        // Drop stale responses BEFORE touching autoHideTask or any active overlay (e.g. .learn / .multiPreview).
+        if !state.activeRequestId.isEmpty && !requestId.isEmpty && requestId != state.activeRequestId {
+            return
+        }
+        if items.isEmpty {
+            if case .suggestions = state.mode {
+                hideOverlay()
+            }
+            return
+        }
         autoHideTask?.cancel()
         guard state.applySuggestions(
             requestId: requestId,
@@ -997,9 +1007,6 @@ final class AutofillOverlayController {
             canAIFill: canAIFill,
             fieldFrame: fieldFrame
         ) else {
-            if !state.isShowingSuggestions {
-                hideOverlay()
-            }
             return
         }
         let estHeight = CGFloat(items.count) * 44.0 + (canAIFill ? 32.0 : 0.0) + 20.0
@@ -1197,11 +1204,20 @@ func runAutofillSelfTests() -> Bool {
         return false
     }
 
-    // 2. Safety filter checks
+    // 2. Safety filter checks (including underscore/camelCase, PIN code, and browser omniboxes)
     guard AutofillSafetyFilter.isSensitiveElement(role: "AXSecureTextField", subrole: "", signals: "Email"),
           AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "Enter your password"),
           AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "6-digit OTP code"),
+          AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "user_password"),
+          AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "email_otp"),
+          AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "card_cvv"),
+          AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "confirmPassword"),
+          AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "Enter your PIN code"),
           !AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "Postal PIN Code"),
+          !AutofillSafetyFilter.isSensitiveElement(role: kAXTextFieldRole, subrole: "", signals: "Pincode"),
+          !AutofillSafetyFilter.isEligibleEditableRole(role: kAXTextFieldRole, subrole: "", signals: "Search with Google or enter address"),
+          !AutofillSafetyFilter.isEligibleEditableRole(role: kAXTextFieldRole, subrole: "", signals: "Search or enter URL"),
+          !AutofillSafetyFilter.isEligibleEditableRole(role: kAXTextFieldRole, subrole: "", signals: "Address and Search"),
           AutofillSafetyFilter.isHardBlockedApp(appName: "1Password", bundleId: "com.1password.1password", autofillMutedApps: []),
           AutofillSafetyFilter.isHardBlockedApp(appName: "Slack", bundleId: "com.tinyspeck.slackmacgap", autofillMutedApps: ["Slack"]),
           AutofillSafetyFilter.isIncognitoWindowTitle("Checkout - Private Browsing"),
@@ -1211,7 +1227,7 @@ func runAutofillSelfTests() -> Bool {
         return false
     }
 
-    // 3. Stale request_id dropping & arrow navigation state
+    // 3. Stale request_id dropping, arrow navigation state, and learn-chip survival (C2/I5)
     let ui = AutofillUIState()
     ui.updateActiveRequestId("af-2")
     let sample = AutofillSuggestion(id: 1, fieldKey: "email", label: "Email", value: "a@b.com", profile: "personal", score: 0.9)
@@ -1235,6 +1251,47 @@ func runAutofillSelfTests() -> Bool {
     ui.hide()
     guard !ui.isShowingSuggestions, !ui.didArrowNavigate else {
         fputs("Autofill hide did not reset state\n", stderr)
+        return false
+    }
+
+    // Verify C2: empty or stale autofill_suggestions must NEVER kill an active .learn chip
+    let overlayCtrl = AutofillOverlayController()
+    let learnSample = AutofillLearnPrompt(
+        fieldKey: "github_url",
+        label: "GitHub",
+        value: "https://github.com/Jackpkn",
+        profile: "personal",
+        domainHint: "apply.yc.com",
+        app: "Safari",
+        bundleId: "com.apple.Safari",
+        frame: normalField
+    )
+    overlayCtrl.state.updateActiveRequestId("af-10")
+    overlayCtrl.showLearnPrompt(learnSample)
+    overlayCtrl.showSuggestions(requestId: "af-10", items: [], canAIFill: true, fieldFrame: normalField)
+    overlayCtrl.showSuggestions(requestId: "af-9", items: [sample], canAIFill: true, fieldFrame: normalField)
+    guard case .learn(let surviving) = overlayCtrl.state.mode, surviving == learnSample else {
+        fputs("Autofill learn chip destroyed by empty or stale suggestions\n", stderr)
+        overlayCtrl.teardown()
+        return false
+    }
+    overlayCtrl.teardown()
+
+    // Verify I5: invalidatePendingRequests bumps active requestId and emits autofill_cancel_ai
+    let eng = AutofillEngine()
+    var emittedCancel = false
+    var latestId = ""
+    eng.onEmitIPC = { payload in
+        if (payload["type"] as? String) == "autofill_cancel_ai" {
+            emittedCancel = true
+        }
+    }
+    eng.onCurrentRequestIDChanged = { id in latestId = id }
+    eng.invalidatePendingRequests(cancelRemoteAI: true)
+    let firstInvalidId = latestId
+    eng.invalidatePendingRequests(cancelRemoteAI: false)
+    guard emittedCancel, !firstInvalidId.isEmpty, latestId != firstInvalidId else {
+        fputs("AutofillEngine invalidatePendingRequests failed\n", stderr)
         return false
     }
 

@@ -627,7 +627,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     session_memory = ConversationMemory(max_turns=5)
     memory_client: MemoryClient | None = None
     try:
-        memory_client = MemoryClient()
+        memory_client = MemoryClient(local_db_path=state_dir / "memory.db")
     except Exception as exc:
         print(f"[Tori Warning] Failed to initialize MemoryClient: {exc}")
     active_watch_ids: set[str] = set()
@@ -678,6 +678,7 @@ async def _watch_loop(args: argparse.Namespace) -> int:
         get_router=lambda: router,
         get_memory_store=lambda: memory_client,
         on_status_change=_on_autofill_status_change,
+        on_suppress_clipboard=gatekeeper.suppress_for,
     )
 
     _broadcast_status(paused=bool(rt["paused"]), muted_apps=list(rt["ignored_apps"]), runtime_cfg=rt)

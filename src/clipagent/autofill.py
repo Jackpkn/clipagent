@@ -45,12 +45,15 @@ _SENSITIVE_FIELD_RE = re.compile(
     r"one[-_ ]?time[-_ ]?(?:code|passcode|password)|social[-_ ]?security|"
     r"routing[-_ ]?number|account[-_ ]?number|api[-_ ]?key|access[-_ ]?key|"
     r"private[-_ ]?key|secret[-_ ]?key|\batm[-_ ]?pin\b|\bsecurity[-_ ]?pin\b|"
-    r"(?<!pin)(?<!postal)(?<!zip)\bpin\b(?!\s*code))"
+    r"(?<!postal\s)(?<!zip\s)(?<!india\s)\bpin\b)"
 )
 
 _NON_PROFILE_FIELD_RE = re.compile(
     r"(?i)\b(?:subject|issue|ticket|pull\s*request|pr\s*title|commit|"
-    r"search|query|filter|message|comment|reply|chat|prompt|address\s*and\s*search)\b"
+    r"search|query|filter|message|comment|reply|chat|prompt|"
+    r"address\s*and\s*search|enter\s*address|enter\s*url|"
+    r"repository|repo|branch|folder|directory|filename|file\s*name|"
+    r"project\s*name|ip\s*address|mac\s*address|wallet\s*address|dns|server)\b"
 )
 
 CANONICAL_LABELS: dict[str, str] = {
@@ -188,6 +191,12 @@ def _combined_field_metadata(field_ctx: dict[str, Any]) -> str:
     return " ".join(parts).strip()
 
 
+def _expand_identifier_tokens(text: str) -> str:
+    expanded = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(text or ""))
+    expanded = re.sub(r"[_\-]+", " ", expanded)
+    return " ".join(expanded.split())
+
+
 def is_sensitive_field(field_ctx: dict[str, Any]) -> bool:
     if not isinstance(field_ctx, dict):
         return True
@@ -208,8 +217,10 @@ def is_sensitive_field(field_ctx: dict[str, Any]) -> bool:
         return True
 
     meta = _combined_field_metadata(field_ctx)
-    if meta and _SENSITIVE_FIELD_RE.search(meta):
-        return True
+    if meta:
+        expanded = _expand_identifier_tokens(meta)
+        if _SENSITIVE_FIELD_RE.search(meta) or _SENSITIVE_FIELD_RE.search(expanded):
+            return True
     return False
 
 
@@ -645,17 +656,21 @@ class AutofillStore:
             return []
 
         canonical = resolve_canonical_field_key(field_ctx)
+        meta_expanded = _expand_identifier_tokens(meta)
+        is_non_profile = bool(
+            _NON_PROFILE_FIELD_RE.search(meta) or _NON_PROFILE_FIELD_RE.search(meta_expanded)
+        )
         host = extract_url_host(str(field_ctx.get("url") or ""))
         bundle_id = str(field_ctx.get("bundle_id") or "").strip().lower()
         meta_lower = meta.lower()
-        query_tokens = set(_extract_search_tokens(meta))
+        query_tokens = set(_extract_search_tokens(meta_expanded))
 
         candidates: dict[int, tuple[dict[str, Any], float]] = {}
 
         with self._lock:
             conn = self._connect()
             try:
-                if canonical:
+                if canonical and not is_non_profile:
                     for row in conn.execute(
                         "SELECT * FROM autofill_entries WHERE field_key = ?",
                         (canonical,),
@@ -683,6 +698,9 @@ class AutofillStore:
                         entry = _row_to_entry(row)
                         if is_sensitive_value(entry["value"]):
                             continue
+                        is_canonical_entry = entry["field_key"] in CANONICAL_LABELS
+                        if is_non_profile and is_canonical_entry:
+                            continue
                         label_tokens = set(
                             _extract_search_tokens(
                                 f"{entry['field_key']} {entry['label']} {' '.join(entry['aliases'])}"
@@ -691,12 +709,29 @@ class AutofillStore:
                         overlap = len(query_tokens & label_tokens)
                         if overlap == 0 and canonical != entry["field_key"]:
                             continue
-                        coverage = overlap / max(1, min(len(query_tokens), len(label_tokens)))
-                        base = 0.56 + 0.19 * min(1.0, coverage)
-                        # Exact label or alias substring bonus
-                        if entry["label"].lower() in meta_lower or any(
-                            a.lower() in meta_lower for a in entry["aliases"] if len(a) >= 2
-                        ):
+                        denom = max(1, max(len(query_tokens), min(len(label_tokens), 4)))
+                        coverage = overlap / denom
+                        base = 0.35 + 0.40 * min(1.0, coverage)
+                        # Exact label or alias match bonus (skipped for generic single-word canonical labels inside unrelated phrases)
+                        entry_label_low = entry["label"].strip().lower()
+                        exact_alias_hit = any(
+                            a.strip().lower() in meta_lower
+                            for a in entry["aliases"]
+                            if len(a.strip()) >= 3
+                        )
+                        exact_label_hit = bool(
+                            entry_label_low
+                            and (
+                                entry_label_low == meta_lower
+                                or (
+                                    not is_non_profile
+                                    and len(entry_label_low) >= 4
+                                    and entry_label_low in meta_lower
+                                    and (not is_canonical_entry or len(query_tokens) <= 3)
+                                )
+                            )
+                        )
+                        if exact_label_hit or exact_alias_hit:
                             base = max(base, 0.75)
                         prev = candidates.get(entry["id"])
                         if prev is None or base > prev[1]:
@@ -931,24 +966,40 @@ def run_smart_autofill(
         if memory_store is not None:
             query_hint = " ".join(
                 f["label"] + " " + f["placeholder"] for f in safe_fields_payload
-            ).strip()
+            ).strip() or window_title or app_name
             try:
                 if hasattr(memory_store, "recall_context"):
-                    memory_context = str(
-                        memory_store.recall_context(query_hint or window_title or app_name) or ""
-                    )[:1800]
+                    memory_context = str(memory_store.recall_context(query_hint) or "")[:1800]
                 else:
                     blocks: list[str] = []
-                    if hasattr(memory_store, "render_l0_core_block"):
+                    if hasattr(memory_store, "get_l0_core_block"):
+                        core = str(memory_store.get_l0_core_block(max_chars=900) or "").strip()
+                        if core:
+                            blocks.append(core)
+                    elif hasattr(memory_store, "render_l0_core_block"):
                         core = str(memory_store.render_l0_core_block(max_chars=900) or "").strip()
                         if core:
                             blocks.append(core)
-                    if hasattr(memory_store, "search_memories"):
-                        hits = memory_store.search_memories(query_hint or window_title or app_name, limit=5)
+
+                    if hasattr(memory_store, "search_memory"):
+                        res_mem = memory_store.search_memory(query_hint, limit=5)
+                        if isinstance(res_mem, dict):
+                            for hit in res_mem.get("facts") or []:
+                                summary = str(hit.get("summary") or "").strip()
+                                if summary and summary not in "\n".join(blocks):
+                                    blocks.append(f"- {summary}")
+                    elif hasattr(memory_store, "search_memories"):
+                        hits = memory_store.search_memories(query_hint, limit=5)
                         for hit in hits or []:
                             summary = str(hit.get("summary") or "").strip()
                             if summary and summary not in "\n".join(blocks):
                                 blocks.append(f"- {summary}")
+
+                    if not blocks and hasattr(memory_store, "retrieve_context"):
+                        ctx_str = str(memory_store.retrieve_context(query_hint) or "").strip()
+                        if ctx_str:
+                            blocks.append(ctx_str)
+
                     memory_context = "\n".join(blocks)[:1800]
             except Exception:
                 memory_context = ""
@@ -1036,6 +1087,8 @@ _AUTOFILL_IPC_COMMANDS = frozenset(
         "toggle_autofill",
         "toggle_autofill_learn_prompts",
         "autofill_ai_fill",
+        "autofill_cancel_ai",
+        "autofill_suppress_clipboard",
     }
 )
 
@@ -1052,6 +1105,7 @@ class AutofillIPCDispatcher:
         get_router: Callable[[], Any | None],
         get_memory_store: Callable[[], Any | None],
         on_status_change: Callable[[dict[str, Any]], None] | None = None,
+        on_suppress_clipboard: Callable[[float], None] | None = None,
     ) -> None:
         self.store = store
         self.state_dir = Path(state_dir).expanduser()
@@ -1059,6 +1113,7 @@ class AutofillIPCDispatcher:
         self._get_router = get_router
         self._get_memory_store = get_memory_store
         self._on_status_change = on_status_change
+        self._on_suppress_clipboard = on_suppress_clipboard
         self._session_suppressed: set[tuple[str, str]] = set()
         self._ai_lock = threading.Lock()
         self._latest_ai_request_id = ""
@@ -1085,6 +1140,17 @@ class AutofillIPCDispatcher:
         if cmd_type == "cancel_request":
             self.cancel_active_ai()
             return False
+        if cmd_type == "autofill_cancel_ai":
+            self.cancel_active_ai()
+            return True
+        if cmd_type == "autofill_suppress_clipboard":
+            try:
+                dur = float(msg.get("duration_sec", 0.9) or 0.9)
+            except (TypeError, ValueError):
+                dur = 0.9
+            if self._on_suppress_clipboard is not None:
+                self._on_suppress_clipboard(dur)
+            return True
         if cmd_type not in _AUTOFILL_IPC_COMMANDS:
             return False
 
