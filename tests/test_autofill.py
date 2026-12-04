@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import redirect_stdout
 
+from clipagent.cli import main as cli_main
+from clipagent.companion_ipc import CompanionIPCServer
 from clipagent.local_memory import LocalMemoryStore
 from clipagent.router import IntentRouter, RuleBasedRouterBackend
 from clipagent.settings import load_user_settings, save_user_settings
 from clipagent.autofill import (
+    AutofillIPCDispatcher,
     AutofillStore,
     extract_url_host,
     is_sensitive_field,
@@ -380,6 +388,245 @@ class SmartAutofillTests(unittest.TestCase):
             )
             self.assertEqual(stub.calls, [])
             self.assertEqual(res["fills"], [])
+
+
+class _DelayedLLMBackend:
+    name = "gemini"
+
+    def __init__(self, delay_sec: float, value: str) -> None:
+        self.delay_sec = delay_sec
+        self.value = value
+
+    def classify(self, event):  # pragma: no cover
+        raise NotImplementedError
+
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        end = time.monotonic() + self.delay_sec
+        while time.monotonic() < end:
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            time.sleep(0.01)
+        return json.dumps(
+            {"fills": [{"field_index": 0, "label": "Pitch", "value": self.value, "confidence": 0.9}]}
+        )
+
+
+def _read_ipc_event(sock: socket.socket, *, timeout: float = 2.0) -> dict:
+    sock.settimeout(timeout)
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    line = buf.split(b"\n", 1)[0].decode("utf-8")
+    return json.loads(line)
+
+
+class AutofillIPCAndCLITests(unittest.TestCase):
+    def test_ipc_dispatcher_low_latency_query_save_dismiss_mute_and_ai_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            sock_path = state_dir / "companion.sock"
+            store = AutofillStore(db_path=state_dir / "memory.db")
+            router = IntentRouter(backend=_DelayedLLMBackend(0.12, "Delayed AI Answer"))
+            status_broadcasts: list[dict] = []
+
+            dispatcher_holder: list[AutofillIPCDispatcher] = []
+
+            def _on_cmd(msg: dict) -> None:
+                dispatcher_holder[0].handle_message(msg)
+
+            ipc = CompanionIPCServer(sock_path, on_command=_on_cmd)
+            srv_end, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                def _on_status(cfg: dict) -> None:
+                    evt = {
+                        "type": "status",
+                        "paused": bool(cfg["paused"]),
+                        "muted_apps": list(cfg["ignored_apps"]),
+                        "autofill_enabled": bool(cfg["autofill_enabled"]),
+                        "autofill_learn_prompts": bool(cfg["autofill_learn_prompts"]),
+                        "autofill_muted_apps": list(cfg["autofill_muted_apps"]),
+                    }
+                    status_broadcasts.append(evt)
+                    ipc.broadcast(evt)
+
+                dispatcher = AutofillIPCDispatcher(
+                    store=store,
+                    state_dir=state_dir,
+                    ipc=ipc,
+                    get_router=lambda: router,
+                    get_memory_store=lambda: None,
+                    on_status_change=_on_status,
+                )
+                dispatcher_holder.append(dispatcher)
+                ipc.attach_socket(srv_end)
+                try:
+                    def send(obj: dict) -> None:
+                        client.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+                    # 1. Save entry -> receives updated autofill_entries list.
+                    send(
+                        {
+                            "type": "autofill_save",
+                            "field_key": "email",
+                            "label": "Email",
+                            "value": "pawan@personal.dev",
+                            "profile": "personal",
+                        }
+                    )
+                    ev = _read_ipc_event(client)
+                    self.assertEqual(ev["type"], "autofill_entries")
+                    self.assertEqual(len(ev["entries"]), 1)
+
+                    # 2. Low-latency query -> <100ms response with matching request_id.
+                    t0 = time.monotonic()
+                    send(
+                        {
+                            "type": "autofill_query",
+                            "request_id": "q-42",
+                            "placeholder": "Email address",
+                            "app": "Safari",
+                        }
+                    )
+                    ev = _read_ipc_event(client)
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self.assertLess(elapsed_ms, 100.0)
+                    self.assertEqual(ev["type"], "autofill_suggestions")
+                    self.assertEqual(ev["request_id"], "q-42")
+                    self.assertEqual(ev["suggestions"][0]["value"], "pawan@personal.dev")
+
+                    # 3. Blur learning prompt -> dismiss suppresses repeat prompt.
+                    send(
+                        {
+                            "type": "autofill_observe_blur",
+                            "placeholder": "GitHub URL",
+                            "typed_value": "https://github.com/Jackpkn",
+                            "app": "Safari",
+                            "frame": {"x": 100, "y": 200, "width": 300, "height": 32},
+                        }
+                    )
+                    ev = _read_ipc_event(client)
+                    self.assertEqual(ev["type"], "autofill_learn_prompt")
+                    self.assertEqual(ev["field_key"], "github_url")
+
+                    send(
+                        {
+                            "type": "autofill_dismiss",
+                            "field_key": "github_url",
+                            "value": "https://github.com/Jackpkn",
+                        }
+                    )
+                    time.sleep(0.05)
+                    self.assertTrue(store.is_dismissed("github_url", "https://github.com/Jackpkn"))
+
+                    # 4. Mute app updates autofill_muted_apps without touching muted_apps.
+                    send({"type": "autofill_mute_app", "app": "Slack"})
+                    ev = _read_ipc_event(client)
+                    self.assertEqual(ev["type"], "status")
+                    self.assertEqual(ev["autofill_muted_apps"], ["Slack"])
+                    self.assertEqual(ev["muted_apps"], [])
+
+                    # 5. Back-to-back autofill_ai_fill drops stale first request.
+                    send(
+                        {
+                            "type": "autofill_ai_fill",
+                            "request_id": "ai-old",
+                            "placeholder": "Tell us your story",
+                            "app": "Safari",
+                        }
+                    )
+                    time.sleep(0.02)
+                    send(
+                        {
+                            "type": "autofill_ai_fill",
+                            "request_id": "ai-new",
+                            "placeholder": "Tell us your story",
+                            "app": "Safari",
+                        }
+                    )
+                    ev = _read_ipc_event(client, timeout=2.0)
+                    self.assertEqual(ev["type"], "autofill_ai_result")
+                    self.assertEqual(ev["request_id"], "ai-new")
+                    self.assertEqual(ev["fills"][0]["value"], "Delayed AI Answer")
+                finally:
+                    client.close()
+            finally:
+                ipc.close()
+
+    def test_cli_autofill_add_list_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "autofill",
+                        "add",
+                        "email",
+                        "pawan@personal.dev",
+                        "--label",
+                        "Personal Email",
+                        "--aliases",
+                        "mail,primary",
+                        "--profile",
+                        "personal",
+                        "--domains",
+                        "github.com,vercel.com",
+                        "--state-dir",
+                        tmp,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            added = json.loads(buf.getvalue())
+            self.assertEqual(added["field_key"], "email")
+            self.assertEqual(added["domain_hints"], ["github.com", "vercel.com"])
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main(["autofill", "list", "--state-dir", tmp, "--json"])
+            self.assertEqual(rc2, 0)
+            listed = json.loads(buf2.getvalue())
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["value"], "pawan@personal.dev")
+
+            # Add second work email then delete only personal by ID and work by key+profile.
+            cli_main(
+                [
+                    "autofill",
+                    "add",
+                    "email",
+                    "pawan@work.io",
+                    "--profile",
+                    "work",
+                    "--state-dir",
+                    tmp,
+                ]
+            )
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = cli_main(["autofill", "remove", str(added["id"]), "--state-dir", tmp])
+            self.assertEqual(rc3, 0)
+
+            buf4 = io.StringIO()
+            with redirect_stdout(buf4):
+                rc4 = cli_main(
+                    ["autofill", "remove", "email", "--profile", "work", "--state-dir", tmp]
+                )
+            self.assertEqual(rc4, 0)
+
+            buf5 = io.StringIO()
+            with redirect_stdout(buf5):
+                cli_main(["autofill", "list", "--state-dir", tmp, "--json"])
+            self.assertEqual(json.loads(buf5.getvalue()), [])
 
 
 if __name__ == "__main__":

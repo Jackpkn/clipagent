@@ -19,6 +19,7 @@ import urllib.request
 
 from clipagent.actions import ActionExecutor
 from clipagent.appbundle import build_companion_app_bundle, build_companion_dmg
+from clipagent.autofill import AutofillIPCDispatcher, AutofillStore
 from clipagent.autostart import (
     default_installed_or_local_app,
     disable_autostart,
@@ -600,8 +601,12 @@ async def _watch_loop(args: argparse.Namespace) -> int:
 
     router = _build_active_router(rt)
     active_cancel_event = threading.Event()
+    autofill_store = AutofillStore(db_path=state_dir / "memory.db")
+    autofill_dispatcher: AutofillIPCDispatcher | None = None
 
     def _on_ipc_command(msg: dict[str, Any]) -> None:
+        if autofill_dispatcher is not None and autofill_dispatcher.handle_message(msg):
+            return
         if str(msg.get("type") or "") == "cancel_request":
             active_cancel_event.set()
         cmd_queue.put(msg)
@@ -645,6 +650,9 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     "type": "status",
                     "paused": bool(paused),
                     "muted_apps": list(muted_apps),
+                    "autofill_enabled": bool(cfg_now.get("autofill_enabled", True)),
+                    "autofill_learn_prompts": bool(cfg_now.get("autofill_learn_prompts", True)),
+                    "autofill_muted_apps": list(cfg_now.get("autofill_muted_apps", [])),
                     "autostart": is_autostart_enabled(),
                     "backend": router.backend_name,
                     "preferred_backend": str(cfg_now.get("preferred_backend") or "auto"),
@@ -653,6 +661,24 @@ async def _watch_loop(args: argparse.Namespace) -> int:
                     "api_key_hint": mask_api_key(os.environ.get("GEMINI_API_KEY", "")),
                 }
             )
+
+    def _on_autofill_status_change(updated_cfg: dict[str, Any]) -> None:
+        nonlocal last_seen_settings_mtime
+        last_seen_settings_mtime = _settings_mtime(state_dir)
+        _broadcast_status(
+            paused=bool(updated_cfg.get("paused", False)),
+            muted_apps=list(updated_cfg.get("ignored_apps", [])),
+            runtime_cfg=updated_cfg,
+        )
+
+    autofill_dispatcher = AutofillIPCDispatcher(
+        store=autofill_store,
+        state_dir=state_dir,
+        ipc=ipc,
+        get_router=lambda: router,
+        get_memory_store=lambda: memory_client,
+        on_status_change=_on_autofill_status_change,
+    )
 
     _broadcast_status(paused=bool(rt["paused"]), muted_apps=list(rt["ignored_apps"]), runtime_cfg=rt)
 
@@ -1196,6 +1222,29 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall.add_argument("--dest-dir", default="/Applications")
     uninstall.add_argument("--json", action="store_true")
 
+    af = sub.add_parser("autofill", help="Manage Tori local universal autofill profile entries")
+    af_sub = af.add_subparsers(dest="autofill_cmd", required=True)
+
+    af_list = af_sub.add_parser("list", help="List saved autofill entries")
+    af_list.add_argument("--profile", default=None)
+    af_list.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
+    af_list.add_argument("--json", action="store_true")
+
+    af_add = af_sub.add_parser("add", help="Add or update an autofill entry")
+    af_add.add_argument("key", help="Field key (e.g. email, phone, full_name, github_url)")
+    af_add.add_argument("value", help="Value to fill")
+    af_add.add_argument("--label", default="")
+    af_add.add_argument("--aliases", default="", help="Comma-separated extra field labels")
+    af_add.add_argument("--profile", default="personal")
+    af_add.add_argument("--domains", default="", help="Comma-separated host or app hints")
+    af_add.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
+    af_add.add_argument("--json", action="store_true")
+
+    af_rm = af_sub.add_parser("remove", help="Remove autofill entry by numeric ID or field key")
+    af_rm.add_argument("target", help="Numeric entry ID or field key")
+    af_rm.add_argument("--profile", default=None)
+    af_rm.add_argument("--state-dir", default=DEFAULT_STATE_DIR_STR)
+
     return parser
 
 
@@ -1411,6 +1460,54 @@ def main(argv: list[str] | None = None) -> int:
                 f"login_item_removed={info['removed_launch_agent']})"
             )
         return 0
+
+    if args.command == "autofill":
+        state_dir = Path(args.state_dir).expanduser()
+        store = AutofillStore(db_path=state_dir / "memory.db")
+        if args.autofill_cmd == "list":
+            entries = store.list_entries(profile=args.profile)
+            if args.json:
+                print(json.dumps(entries, indent=2, ensure_ascii=False))
+            elif not entries:
+                print("No autofill entries saved yet. Add one with: tori autofill add email you@example.com")
+            else:
+                for entry in entries:
+                    print(
+                        f"[{entry['id']}] {entry['label']} ({entry['field_key']} · {entry['profile']}): {entry['value']}"
+                    )
+            return 0
+        if args.autofill_cmd == "add":
+            aliases = [a.strip() for a in str(args.aliases or "").split(",") if a.strip()]
+            domains = [d.strip() for d in str(args.domains or "").split(",") if d.strip()]
+            try:
+                saved = store.add_or_update(
+                    args.key,
+                    args.value,
+                    label=args.label,
+                    aliases=aliases,
+                    profile=args.profile,
+                    domain_hints=domains,
+                    source="manual",
+                )
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if args.json:
+                print(json.dumps(saved, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"Saved [{saved['id']}] {saved['label']} ({saved['field_key']} · {saved['profile']}): {saved['value']}"
+                )
+            return 0
+        if args.autofill_cmd == "remove":
+            target = str(args.target or "").strip()
+            if target.isdigit():
+                removed = 1 if store.delete_entry(int(target)) else 0
+            else:
+                removed = store.delete_by_key(target, profile=args.profile)
+            print(f"Removed {removed} autofill entr{'y' if removed == 1 else 'ies'}.")
+            return 0
+        return 1
 
     if args.command == "watch":
         try:

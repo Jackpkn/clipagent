@@ -11,11 +11,11 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from clipagent.local_memory import _extract_search_tokens, scrub_local_secrets
-from clipagent.settings import default_state_dir
+from clipagent.settings import default_state_dir, load_user_settings, save_user_settings
 
 MAX_DOMAIN_HINTS = 12
 DEFAULT_MATCH_MIN_SCORE = 0.55
@@ -1019,3 +1019,314 @@ def run_smart_autofill(
         "mode": mode,
         "notice": notice,
     }
+
+
+_AUTOFILL_IPC_COMMANDS = frozenset(
+    {
+        "autofill_query",
+        "autofill_record_use",
+        "autofill_save",
+        "autofill_delete",
+        "autofill_list",
+        "autofill_observe_blur",
+        "autofill_dismiss",
+        "autofill_mute_app",
+        "autofill_unmute_app",
+        "autofill_unmute_apps",
+        "toggle_autofill",
+        "toggle_autofill_learn_prompts",
+        "autofill_ai_fill",
+    }
+)
+
+
+class AutofillIPCDispatcher:
+    """Low-latency IPC handler for universal autofill, bypassing clipboard poll queues."""
+
+    def __init__(
+        self,
+        *,
+        store: AutofillStore,
+        state_dir: Path,
+        ipc: Any,
+        get_router: Callable[[], Any | None],
+        get_memory_store: Callable[[], Any | None],
+        on_status_change: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.store = store
+        self.state_dir = Path(state_dir).expanduser()
+        self.ipc = ipc
+        self._get_router = get_router
+        self._get_memory_store = get_memory_store
+        self._on_status_change = on_status_change
+        self._session_suppressed: set[tuple[str, str]] = set()
+        self._ai_lock = threading.Lock()
+        self._latest_ai_request_id = ""
+        self._active_ai_cancel: threading.Event | None = None
+
+    def cancel_active_ai(self) -> None:
+        with self._ai_lock:
+            self._latest_ai_request_id = ""
+            if self._active_ai_cancel is not None:
+                self._active_ai_cancel.set()
+
+    def _broadcast(self, event: dict[str, Any]) -> None:
+        if self.ipc is not None:
+            self.ipc.broadcast(event)
+
+    def _is_app_autofill_muted(self, cfg: dict[str, Any], app_name: str, bundle_id: str) -> bool:
+        muted = {str(a).strip().lower() for a in cfg.get("autofill_muted_apps", []) if str(a).strip()}
+        if not muted:
+            return False
+        return (app_name.strip().lower() in muted) or (bundle_id.strip().lower() in muted)
+
+    def handle_message(self, msg: dict[str, Any]) -> bool:
+        cmd_type = str(msg.get("type") or "").strip()
+        if cmd_type == "cancel_request":
+            self.cancel_active_ai()
+            return False
+        if cmd_type not in _AUTOFILL_IPC_COMMANDS:
+            return False
+
+        if cmd_type == "autofill_query":
+            req_id = str(msg.get("request_id") or "")
+            cfg = load_user_settings(self.state_dir)
+            app_name = str(msg.get("app") or "")
+            bundle_id = str(msg.get("bundle_id") or "")
+            if (
+                not bool(cfg.get("autofill_enabled", True))
+                or bool(cfg.get("paused", False))
+                or self._is_app_autofill_muted(cfg, app_name, bundle_id)
+            ):
+                suggestions: list[dict[str, Any]] = []
+            else:
+                suggestions = self.store.match_field(msg, limit=3)
+            self._broadcast(
+                {
+                    "type": "autofill_suggestions",
+                    "request_id": req_id,
+                    "suggestions": suggestions,
+                    "can_ai_fill": not is_sensitive_field(msg),
+                    "frame": msg.get("frame") or {},
+                }
+            )
+            return True
+
+        if cmd_type == "autofill_record_use":
+            try:
+                entry_id = int(msg.get("entry_id") or 0)
+            except (TypeError, ValueError):
+                entry_id = 0
+            if entry_id > 0:
+                host = extract_url_host(str(msg.get("url") or ""))
+                hint = host or str(msg.get("bundle_id") or "").strip().lower()
+                win_title = str(msg.get("window_title") or "").strip().lower()
+                is_priv = bool(msg.get("is_private")) or any(
+                    m in win_title for m in _INCOGNITO_MARKERS
+                )
+                self.store.record_use(entry_id, domain_hint=hint, is_private=is_priv)
+            return True
+
+        if cmd_type == "autofill_save":
+            field_key = str(msg.get("field_key") or "").strip()
+            value = str(msg.get("value") or "").strip()
+            label = str(msg.get("label") or "").strip()
+            profile = str(msg.get("profile") or "personal").strip() or "personal"
+            source = str(msg.get("source") or "manual").strip() or "manual"
+            raw_aliases = msg.get("aliases")
+            aliases = (
+                [str(a).strip() for a in raw_aliases if str(a).strip()]
+                if isinstance(raw_aliases, list)
+                else []
+            )
+            raw_domains = msg.get("domain_hints")
+            domain_hints: list[str] = []
+            if isinstance(raw_domains, list):
+                domain_hints.extend(str(d).strip() for d in raw_domains if str(d).strip())
+            single_hint = str(msg.get("domain_hint") or "").strip()
+            if single_hint:
+                domain_hints.append(single_hint)
+            error_msg = ""
+            try:
+                self.store.add_or_update(
+                    field_key,
+                    value,
+                    label=label,
+                    aliases=aliases,
+                    profile=profile,
+                    domain_hints=domain_hints,
+                    source=source,
+                )
+            except ValueError as exc:
+                error_msg = str(exc)
+            self._broadcast(
+                {
+                    "type": "autofill_entries",
+                    "entries": self.store.list_entries(),
+                    "error": error_msg,
+                }
+            )
+            return True
+
+        if cmd_type == "autofill_delete":
+            try:
+                entry_id = int(msg.get("id") or 0)
+            except (TypeError, ValueError):
+                entry_id = 0
+            if entry_id > 0:
+                self.store.delete_entry(entry_id)
+            self._broadcast(
+                {
+                    "type": "autofill_entries",
+                    "entries": self.store.list_entries(),
+                    "error": "",
+                }
+            )
+            return True
+
+        if cmd_type == "autofill_list":
+            self._broadcast(
+                {
+                    "type": "autofill_entries",
+                    "entries": self.store.list_entries(),
+                    "error": "",
+                }
+            )
+            return True
+
+        if cmd_type == "autofill_observe_blur":
+            cfg = load_user_settings(self.state_dir)
+            app_name = str(msg.get("app") or "")
+            bundle_id = str(msg.get("bundle_id") or "")
+            if (
+                not bool(cfg.get("autofill_enabled", True))
+                or not bool(cfg.get("autofill_learn_prompts", True))
+                or bool(cfg.get("paused", False))
+                or self._is_app_autofill_muted(cfg, app_name, bundle_id)
+            ):
+                return True
+            typed_value = str(msg.get("typed_value") or "")
+            candidate = self.store.evaluate_blur_learning(
+                msg,
+                typed_value,
+                session_suppressed=self._session_suppressed,
+            )
+            if candidate is not None:
+                self._session_suppressed.add(
+                    (candidate["field_key"], _normalize_value_for_dedupe(candidate["value"]))
+                )
+                self._broadcast(
+                    {
+                        "type": "autofill_learn_prompt",
+                        **candidate,
+                        "frame": msg.get("frame") or {},
+                    }
+                )
+            return True
+
+        if cmd_type == "autofill_dismiss":
+            field_key = str(msg.get("field_key") or "").strip()
+            value = str(msg.get("value") or "").strip()
+            if field_key and value:
+                self.store.dismiss_candidate(field_key, value)
+                self._session_suppressed.add(
+                    (_normalize_key(field_key), _normalize_value_for_dedupe(value))
+                )
+            return True
+
+        if cmd_type == "autofill_mute_app":
+            app_name = str(msg.get("app") or "").strip()
+            if app_name:
+                updated = save_user_settings(self.state_dir, mute_autofill_app=app_name)
+                if self._on_status_change is not None:
+                    self._on_status_change(updated)
+            return True
+
+        if cmd_type == "autofill_unmute_app":
+            app_name = str(msg.get("app") or "").strip()
+            if app_name:
+                updated = save_user_settings(self.state_dir, unmute_autofill_app=app_name)
+                if self._on_status_change is not None:
+                    self._on_status_change(updated)
+            return True
+
+        if cmd_type == "autofill_unmute_apps":
+            updated = save_user_settings(self.state_dir, clear_autofill_muted_apps=True)
+            if self._on_status_change is not None:
+                self._on_status_change(updated)
+            return True
+
+        if cmd_type == "toggle_autofill":
+            cur = load_user_settings(self.state_dir)
+            updated = save_user_settings(
+                self.state_dir,
+                autofill_enabled=not bool(cur.get("autofill_enabled", True)),
+            )
+            if self._on_status_change is not None:
+                self._on_status_change(updated)
+            return True
+
+        if cmd_type == "toggle_autofill_learn_prompts":
+            cur = load_user_settings(self.state_dir)
+            updated = save_user_settings(
+                self.state_dir,
+                autofill_learn_prompts=not bool(cur.get("autofill_learn_prompts", True)),
+            )
+            if self._on_status_change is not None:
+                self._on_status_change(updated)
+            return True
+
+        if cmd_type == "autofill_ai_fill":
+            req_id = str(msg.get("request_id") or "")
+            cfg = load_user_settings(self.state_dir)
+            app_name = str(msg.get("app") or "")
+            bundle_id = str(msg.get("bundle_id") or "")
+            if self._is_app_autofill_muted(cfg, app_name, bundle_id):
+                self._broadcast(
+                    {
+                        "type": "autofill_ai_result",
+                        "request_id": req_id,
+                        "fills": [],
+                        "mode": "none",
+                        "notice": f"Autofill is muted for {app_name or 'this app'}",
+                        "frame": msg.get("frame") or {},
+                    }
+                )
+                return True
+
+            cancel_ev = threading.Event()
+            with self._ai_lock:
+                if self._active_ai_cancel is not None:
+                    self._active_ai_cancel.set()
+                self._latest_ai_request_id = req_id
+                self._active_ai_cancel = cancel_ev
+
+            payload_copy = dict(msg)
+
+            def _worker() -> None:
+                result = run_smart_autofill(
+                    self.store,
+                    payload_copy,
+                    router=self._get_router(),
+                    memory_store=self._get_memory_store(),
+                    cancel_event=cancel_ev,
+                )
+                with self._ai_lock:
+                    if cancel_ev.is_set() or self._latest_ai_request_id != req_id:
+                        return
+                self._broadcast(
+                    {
+                        "type": "autofill_ai_result",
+                        **result,
+                        "frame": payload_copy.get("frame") or {},
+                    }
+                )
+
+            threading.Thread(
+                target=_worker,
+                name="tori-autofill-ai",
+                daemon=True,
+            ).start()
+            return True
+
+        return False
