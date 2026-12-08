@@ -227,6 +227,19 @@ def resolve_codesign_identity() -> str:
                 for name in names:
                     if preferred in name:
                         return name
+        # Also allow a self-signed "Tori Local Signing" identity imported into login keychain.
+        proc_all = subprocess.run(
+            ["/usr/bin/security", "find-identity", "-p", "codesigning"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc_all.returncode == 0:
+            all_names = re.findall(r'"([^"]+)"', proc_all.stdout or "")
+            for name in all_names:
+                if "Tori Local Signing" in name:
+                    return name
     except Exception:
         pass
     return "-"
@@ -327,11 +340,24 @@ def build_companion_app_bundle(
 
     if companion_bin is None and Path("/usr/bin/codesign").is_file():
         identity = resolve_codesign_identity()
-        subprocess.run(
+        nested_probe = resources_dir / "runtime" / "bin" / "clipprobe"
+        if nested_probe.is_file():
+            subprocess.run(
+                ["/usr/bin/codesign", "--force", "--sign", identity, str(nested_probe)],
+                capture_output=True,
+                check=False,
+            )
+        signed = subprocess.run(
             ["/usr/bin/codesign", "--force", "--deep", "--sign", identity, str(out_app)],
             capture_output=True,
             check=False,
         )
+        if signed.returncode != 0 and identity != "-":
+            subprocess.run(
+                ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(out_app)],
+                capture_output=True,
+                check=False,
+            )
     return out_app
 
 

@@ -134,6 +134,27 @@ class CompanionAppBundleTests(unittest.TestCase):
             self.assertIn(filename, COMPANION_SWIFT_SOURCES)
             self.assertTrue((repo_root / "native" / filename).is_file(), f"Missing native/{filename}")
 
+    def test_resolve_codesign_identity_picks_self_signed_tori_local_signing(self) -> None:
+        from unittest.mock import patch
+        from clipagent.appbundle import resolve_codesign_identity
+
+        class _FakeProc:
+            def __init__(self, stdout: str) -> None:
+                self.returncode = 0
+                self.stdout = stdout
+
+        def _fake_run(cmd, **kwargs):
+            if "-v" in cmd:
+                return _FakeProc("     0 valid identities found\n")
+            return _FakeProc(
+                '  1) AAAA1111 "Velo Local Signing" (CSSMERR_TP_NOT_TRUSTED)\n'
+                '  2) BBBB2222 "Tori Local Signing" (CSSMERR_TP_NOT_TRUSTED)\n'
+            )
+
+        with patch.dict(os.environ, {"TORI_CODESIGN_IDENTITY": ""}, clear=False):
+            with patch("clipagent.appbundle.subprocess.run", side_effect=_fake_run):
+                self.assertEqual(resolve_codesign_identity(), "Tori Local Signing")
+
 
 if __name__ == "__main__":
     unittest.main()
