@@ -1222,7 +1222,8 @@ func runAutofillSelfTests() -> Bool {
           AutofillSafetyFilter.isHardBlockedApp(appName: "Slack", bundleId: "com.tinyspeck.slackmacgap", autofillMutedApps: ["Slack"]),
           AutofillSafetyFilter.isIncognitoWindowTitle("Checkout - Private Browsing"),
           AutofillSafetyFilter.isQuietApp(appName: "Cursor", bundleId: "com.todesktop.230313mzl4w4u92", ignoredApps: []),
-          AutofillSafetyFilter.isQuietApp(appName: "Terminal", bundleId: "com.apple.Terminal", ignoredApps: []) else {
+          AutofillSafetyFilter.isQuietApp(appName: "Terminal", bundleId: "com.apple.Terminal", ignoredApps: []),
+          AutofillSafetyFilter.needsEnhancedAX(appName: "Dia", bundleId: "company.thebrowser.dia") else {
         fputs("Autofill safety filter self-test failed\n", stderr)
         return false
     }

@@ -602,6 +602,10 @@ async def _watch_loop(args: argparse.Namespace) -> int:
     router = _build_active_router(rt)
     active_cancel_event = threading.Event()
     autofill_store = AutofillStore(db_path=state_dir / "memory.db")
+    try:
+        autofill_store.sync_from_memories()
+    except Exception:
+        pass
     autofill_dispatcher: AutofillIPCDispatcher | None = None
 
     def _on_ipc_command(msg: dict[str, Any]) -> None:

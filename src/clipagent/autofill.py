@@ -824,6 +824,105 @@ class AutofillStore:
             "bundle_id": str(field_ctx.get("bundle_id") or ""),
         }
 
+    def sync_fact_to_autofill(
+        self,
+        summary: str,
+        detail: str = "",
+        *,
+        source: str = "memory",
+    ) -> list[dict[str, Any]]:
+        """Extract unambiguous canonical profile details (URLs, email, canonical detail) into autofill_entries."""
+        candidates = extract_profile_autofill_candidates(summary, detail)
+        saved: list[dict[str, Any]] = []
+        for field_key, val in candidates:
+            if self._has_stored_value(field_key, val):
+                continue
+            try:
+                entry = self.add_or_update(
+                    field_key,
+                    val,
+                    profile="personal",
+                    source=source,
+                )
+                saved.append(entry)
+            except ValueError:
+                continue
+        return saved
+
+    def sync_from_memories(self) -> int:
+        """Backfill canonical profile details already saved in the memories table into autofill_entries."""
+        rows: list[tuple[str, str]] = []
+        with self._lock:
+            conn = self._connect()
+            try:
+                has_mem = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+                ).fetchone()
+                if has_mem is None:
+                    return 0
+                fetched = conn.execute(
+                    "SELECT summary, detail FROM memories WHERE status = 'active' ORDER BY id ASC"
+                ).fetchall()
+                rows = [(str(r["summary"] or ""), str(r["detail"] or "")) for r in fetched]
+            finally:
+                conn.close()
+
+        count = 0
+        for summary, detail in rows:
+            count += len(self.sync_fact_to_autofill(summary, detail, source="memory"))
+        return count
+
+
+_LINKEDIN_URL_RE = re.compile(r"https?://(?:www\.)?linkedin\.com/in/[A-Za-z0-9._\-/%]+", re.IGNORECASE)
+_GITHUB_URL_RE = re.compile(r"https?://(?:www\.)?github\.com/[A-Za-z0-9._\-]+/?", re.IGNORECASE)
+_TWITTER_URL_RE = re.compile(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/?", re.IGNORECASE)
+_EMAIL_VALUE_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+
+
+def extract_profile_autofill_candidates(summary: str, detail: str = "") -> list[tuple[str, str]]:
+    """Extract safe, unambiguous canonical autofill (field_key, value) pairs from a memory fact."""
+    sum_clean = str(summary or "").strip()
+    det_clean = str(detail or "").strip()
+    combined = f"{sum_clean} {det_clean}".strip()
+    if not combined:
+        return []
+    if is_sensitive_field({"label": sum_clean}):
+        return []
+
+    found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(key: str, raw_val: str) -> None:
+        val = raw_val.strip().rstrip(".,;)")
+        if not val or is_sensitive_value(val):
+            return
+        sig = (key, _normalize_value_for_dedupe(val))
+        if sig not in seen:
+            seen.add(sig)
+            found.append((key, val))
+
+    for m in _LINKEDIN_URL_RE.findall(combined):
+        _add("linkedin_url", m)
+    for m in _GITHUB_URL_RE.findall(combined):
+        _add("github_url", m)
+    for m in _TWITTER_URL_RE.findall(combined):
+        _add("twitter_url", m)
+    for m in _EMAIL_VALUE_RE.findall(combined):
+        _add("email", m)
+
+    # If the memory summary names a canonical profile key and detail holds the clean value, sync it too.
+    canonical = resolve_canonical_field_key({"label": sum_clean})
+    if (
+        canonical
+        and det_clean
+        and 3 <= len(det_clean) <= 180
+        and "\n" not in det_clean
+        and not is_sensitive_value(det_clean)
+    ):
+        _add(canonical, det_clean)
+
+    return found
+
 
 _SMART_AUTOFILL_SYSTEM_PROMPT = (
     "You are Tori's macOS Smart Autofill engine. Given target form fields, the user's saved "

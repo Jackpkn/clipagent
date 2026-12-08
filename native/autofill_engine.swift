@@ -266,6 +266,8 @@ enum AutofillSafetyFilter {
         "com.google.chrome",
         "arc",
         "company.thebrowser.browser",
+        "dia",
+        "company.thebrowser.dia",
         "brave browser",
         "com.brave.browser",
         "microsoft edge",
@@ -276,6 +278,10 @@ enum AutofillSafetyFilter {
         "firefox",
         "org.mozilla.firefox",
         "zen",
+        "orion",
+        "comet",
+        "helium",
+        "sigmaos",
         "notion",
         "slack",
         "linear",
@@ -465,6 +471,39 @@ private func afAXFrame(_ elem: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
+private func afScanNearbyLabel(in container: AXUIElement, excluding elem: AXUIElement, frame: CGRect, maxChildren: Int) -> String {
+    var bestText = ""
+    var bestDist = CGFloat.greatestFiniteMagnitude
+    var stack: [(AXUIElement, Int)] = afAXChildren(container).prefix(maxChildren).map { ($0, 0) }
+    var visited = 0
+    while !stack.isEmpty && visited < 28 {
+        let (node, depth) = stack.removeFirst()
+        visited += 1
+        if CFEqual(node, elem) { continue }
+        let sRole = afAXString(node, kAXRoleAttribute)
+        if sRole == kAXStaticTextRole || sRole == "AXHeading" {
+            let rawText = afAXString(node, kAXValueAttribute)
+            let labelText = rawText.isEmpty ? afAXString(node, kAXTitleAttribute) : rawText
+            if !labelText.isEmpty, labelText.count <= 90, let sf = afAXFrame(node) {
+                let isAbove = sf.maxY <= frame.minY + 14 && (frame.minY - sf.maxY) <= 64 && abs(sf.minX - frame.minX) <= 180
+                let isLeft = sf.maxX <= frame.minX + 14 && (frame.minX - sf.maxX) <= 180 && abs(sf.midY - frame.midY) <= 32
+                if isAbove || isLeft {
+                    let dist = abs(sf.minX - frame.minX) + abs(sf.midY - frame.midY)
+                    if dist < bestDist {
+                        bestDist = dist
+                        bestText = labelText
+                    }
+                }
+            }
+        } else if depth == 0 && (sRole == kAXGroupRole || sRole == "AXGenericContainer") {
+            for child in afAXChildren(node).prefix(6) {
+                stack.append((child, 1))
+            }
+        }
+    }
+    return String(bestText.prefix(120))
+}
+
 private func afResolveLinkedLabel(_ elem: AXUIElement, frame: CGRect) -> String {
     if let titleElem = afAXElement(elem, kAXTitleUIElementAttribute) {
         let t = afAXString(titleElem, kAXValueAttribute)
@@ -483,29 +522,18 @@ private func afResolveLinkedLabel(_ elem: AXUIElement, frame: CGRect) -> String 
         }
     }
     guard let parent = afAXElement(elem, kAXParentAttribute) else { return "" }
-    let siblings = afAXChildren(parent).prefix(24)
-    var bestText = ""
-    var bestDist = CGFloat.greatestFiniteMagnitude
-    for sib in siblings {
-        if CFEqual(sib, elem) { continue }
-        let sRole = afAXString(sib, kAXRoleAttribute)
-        guard sRole == kAXStaticTextRole || sRole == "AXHeading" else { continue }
-        let rawText = afAXString(sib, kAXValueAttribute)
-        let labelText = rawText.isEmpty ? afAXString(sib, kAXTitleAttribute) : rawText
-        guard !labelText.isEmpty, labelText.count <= 90 else { continue }
-        guard let sf = afAXFrame(sib) else { continue }
-        let isAbove = sf.maxY <= frame.minY + 12 && (frame.minY - sf.maxY) <= 48 && abs(sf.minX - frame.minX) <= 140
-        let isLeft = sf.maxX <= frame.minX + 12 && (frame.minX - sf.maxX) <= 160 && abs(sf.midY - frame.midY) <= 28
-        guard isAbove || isLeft else { continue }
-        let dx = abs(sf.minX - frame.minX)
-        let dy = abs(sf.midY - frame.midY)
-        let dist = dx + dy
-        if dist < bestDist {
-            bestDist = dist
-            bestText = labelText
+    let parentHit = afScanNearbyLabel(in: parent, excluding: elem, frame: frame, maxChildren: 20)
+    if !parentHit.isEmpty {
+        return parentHit
+    }
+    // Modern React/Tailwind forms often place <label> and <input> in adjacent wrapper <div>s.
+    if let grandParent = afAXElement(parent, kAXParentAttribute) {
+        let gpHit = afScanNearbyLabel(in: grandParent, excluding: elem, frame: frame, maxChildren: 16)
+        if !gpHit.isEmpty {
+            return gpHit
         }
     }
-    return String(bestText.prefix(120))
+    return ""
 }
 
 private func afExtractWindowAndURL(_ elem: AXUIElement) -> (windowTitle: String, url: String) {
@@ -728,10 +756,18 @@ final class AutofillEngine {
         detachObserver()
 
         let appElem = AXUIElementCreateApplication(pid)
-        if AutofillSafetyFilter.needsEnhancedAX(appName: appName, bundleId: bundleId) {
+        // Enable AXEnhancedUserInterface universally on non-quiet apps (safe no-op on Cocoa apps,
+        // automatically unlocks full web DOM inputs in Chrome, Dia, Arc, Brave, Firefox, and Electron apps).
+        let isQuiet = AutofillSafetyFilter.isQuietApp(appName: appName, bundleId: bundleId, ignoredApps: ignoredApps)
+        if !isQuiet || AutofillSafetyFilter.needsEnhancedAX(appName: appName, bundleId: bundleId) {
             _ = AXUIElementSetAttributeValue(
                 appElem,
                 "AXEnhancedUserInterface" as CFString,
+                kCFBooleanTrue
+            )
+            _ = AXUIElementSetAttributeValue(
+                appElem,
+                "AXManualAccessibility" as CFString,
                 kCFBooleanTrue
             )
         }
@@ -752,9 +788,17 @@ final class AutofillEngine {
         activeObservedPid = pid
         activeObservedAppElement = appElem
 
-        // Inspect currently focused element right away if eligible.
+        // Inspect currently focused element right away, plus a brief warmup retry for newly-enabled Chromium trees.
         if let focused = afAXElement(appElem, kAXFocusedUIElementAttribute) {
             scheduleFocusInspection(for: focused)
+        } else if !isQuiet {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, self.activeObservedPid == pid else { return }
+                if let focusedLater = afAXElement(appElem, kAXFocusedUIElementAttribute) {
+                    self.scheduleFocusInspection(for: focusedLater)
+                }
+            }
         }
     }
 
@@ -984,9 +1028,8 @@ final class AutofillEngine {
         }
 
         let appElem = AXUIElementCreateApplication(front.processIdentifier)
-        if AutofillSafetyFilter.needsEnhancedAX(appName: appName, bundleId: bundleId) {
-            _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
+        _ = AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard let focused = afAXElement(appElem, kAXFocusedUIElementAttribute) else {
             onStatusNotice?("Click into a text field first, then press Option+A.")
             return

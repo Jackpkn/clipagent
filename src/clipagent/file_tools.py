@@ -7,6 +7,7 @@ and saves lightweight undo backups before overwriting/editing existing files.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 from typing import Any, Callable
 
+from clipagent.clipboard import default_probe_binary_path
 from clipagent.settings import default_state_dir
 
 _SENSITIVE_NAME_RE = re.compile(
@@ -141,6 +143,28 @@ def tool_list_files(
     return {"ok": True, "directory": str(target), "count": len(entries), "entries": entries}
 
 
+def _extract_pdf_via_clipprobe(target: Path) -> tuple[str, int] | None:
+    probe = default_probe_binary_path()
+    if probe is None or not probe.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(probe), "--read-pdf", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        parsed = json.loads(proc.stdout.strip())
+        if isinstance(parsed, dict) and not parsed.get("error"):
+            return str(parsed.get("text") or ""), int(parsed.get("page_count") or 0)
+    except Exception:
+        return None
+    return None
+
+
 def tool_read_file(
     path: str,
     *,
@@ -155,10 +179,19 @@ def tool_read_file(
     if not target.is_file():
         return {"ok": False, "error": f"File not found: {target}"}
 
-    try:
-        raw = target.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return {"ok": False, "error": str(exc)}
+    file_format = "text"
+    page_count: int | None = None
+    if target.suffix.lower() == ".pdf":
+        extracted = _extract_pdf_via_clipprobe(target)
+        if extracted is None:
+            return {"ok": False, "error": f"Unable to extract text from PDF: {target}"}
+        raw, page_count = extracted
+        file_format = "pdf"
+    else:
+        try:
+            raw = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
 
     lines = raw.splitlines()
     total = len(lines)
@@ -168,13 +201,17 @@ def tool_read_file(
     if len(excerpt) > 12000:
         excerpt = excerpt[:12000] + "\n...[truncated]"
 
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "path": str(target),
+        "format": file_format,
         "total_lines": total,
         "showing": f"{s}-{e}" if total else "0-0",
         "content": excerpt,
     }
+    if page_count is not None:
+        res["page_count"] = page_count
+    return res
 
 
 def tool_write_file(

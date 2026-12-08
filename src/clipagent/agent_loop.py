@@ -30,6 +30,7 @@ from clipagent.andi_search import (
     AndiSearchClient,
     merge_search_and_news_results,
 )
+from clipagent.autofill import AutofillStore
 from clipagent.file_tools import tool_edit_file, tool_find_files, tool_list_files, tool_read_file, tool_write_file
 from clipagent.integrations import build_apple_note_script, build_imessage_url
 from clipagent.memory_client import MemoryClient
@@ -43,7 +44,9 @@ CRITICAL CAPABILITIES & RULES:
 2. Files, Spotlight & Cursor Context:
    - When `[Cursor Point-and-Ask Context]` or a cursor crop image is provided, treat what the user is pointing at as the direct subject of deictic requests ("his LinkedIn", "explain this", "reply to this").
    - Use `find_files` (macOS Spotlight) to locate any PDF, document, or file across the Mac instantly. Use `list_files`, `read_file`, `write_file`, or `edit_file` to inspect or modify files, reporting exact paths.
-3. Live Learning & Feedback Loop (Memory-as-a-Tool):
+3. Live Learning, Universal Autofill & Feedback Loop (Memory-as-a-Tool):
+   - Tori HAS built-in native macOS Universal Autofill across Safari, Chrome, Dia, Arc, Brave, and Mac apps (an instant floating pill appears below empty recognized fields so the user can press `Tab` to insert; `⌥A` triggers Smart Autofill on any form or open-ended box; menu bar → **Autofill Profile…** manages entries). NEVER claim "I don't have the ability to control or integrate with autofill."
+   - Whenever the user asks to add, view, check, or remove autofill details — or shares reusable personal/profile info (full name, email, phone, LinkedIn, GitHub, X/Twitter, website, address, company, job title, bio) — IMMEDIATELY call `autofill_save` (or `autofill_list` / `autofill_delete`) so it works instantly in the live autofill pill.
    - Whenever the user says "remember...", "I have this...", "note that...", or shares a durable personal/project fact, IMMEDIATELY call `memory_save` before finishing your reply.
    - Whenever the user corrects your behavior, points out a mistake, or states a standing preference/rule (e.g. "always use Vertex Express key", "keep answers concise"), IMMEDIATELY call `memory_feedback` so the learned rule is permanently stored in L0 Core Memory.
 4. Progressive Disclosure (Fast & Lean Context):
@@ -118,6 +121,50 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "learned_rule": {"type": "STRING", "description": "Actionable concise rule Tori must follow going forward."},
             },
             "required": ["correction", "learned_rule"],
+        },
+    },
+    {
+        "name": "autofill_save",
+        "description": "Save or update an entry in Tori's native macOS Universal Autofill vault so it immediately suggests and fills across Safari, Chrome, Dia, Arc, and Mac apps.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "field_key": {
+                    "type": "STRING",
+                    "description": "Canonical key (email, full_name, first_name, last_name, phone, linkedin_url, github_url, twitter_url, website, organization, job_title, street_address, city, state, postal_code, country, username, bio) or custom slug.",
+                },
+                "value": {"type": "STRING", "description": "Non-secret value to autofill."},
+                "label": {"type": "STRING", "description": "Optional display label (e.g. 'LinkedIn', 'Work Email')."},
+                "profile": {"type": "STRING", "description": "Profile name: 'personal' (default) or 'work'."},
+                "aliases": {
+                    "type": "ARRAY",
+                    "items": {"type": "STRING"},
+                    "description": "Optional extra field labels or synonyms.",
+                },
+            },
+            "required": ["field_key", "value"],
+        },
+    },
+    {
+        "name": "autofill_list",
+        "description": "List all saved entries currently active in Tori's native macOS Universal Autofill vault.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "profile": {"type": "STRING", "description": "Optional profile filter ('personal', 'work', or empty for all)."},
+            },
+        },
+    },
+    {
+        "name": "autofill_delete",
+        "description": "Delete a saved entry from Tori's Universal Autofill vault by numeric ID or field_key.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "target": {"type": "STRING", "description": "Numeric entry ID or field_key to remove."},
+                "profile": {"type": "STRING", "description": "Optional profile filter when deleting by field_key."},
+            },
+            "required": ["target"],
         },
     },
     {
@@ -289,6 +336,16 @@ class ToriAgentLoop:
         self._max_steps = max(1, int(max_steps))
         self._workspace_dir = workspace_dir or Path.cwd()
         self._state_dir = state_dir
+        local_store_obj = getattr(memory_client, "_local_store", None)
+        autofill_db = (
+            (state_dir / "memory.db")
+            if state_dir is not None
+            else (
+                getattr(local_store_obj, "db_path", None)
+                or getattr(memory_client, "_local_db_path", None)
+            )
+        )
+        self._autofill = AutofillStore(db_path=autofill_db)
         self._transport = transport
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
@@ -477,12 +534,60 @@ class ToriAgentLoop:
             fact = str(args.get("fact") or "").strip()
             if not fact:
                 return {"ok": False, "error": "fact is required"}, None
+            detail = str(args.get("detail") or "")
             saved = self._memory.save_memory(
                 fact,
-                detail=str(args.get("detail") or ""),
+                detail=detail,
                 plane=str(args.get("category") or "semantic"),
             )
-            return {"ok": True, **saved}, None
+            synced_af = self._autofill.sync_fact_to_autofill(fact, detail, source="memory")
+            out: dict[str, Any] = {"ok": True, **saved}
+            if synced_af:
+                out["autofill_synced"] = [
+                    {"id": e["id"], "field_key": e["field_key"], "label": e["label"], "value": e["value"]}
+                    for e in synced_af
+                ]
+            return out, None
+
+        if name == "autofill_save":
+            field_key = str(args.get("field_key") or "").strip()
+            value = str(args.get("value") or "").strip()
+            label = str(args.get("label") or "").strip()
+            profile = str(args.get("profile") or "personal").strip() or "personal"
+            raw_aliases = args.get("aliases")
+            aliases = (
+                [str(a).strip() for a in raw_aliases if str(a).strip()]
+                if isinstance(raw_aliases, list)
+                else []
+            )
+            try:
+                entry = self._autofill.add_or_update(
+                    field_key,
+                    value,
+                    label=label,
+                    aliases=aliases,
+                    profile=profile,
+                    source="chat",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}, None
+            return {"ok": True, "entry": entry}, None
+
+        if name == "autofill_list":
+            prof = str(args.get("profile") or "").strip() or None
+            entries = self._autofill.list_entries(profile=prof)
+            return {"ok": True, "count": len(entries), "entries": entries}, None
+
+        if name == "autofill_delete":
+            target = str(args.get("target") or "").strip()
+            prof = str(args.get("profile") or "").strip() or None
+            if not target:
+                return {"ok": False, "error": "target is required"}, None
+            if target.isdigit():
+                removed = 1 if self._autofill.delete_entry(int(target)) else 0
+            else:
+                removed = self._autofill.delete_by_key(target, profile=prof)
+            return {"ok": True, "removed": removed}, None
 
         if name == "memory_feedback":
             correction = str(args.get("correction") or "").strip()

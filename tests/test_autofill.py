@@ -833,5 +833,143 @@ class FinalReviewRegressionTests(unittest.TestCase):
             self.assertEqual(len(final["autofill_muted_apps"]), 25)
 
 
+class AutofillAgentSyncAndPDFTests(unittest.TestCase):
+    def test_agent_loop_exposes_autofill_tools_and_syncs_memory_save(self) -> None:
+        from clipagent.actions import ActionExecutor
+        from clipagent.agent_loop import AGENT_SYSTEM_PROMPT, TOOL_DECLARATIONS, ToriAgentLoop
+
+        tool_names = {t["name"] for t in TOOL_DECLARATIONS}
+        self.assertIn("autofill_save", tool_names)
+        self.assertIn("autofill_list", tool_names)
+        self.assertIn("autofill_delete", tool_names)
+        self.assertIn("autofill_save", AGENT_SYSTEM_PROMPT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            db_path = state_dir / "memory.db"
+            mem = MemoryClient(
+                base_url="http://127.0.0.1:1",
+                connect_timeout=0.05,
+                read_timeout=0.05,
+                local_db_path=db_path,
+            )
+            exe = ActionExecutor(state_dir=state_dir, macos_integrations=False, dry_run=True)
+            loop = ToriAgentLoop(
+                memory_client=mem,
+                executor=exe,
+                state_dir=state_dir,
+            )
+
+            # 1. Explicit autofill_save + autofill_list works directly in Tori chat.
+            res_save, _ = loop._dispatch_tool(
+                "autofill_save",
+                {
+                    "field_key": "github_url",
+                    "value": "https://github.com/Jackpkn",
+                    "label": "GitHub",
+                    "profile": "personal",
+                },
+                user_instruction="add my github to autofill",
+                source_app="Dia",
+                pause_on_sensitive=False,
+            )
+            self.assertTrue(res_save["ok"])
+
+            res_list, _ = loop._dispatch_tool(
+                "autofill_list",
+                {},
+                user_instruction="what is in my autofill?",
+                source_app="Dia",
+                pause_on_sensitive=False,
+            )
+            self.assertTrue(res_list["ok"])
+            self.assertEqual(len(res_list["entries"]), 1)
+            self.assertEqual(res_list["entries"][0]["value"], "https://github.com/Jackpkn")
+
+            # 2. memory_save of a canonical profile fact auto-syncs into autofill_entries.
+            res_mem, _ = loop._dispatch_tool(
+                "memory_save",
+                {
+                    "fact": "User's LinkedIn profile URL",
+                    "detail": "https://www.linkedin.com/in/pawan-software-developer/",
+                    "category": "profile",
+                },
+                user_instruction="remember my linkedin",
+                source_app="Dia",
+                pause_on_sensitive=False,
+            )
+            self.assertTrue(res_mem["ok"])
+            store = AutofillStore(db_path=db_path)
+            li_matches = store.match_field({"placeholder": "LinkedIn Profile URL", "app": "Dia"})
+            self.assertTrue(li_matches, "memory_save profile LinkedIn should be searchable in autofill")
+            self.assertEqual(
+                li_matches[0]["value"],
+                "https://www.linkedin.com/in/pawan-software-developer/",
+            )
+
+            # 3. autofill_delete removes entry cleanly.
+            res_del, _ = loop._dispatch_tool(
+                "autofill_delete",
+                {"target": "github_url"},
+                user_instruction="remove github from autofill",
+                source_app="Dia",
+                pause_on_sensitive=False,
+            )
+            self.assertTrue(res_del["ok"])
+            self.assertEqual(res_del["removed"], 1)
+
+    def test_autofill_store_syncs_existing_profile_memories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "memory.db"
+            LocalMemoryStore(db_path=db_path).save_memory(
+                "User's LinkedIn profile URL",
+                detail="https://www.linkedin.com/in/pawan-software-developer/",
+                plane="profile",
+            )
+            LocalMemoryStore(db_path=db_path).save_memory(
+                "My email is pawan@example.dev",
+                plane="profile",
+            )
+            store = AutofillStore(db_path=db_path)
+            synced = store.sync_from_memories()
+            self.assertGreaterEqual(synced, 2)
+
+            li = store.match_field({"placeholder": "LinkedIn URL", "app": "Dia"})
+            self.assertEqual(li[0]["value"], "https://www.linkedin.com/in/pawan-software-developer/")
+            em = store.match_field({"placeholder": "Email address", "app": "Dia"})
+            self.assertEqual(em[0]["value"], "pawan@example.dev")
+
+    def test_read_file_extracts_pdf_natively_without_binary_garbage(self) -> None:
+        from clipagent.file_tools import tool_read_file
+
+        # Build a valid single-page PDF with exact xref byte offsets for Apple PDFKit.
+        stream = b"BT /F1 12 Tf 10 100 Td (LinkedIn https://linkedin.com/in/pawan-test) Tj ET\n"
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+            f"4 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"endstream endobj\n",
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets: list[int] = []
+        for obj in objs:
+            offsets.append(len(pdf))
+            pdf.extend(obj)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "resume.pdf"
+            pdf_path.write_bytes(bytes(pdf))
+            res = tool_read_file(str(pdf_path))
+            self.assertTrue(res["ok"], f"tool_read_file failed: {res}")
+            self.assertEqual(res.get("format"), "pdf")
+            self.assertIn("pawan-test", res["content"])
+
+
 if __name__ == "__main__":
     unittest.main()
